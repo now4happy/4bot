@@ -3,7 +3,7 @@
 > ⚠️ 이 파일은 업데이트 비서가 자동으로 씁니다. **손으로 고치지 마세요** (고쳐도 다음 기록 때 덮어씀).
 > 규칙·설명은 START.md · docs/handoff/ · 작업 기록은 docs/log/ 에 새 파일로.
 
-- 갱신: 2026-11-29 06:12 (KST) · 계기: 매일 점검
+- 갱신: 2026-11-30 06:14 (KST) · 계기: 매일 점검
 
 ## 봇별 현재 상태
 
@@ -41,7 +41,7 @@
 
 ## 대기 중인 업로드 (아직 승인 안 됨)
 
-- `captures/p-verify`: p-verify/14_k_pattern_analysis.md, p-verify/15_output_v16.txt, p-verify/15_verify_k_pattern.py, p-verify/16_test_k_pattern.py, p-verify/README.md, p-verify/VERIFY_k10.md 외
+- `captures/p-verify`: p-verify/05_correction_20261129.md, p-verify/14_k_pattern_analysis.md, p-verify/15_output_v16.txt, p-verify/15_verify_k_pattern.py, p-verify/16_test_k_pattern.py, p-verify/18_output.txt 외
 
 ## AI·사람 작업 순서 (요약)
 
