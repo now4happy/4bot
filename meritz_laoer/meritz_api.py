@@ -1,5 +1,6 @@
 # ==========================================================
 # FILE: meritz_laoer/meritz_api.py   (MERITZ_LAOER v2.2.6 · 판 39 v2.12.0 1분봉)
+# v2.23.0 (2026-12-01): 판 66 — 토큰 만료 때 재발급 폭주 고침 (11-30 09:39·21:40 EGW00123 사례). 토큰이 만료되면 _call 이 틱마다 token(fresh=True) 로 새 토큰을 발급했는데, 발급 직후 토큰이 메리츠 쪽에 아직 유효하지 않은 상태에서 다음 틱이 또 새 토큰을 발급해 유효화가 계속 뒤로 밀림 — 3초 틱마다 EGW00123 반복되다 틱이 멈춘 뒤에야 살아남. 그래서 (1) fresh 발급은 최소 간격 안에는 캐시 토큰을 그대로 쓰고, (2) EGW00121/123 에는 같은 토큰으로 20초·40초 대기하며 최대 3번 재시도함. 주문·조회 경로 모두 같은 _call 을 씀
 # v2.22.0 (2026-11-28): 판 63 — 7번 역환전(달러→원화 자동환전) 추가 (아침 환전 전, 내일 필요액 남기고 초과분만, 하루 상한 공유)
 # v2.15.0 (2026-11-25, 판 41 할 일 1): modify_order 추가 — POST /trading/v1/overseas/orders/modify. 요청 본문 필드명 미확인(cancel·order 에서 확인된 필드 재사용으로 가정), 라이브 호출 안 해 봄
 # v2.12.0 (2026-11-24, 판 39 할 일 6): minute_candles(symbol, mrkt_cls_code, delayed) 추가 — GET /market/v1/overseas/candles/minutes (hour_cls_code=60). 응답 필드명 미확인 → 후보 키로 읽고 못 찾으면 MeritzError (값을 지어내지 않음)
@@ -35,6 +36,11 @@ from pathlib import Path
 BASE = os.environ.get("MERITZ_BASE_URL", "https://openapi.imeritz.com:9443")
 OK_CODES = {"0000", "0001", "5620", "5762", "5766", "5820", "5822"}
 ORDER_TYPES = {"LOC": ("32", "7"), "MOC": ("34", "7"), "LIMIT": ("01", "0")}
+# 토큰 재발급 폭주 방지 (2026-11-30 EGW00123 사례 — 판 66):
+#   발급 직후 토큰이 메리츠 쪽에 바로 유효하지 않을 수 있어, 만료 때마다 새 토큰을
+#   발급하면 유효화가 계속 뒤로 밀린다. fresh 발급 최소 간격 + 같은 토큰 재시도 대기로 끊음.
+TOKEN_FRESH_MIN_INTERVAL = 120   # fresh 토큰 발급 최소 간격 (초)
+TOKEN_RETRY_DELAYS = (20, 40)    # EGW00121/123 재시도 전 대기 (초) — 합 60초
 
 
 class MeritzError(RuntimeError):
@@ -82,6 +88,22 @@ class MeritzApi:
                     return c["token"]
             except (OSError, ValueError, KeyError):
                 pass
+        if fresh:
+            # 방금 발급한 토큰이 메리츠 쪽에 아직 유효하지 않을 수 있음 — 최소 간격 안에는
+            # 재발급하지 않고 캐시 토큰을 그대로 씀 (같은 키를 쓰는 MeritzApi 인스턴스가
+            # 여럿이어도 캐시 파일로 공유됨. 2026-11-30 EGW00123 폭주 원인).
+            # issued_at 이 없는 옛 캐시는 파일 mtime 으로 대신 봄.
+            try:
+                c = json.loads(self.token_cache.read_text())
+                issued_at = c.get("issued_at")
+                if issued_at is None:
+                    issued_at = self.token_cache.stat().st_mtime
+                if (c.get("key") == hashlib.sha256(self.key.encode()).hexdigest()[:12]
+                        and c.get("token")
+                        and time.time() - float(issued_at) < TOKEN_FRESH_MIN_INTERVAL):
+                    return c["token"]
+            except (OSError, ValueError, KeyError):
+                pass
         body = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": self.key,
                                        "client_secret": self.secret, "scope": "login"}).encode()
         req = urllib.request.Request(BASE + "/oauth2/token", data=body, method="POST",
@@ -92,8 +114,9 @@ class MeritzApi:
         except urllib.error.HTTPError as e:
             raise MeritzError(f"토큰 발급 실패 HTTP {e.code}")
         tok, ttl = d["access_token"], int(d.get("expires_in", 43200))
+        now = time.time()
         self.token_cache.parent.mkdir(parents=True, exist_ok=True)
-        self.token_cache.write_text(json.dumps({"token": tok, "exp": time.time() + ttl - 60,
+        self.token_cache.write_text(json.dumps({"token": tok, "exp": now + ttl - 60, "issued_at": now,
                                                 "key": hashlib.sha256(self.key.encode()).hexdigest()[:12]}))
         os.chmod(self.token_cache, 0o600)
         return tok
@@ -113,9 +136,18 @@ class MeritzApi:
             except ValueError:
                 raise MeritzError(f"HTTP {e.code} {path}")
         code = str(d.get("rsp_cd", ""))
-        if code in ("EGW00121", "EGW00123") and _retry:      # 토큰 만료
-            self.token(fresh=True)
-            return self._call(method, path, query, body, _retry=False)
+        if code in ("EGW00121", "EGW00123") and _retry:      # 토큰 만료 — 새 토큰은 발급 직후 바로 유효하지 않을 수 있어
+            self.token(fresh=True)                            # 같은 토큰으로 대기하며 재시도함 (재발급은 token() 이 최소 간격으로 막음)
+            last = None
+            for delay in TOKEN_RETRY_DELAYS:
+                time.sleep(delay)
+                try:
+                    return self._call(method, path, query, body, _retry=False)
+                except MeritzError as e:
+                    if "EGW00121" not in str(e) and "EGW00123" not in str(e):
+                        raise
+                    last = e
+            raise last
         if code == "EGW00200" and _retry:                    # 초당 한도
             time.sleep(1.2)
             return self._call(method, path, query, body, _retry=False)
