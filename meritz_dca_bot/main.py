@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # =====================================================================
 # FILE: meritz_dca_bot/main.py   (MERITZ_DCA v1.1.1)
+# v1.4.0 (2026-12-01): 판 70 — 매도 실패 즉시 알림 구멍 메움. 익절 definite 거절과 분할매도 실패(거절·불확실 전부)에도 익절 불확실과 같은 수준의 즉시 알림(패널 + hub critical, 당일 1번·동일 사유 기준). 즉시 알림이 간 종목은 10:20 ET 미진행 알람 목록에서 뺌. 매매 판단·수량·재시도 규칙 변경 없음
 # v1.3.9 (2026-11-28): 판 64 — 6번 남은 이모티콘 3곳 추가 (표시만. 요청 처리·검증·저장·주문·장부·환전 그대로)
 # v1.3.8 (2026-11-28): 판 61 — bridge 답장 이모티콘 구분 추가 (표시만. 요청 처리·검증·저장·주문·장부·환전 그대로)
 # v1.3.7 (2026-11-28): 판 60 — 알림 이모티콘 구분 추가 (표시만. 매매 판단·수량·가격·주문·장부·환전 그대로)
@@ -246,6 +247,41 @@ def _decide(sym, decision, outcome, reason=None, s=None, aref=None, daily=False,
 def _rejected(e) -> bool:
     """증권사가 거절한 주문(체결 안 됨)인지. 메리츠 오류는 'API 코드' 로 시작. 응답 끊김·시간초과는 False"""
     return isinstance(e, (GateBlocked, WarnNeeded)) or (isinstance(e, MeritzError) and str(e).startswith("API "))
+
+_SELL_FAIL_ALERTED = {}   # 판 70: 매도 실패 즉시 알림이 간 종목 → {종목: ET 날짜}. 미진행 알람에서 제외해 같은 실패를 두 번 알리지 않음
+
+
+def _sell_fail_code(why):
+    """실패 사유 정규화 (당일 1번 가드 키용). 'API EGW00123 ...' → 'EGW00123', 그 외는 앞 40자."""
+    w = str(why or "")
+    if w.startswith("API "):
+        parts = w.split()
+        if len(parts) > 1:
+            return parts[1][:20]
+    return w[:40]
+
+
+def _sell_fail_alert(sym, kind, stage, why, cls, today_str):
+    """매도 실패 즉시 알림 (당일 1번, 동일 사유 기준). kind: 'take_profit'|'split_sell'.
+    stage: 익절 차수(숫자) 또는 None(분할매도). cls: 'rejected'(거절 확정) | 'unsure'(응답 없음).
+    기존 익절 불확실 알림 형식을 그대로 씀. 알림이 나가면 _SELL_FAIL_ALERTED에 기록해 미진행 알람에서 뺌."""
+    code = _sell_fail_code(why)
+    if not RL.once(f"{sym}|sell_fail|{kind}|{stage}|{cls}|{code}"):
+        return False
+    _SELL_FAIL_ALERTED[sym] = today_str
+    label = f"{stage}차 익절 매도" if kind == "take_profit" else "분할매도"
+    if cls == "rejected":
+        title = f"⛔ [{sym} {label} 거절 — 확인 필요]"
+        body = (f"• 증권사가 매도를 거절했어요. 체결되지 않았습니다. 다음 사이클에 다시 시도합니다.\n"
+                f"• 메리츠 앱에서 거절 사유를 확인해 주세요.\n"
+                f"• 사유: {why}")
+    else:
+        title = f"⚠️ [{sym} {label} 응답 없음 — 확인 필요]"
+        body = (f"• 매도가 나갔는지 알 수 없어요. 다음 사이클에 메리츠 잔고를 확인하고 다시 판단합니다. 메리츠 앱에서 체결 여부도 확인해 주세요.\n"
+                f"• 사유: {why}")
+    send_panel(f"{title}\n{body}", [[{"text": "관제탑", "callback_data": "panel"}]])
+    _hub_alert(HUB_NAME, "critical", f"{sym} {label} {'거절' if cls == 'rejected' else '응답 없음'} — 확인 필요")
+    return True
 
 async def _order(kind, sym, side, size, ord_id, client, cur_p, step=None):
     """주문 1건. 보내기 바로 전에 안전장치를 다시 봄. 모의면 주문 API 를 부르지 않고 현재가 체결로 가정.
@@ -553,7 +589,13 @@ async def execute_us_step(client):
                         if not isinstance(sres, dict) or not str(sres.get("no") or "").strip():
                             tp_unknown = "주문 접수 응답에 주문번호 없음"
                     except Exception as oe:
-                        if _rejected(oe): raise    # 증권사가 거절한 주문(체결 안 됨) → 기존처럼 실패 처리
+                        if _rejected(oe):
+                            # 판 70: 거절도 즉시 알림 (전에는 fail_reasons만 남고 10:20 ET 미진행 알람으로만 감)
+                            why = str(oe)[:160]
+                            fail_reasons[sym] = why
+                            RL.err("stock_step", oe, event_type="decision", sym_ref=RL.ref(sym), mode=s.get("s_mode"))
+                            _sell_fail_alert(sym, "take_profit", target_stg, why, "rejected", today_str)
+                            continue
                         tp_unknown = f"응답 없음: {str(oe)[:120]}"
                     if tp_unknown:
                         s["tp_check"] = {"stage": target_stg, "qty": sell_q, "broker_qty": broker_q, "date": today_str, "why": tp_unknown[:120]}
@@ -619,7 +661,15 @@ async def execute_us_step(client):
                 if not await stock_trade_allowed(sym): _decide(sym, "split_sell", "skipped", "trade_not_allowed", s); continue
                 _decide(sym, "split_sell", "ok", None, s, _snap(sym, s, cur_price=cur_p, avg_price=avg_p, qty=qty, sell_qty=sq, remain_days=rem_days))
                 oid = f"s_{today_str}_{sym}"
-                await _order("split_sell", sym, "sell", sq, oid, client, cur_p, step={"day_after": s_day + 1, "target": s_target})
+                try:
+                    await _order("split_sell", sym, "sell", sq, oid, client, cur_p, step={"day_after": s_day + 1, "target": s_target})
+                except Exception as oe:
+                    # 판 70: 분할매도 실패도 즉시 알림 (전에는 fail_reasons만 남고 10:20 ET 미진행 알람으로만 감)
+                    why = str(oe)[:160]
+                    fail_reasons[sym] = why
+                    RL.err("stock_step", oe, event_type="decision", sym_ref=RL.ref(sym), mode=s.get("s_mode"))
+                    _sell_fail_alert(sym, "split_sell", None, why, "rejected" if _rejected(oe) else "unsure", today_str)
+                    continue
                 s["last_exec_date"] = today_str; fail_reasons.pop(sym, None)   # audit-fix 6-9: 일차는 체결 확인 때 올림
                 logs.append(f"📤 {sym}: 분할매도 주문 접수 ({sq}주 / 체결 확인 뒤 {s_day+1}/{s_target}일차)"); await save_merged(cfg, sym); continue
             elif s_mode == "sell": _decide(sym, "split_sell", "skipped", "no_holding", s, daily=True)
@@ -643,7 +693,8 @@ async def check_missed_trades_alert(client):
     alert_key = "last_fail_alert_us"
     if cfg.get(alert_key) == today_str: return
     if _MKT["code"] and _MKT["code"] != "004": return            # 휴장일에는 미진행 알림 없음
-    missed = [f"• {sym}: {fail_reasons.get(sym, '잔고/거래시간 확인 필요')}" for sym, s in cfg.get("stocks", {}).items() if s.get("enabled", True) and s.get("currency") != "KRW" and s.get("s_mode") not in ["decision", "pause"] and s.get("last_exec_date") != today_str]
+    # 판 70: 즉시 알림이 이미 간 종목은 미진행 알람에서 뺌 (같은 실패를 두 번 알리지 않음)
+    missed = [f"• {sym}: {fail_reasons.get(sym, '잔고/거래시간 확인 필요')}" for sym, s in cfg.get("stocks", {}).items() if s.get("enabled", True) and s.get("currency") != "KRW" and s.get("s_mode") not in ["decision", "pause"] and s.get("last_exec_date") != today_str and _SELL_FAIL_ALERTED.get(sym) != today_str]
     if missed:
         RL.ev("decision", "missed_trade_alert", "ok", None, actor="scheduler", market="US", count=len(missed))
         cfg[alert_key] = today_str; await DcaConfigManager.save(cfg)

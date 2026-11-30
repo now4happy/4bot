@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
 # FILE: meritz_laoer/main.py   (MERITZ_LAOER v2.7.0 · 판 62 v2.21.0)
+# v2.23.0 (2026-12-01): 판 70 — 매도 실패 알림 구멍 메움. 틱이 매도 판단 전에 죽으면(시세·잔고·미체결·시장 상태 조회 실패) 핸들러 알림에 어느 조회가 실패했는지 문맥을 붙임. 신호가 있었다고 단정하지 않음. 하루 1번 게이트 그대로. 매매 판단·수량 변경 없음
 # v2.22.0 (2026-11-28): 판 63 — 7번 역환전(달러→원화 자동환전) 추가 (아침 환전 전, 내일 필요액 남기고 초과분만, 하루 상한 공유)
 # v2.21.0 (2026-11-28, 판 62 — 암살자 알림 HTML 태그 제거, 표시만. 매매 로직·게이트 판정 그대로)
 # v2.20.0 (2026-11-27, 판 59 — BOT_VERSION 은 v2.7.0 그대로): 체결 알림·스나이퍼 매수 접수·미체결 취소 메시지에 이모티콘 구분 추가 (표시만 바꿈). ① 체결 알림 머리말 ✅ + 다음 매도 🎯·다음 매수 🛒 (fill_alert_text에서만 붙이고 trigger_lines()는 안 건드려 상황판은 그대로) ② 매수 접수 🛒·실패/응답 못 받음 ⚠️ ③ 미체결 취소 ⏰. 매매 로직·수량·가격·60초 규칙 변경 없음
@@ -1358,7 +1359,7 @@ def run_order_day(s, api, note, live):
 
 
 # ---------------------------------------------------------------- v2.2.20 판 22 스나이퍼 모드 (장중 틱)
-_SNIPER = {"last": 0.0, "last_buy": 0.0, "err_day": ""}
+_SNIPER = {"last": 0.0, "last_buy": 0.0, "err_day": "", "tick_fail_step": ""}   # 판 70: tick_fail_step — 이번 틱에서 매도 판단 전 어느 조회가 실패했는지 (핸들러 알림 문맥용)
 
 
 class SniperApi:
@@ -1441,6 +1442,17 @@ def menu_poll():
         logging.warning(f"텔레그램 메뉴 처리 오류: {type(e).__name__} {getattr(e, 'code', '')}".strip())
 
 
+def _sniper_tick_error_text(e):
+    """판 70: 틱 핸들러 알림 문구. 매도 판단 전 조회가 실패했으면 어느 조회인지 문맥을 붙임.
+    tick_fail_step이 비어 있으면(조회 이후 단계에서 죽었거나 암살자 등) 예전 일반 문구 그대로.
+    신호가 있었다고 단정하지 않음 — 조회가 실패해 매도 여부를 확인하지 못했다는 뜻만 적음."""
+    step = _SNIPER.get("tick_fail_step") or ""
+    if step:
+        return (f"스나이퍼 확인 중 오류가 났어요 ({type(e).__name__}) — 매도 판단 전 {step} 실패로 매도 여부를 확인하지 못했어요. "
+                f"이미 낸 주문은 그대로예요. 서버 로그를 확인해 주세요.")
+    return f"스나이퍼 확인 중 오류가 났어요 ({type(e).__name__}) — 이미 낸 주문은 그대로예요. 서버 로그를 확인해 주세요."
+
+
 def sniper_fast_wait(total, s, api, note, sleep=time.sleep, mono=time.monotonic):
     """loop() 의 idle(30) 자리 (스나이퍼 켜짐일 때): total 초 동안 틱 간격(SN.tick_gap)마다 run_sniper_tick 을 돌림. 틱 사이엔 sleep + 3초에 한 번 텔레그램 메뉴 확인.
     틱 결과가 QUIET_TICK(할 일 없음)이거나 창이 닫히면 남은 시간은 예전처럼 idle 로 기다림. 간격이 total 이상이면(30초로 되돌린 설정) 곧바로 idle(total)"""
@@ -1465,7 +1477,7 @@ def sniper_fast_wait(total, s, api, note, sleep=time.sleep, mono=time.monotonic)
             logging.exception(f"스나이퍼 확인 중 오류: {type(e).__name__}")
             if _SNIPER["err_day"] != n.strftime("%Y-%m-%d"):
                 _SNIPER["err_day"] = n.strftime("%Y-%m-%d")
-                note.send(f"스나이퍼 확인 중 오류가 났어요 ({type(e).__name__}) — 이미 낸 주문은 그대로예요. 서버 로그를 확인해 주세요.")
+                note.send(_sniper_tick_error_text(e))
             break
         ticks += 1
         if r in QUIET_TICK:
@@ -1984,6 +1996,7 @@ def run_sniper_tick(s, api, note):
     """v2.2.20 스나이퍼 한 번치 (실거래만, loop 가 09:30 ET ~ 체결 반영 시각 전에 부름. 간격 = intraday_sell_check_sec, 최소 30초). 순서:
     ① 오늘 기록이 없으면 만듦 ② 체결 확인 → 매도·스나이퍼 매수 체결은 즉시 장부·F에 반영 (탑쌓기 매수는 run_sync) ③ 체결 알림 ④ 잔고 = 예상 확인 (다르면 보류)
     ⑤ 시세를 분 단위로 모음(RSI 용) ⑥ F별 목표에 닿으면 그 F 전량 지정가 매도 (정규장·장후, 16:10 전까지) ⑦ 60초마다 눌림·돌파 신호 → F 완성 기준 금액의 남은 몫만큼 지정가 매수 (정규장·16:00 전까지, 15:30 뒤 돌파 차단)"""
+    _SNIPER["tick_fail_step"] = ""   # 판 70: 이번 틱 매도 판단 전 조회 실패 기록 (핸들러 알림 문맥용 — 틱 시작 때 비움)
     if now_et().time() >= OPEN_TIME_ET and time.time() - _SNIPER.get("last_poll", 0.0) >= ASSASSIN_POLL_SEC:      # 판 38: 틱이 04:00 부터 돌아도 1분 봉 모으기는 예전 시각(09:30 ET~) 그대로. 판 40: 틱이 1.5초가 돼도 30초 간격
         _SNIPER["last_poll"] = time.time()
         assassin_poll(s, api, note)                                # 판 41: 1분 봉 모으기 + 암살자 모의 지표 (바벨 켜짐과 무관)
@@ -2042,11 +2055,13 @@ def run_sniper_tick(s, api, note):
         send_fill_alerts(s, api, note, cfg, m, mark, items, d, sim)
     except Exception as e:
         logging.warning(f"체결 알림 중 오류 {type(e).__name__}")
+    _SNIPER["tick_fail_step"] = "시장 상태 조회"   # 판 70
     status = str(api.us_market_status())
     if status not in SN.SELL_STATUS:                       # 판 38: 프리마켓(003) 포함. 그 밖 코드(야간 등)는 메리츠 접수 여부 미확인이라 안 냄
         return "장 닫힘"
     if not SN.sell_ok(status, n):                          # 판 38: 원작 매도 창 — 평일 04:00~04:06 ET 7분만 닫힘 (이 7분은 매수 창도 아님)
         return "매도 창 밖"
+    _SNIPER["tick_fail_step"] = "시세 조회"   # 판 70
     try:
         px = float(api.price(s["symbol"], s["price_market"])["price"])
     except MeritzError as e:
@@ -2059,6 +2074,7 @@ def run_sniper_tick(s, api, note):
     SN.trail_tick(sim, s, px, now_t, ss)                                    # 판 32: 1층 트레일링 (원작 슬롯, 메모리에만 — 상태 파일에 저장 안 함, 재시작하면 다시 계산)
     SN.update_peak(ss, SN.layer_count(SN.active_floors(sim)), q)            # 판 23 수정1 S3: 이번 사이클 최고 층수 (눌림 깊이 잠금) — 상태 파일에 저장
     SN.save_state(cfg, ss)
+    _SNIPER["tick_fail_step"] = "잔고 조회"   # 판 70
     hold, sellable, exch_vid = api.holding(s["symbol"])
     if hold != q:
         _warn_once(cfg, mark, m, "hold", note, f"오늘 체결 반영 뒤 예상 {q}주 ≠ 메리츠 잔고 {hold}주 — 스나이퍼 매매를 보류하고 계속 확인해요 (체결 조회가 늦은 것일 수 있음)")
@@ -2089,6 +2105,7 @@ def run_sniper_tick(s, api, note):
     busy |= TW.merged_floor_ids(sim, [x.get("no") for x in m["orders"] if isinstance(x, dict) and x.get("side") == "SELL"])      # v2.16.0 판 43 Q1: 방금 판 잔여분이 합쳐진 F는 오늘 매도 안 함
     need_q = sum(o["qty"] for o in SN.plan_sells(s, sim, px, 10 ** 9, skip_ids=busy, skip_boxes=busy_boxes)[0])       # 판 31 질문 3: 원작식 — 목표 수량을 먼저 구하고 매도가능이 그만큼 될 때까지 2초(0.25초 간격) 기다림
     if need_q > 0:
+        _SNIPER["tick_fail_step"] = "잔고 조회"   # 판 70: 매도 수량 확인 중 잔고 조회
         sellable = SN.wait_sellable(lambda: getattr(api, "raw", api).holding(s["symbol"])[1], need_q)      # 판 40: 캐시 말고 지금 값
     sells, _sn = SN.plan_sells(s, sim, px, max(0, int(sellable)), skip_ids=busy, skip_boxes=busy_boxes, ext=(status == MKT_AFTER))      # v2.6.0: 버킷별 매도 자동 (미완성 F: 버킷마다 자기 평단 기준 — 공격 버킷 +1.5% · 나머지 +1.0%, 그 버킷만 전량). 판 24 선택 질문은 안 부름
     tw_all, _tn, _tr = SN.tower_sells(s, sim, px, max(0, int(sellable) - sum(o["qty"] for o in sells)), skip_ids=busy | {a for a, _b in busy_boxes})      # 완성 F만 (탑 매도 +10% → 50%)
@@ -2099,12 +2116,14 @@ def run_sniper_tick(s, api, note):
         _warn_once(cfg, mark, m, "tower_sell_held", note, "탑 매도 목표에 닿았지만 하루 매도 F 수(" + str(TW.sell_layers(s)) + ")를 넘어 주문은 안 냄: " + ", ".join(f"{_nos.get(int(o['floor_id']), o['floor_id'])}F" for o in tw_held))
     sells = sells + [dict(o, type="LIMIT") for o in tw_pick]
     if sells:
+        _SNIPER["tick_fail_step"] = "미체결 조회"   # 판 70: open_rows가 None이면 여기서 직접 조회
         if foreign_open_sells(open_rows if open_rows is not None else api.open_orders_today(s["symbol"]), m, rows):
             _warn_once(cfg, mark, m, "open_sell", note, "이 계좌에 SOXL 매도 미체결 주문이 이미 있어 스나이퍼 매도를 안 냄 (수동 확인)")
             sells = []
         elif not exch:
             _warn_once(cfg, mark, m, "exch", note, "거래소 번호를 알 수 없어 스나이퍼 매도를 못 냄 — 설정에 거래소 번호를 넣어 주세요")
             sells = []
+    _SNIPER["tick_fail_step"] = ""   # 판 70: 여기부터는 매도 판단 전 조회가 아님 (매도 루프·매수 단계에서 죽으면 일반 문구)
     if sells:
         results, errs_all, placed = [], [], []
         for sel in sells:
@@ -2952,7 +2971,7 @@ def loop():
                         logging.exception(f"스나이퍼 확인 중 오류: {type(e).__name__}")
                         if _SNIPER["err_day"] != n.strftime("%Y-%m-%d"):
                             _SNIPER["err_day"] = n.strftime("%Y-%m-%d")
-                            note.send(f"스나이퍼 확인 중 오류가 났어요 ({type(e).__name__}) — 이미 낸 주문은 그대로예요. 서버 로그를 확인해 주세요.")
+                            note.send(_sniper_tick_error_text(e))
             elif n.weekday() < 5 and ot <= n.time() <= dl:
                 api = api or MeritzApi(s["key_file"], os.path.join(state, "data", "meritz_token.json"))
                 run_order_day(s, api, note, live)
