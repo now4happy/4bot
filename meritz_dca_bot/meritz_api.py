@@ -1,5 +1,6 @@
 # ==========================================================
 # FILE: meritz_dca_bot/meritz_api.py   (MERITZ_DCA v1.0.1)
+# v1.3.3 (2026-12-01): 판 67 — 토큰 만료 때 재발급 폭주 고침 (7번 판 66과 같은 수정 이식. 11-30 7번 EGW00123 사례: 토큰 만료 때마다 호출마다 새 토큰을 발급하면 발급 직후 토큰이 유효해지기도 전에 다음 토큰이 나와 유효화가 계속 밀림. fresh 발급 120초 최소 간격 + 같은 토큰으로 20초·40초 대기 재시도)
 # v1.3.2 (2026-11-19, audit-fix 6-6): usd_estimated_or_zero 추가, get_buying_power 가 이 값(estm_frcr_amt)을 돌려줌 — 주문 검사·SGOV·자동환전·브리핑이 같은 달러 잔고 소스(usd_estimated)
 # 메리츠증권 Open API — 메리츠 적립 봇(meritz_dca)용. 3번 toss_api.py 자리를 대신함 (미국주식만)
 # v1.2.5 (2026-11-14): 시세 0 이하를 거부해 다음 거래소 조회 허용.
@@ -29,6 +30,11 @@ from zoneinfo import ZoneInfo
 
 BASE = os.environ.get("MERITZ_BASE_URL", "https://openapi.imeritz.com:9443")
 OK_CODES = {"0000", "0001", "5620", "5762", "5766", "5820", "5822"}
+# 토큰 재발급 폭주 방지 (2026-11-30 7번 EGW00123 사례 — 판 67, 판 66 이식):
+#   발급 직후 토큰이 메리츠 쪽에 바로 유효하지 않을 수 있어, 만료 때마다 새 토큰을
+#   발급하면 유효화가 계속 뒤로 밀린다. fresh 발급 최소 간격 + 같은 토큰 재시도 대기로 끊음.
+TOKEN_FRESH_MIN_INTERVAL = 120   # fresh 토큰 발급 최소 간격 (초)
+TOKEN_RETRY_DELAYS = (20, 40)    # EGW00121/123 재시도 전 대기 (초) — 합 60초
 EST_TZ = ZoneInfo("America/New_York")
 PRICE_MARKETS = ("OQ", "NY", "AX")                      # 미국 시세 거래소 구분 (나스닥·뉴욕·아멕스/아카)
 VENDOR_FALLBACK = {"OQ": "0537", "NY": "0321", "AX": "0066"}   # 공식 명세 예시값 (거래소 조회가 실패할 때만)
@@ -81,6 +87,21 @@ class MeritzApi:
                     return c["token"]
             except (OSError, ValueError, KeyError):
                 pass
+        if fresh:
+            # 방금 발급한 토큰이 메리츠 쪽에 아직 유효하지 않을 수 있음 — 최소 간격 안에는
+            # 재발급하지 않고 캐시 토큰을 그대로 씀 (캐시 파일로 공유됨. 2026-11-30 7번 EGW00123 폭주 원인).
+            # issued_at 이 없는 옛 캐시는 파일 mtime 으로 대신 봄.
+            try:
+                c = json.loads(self.token_cache.read_text())
+                issued_at = c.get("issued_at")
+                if issued_at is None:
+                    issued_at = self.token_cache.stat().st_mtime
+                if (c.get("key") == kfp
+                        and c.get("token")
+                        and time.time() - float(issued_at) < TOKEN_FRESH_MIN_INTERVAL):
+                    return c["token"]
+            except (OSError, ValueError, KeyError):
+                pass
         body = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": self.key,
                                        "client_secret": self.secret, "scope": "login"}).encode()
         req = urllib.request.Request(BASE + "/oauth2/token", data=body, method="POST",
@@ -91,8 +112,9 @@ class MeritzApi:
         except urllib.error.HTTPError as e:
             raise MeritzError(f"토큰 발급 실패 HTTP {e.code}")
         tok, ttl = d["access_token"], int(d.get("expires_in", 43200))
+        now = time.time()
         self.token_cache.parent.mkdir(parents=True, exist_ok=True)
-        self.token_cache.write_text(json.dumps({"token": tok, "exp": time.time() + ttl - 60, "key": kfp}))
+        self.token_cache.write_text(json.dumps({"token": tok, "exp": now + ttl - 60, "issued_at": now, "key": kfp}))
         os.chmod(self.token_cache, 0o600)
         return tok
 
@@ -111,9 +133,18 @@ class MeritzApi:
             except ValueError:
                 raise MeritzError(f"HTTP {e.code} {path}")
         code = str(d.get("rsp_cd", ""))
-        if code in ("EGW00121", "EGW00123") and _retry:      # 토큰 만료
-            self.token(fresh=True)
-            return self._call(method, path, query, body, _retry=False)
+        if code in ("EGW00121", "EGW00123") and _retry:      # 토큰 만료 — 새 토큰은 발급 직후 바로 유효하지 않을 수 있어
+            self.token(fresh=True)                            # 같은 토큰으로 대기하며 재시도함 (재발급은 token() 이 최소 간격으로 막음)
+            last = None
+            for delay in TOKEN_RETRY_DELAYS:
+                time.sleep(delay)
+                try:
+                    return self._call(method, path, query, body, _retry=False)
+                except MeritzError as e:
+                    if "EGW00121" not in str(e) and "EGW00123" not in str(e):
+                        raise
+                    last = e
+            raise last
         if code == "EGW00200" and _retry and method == "GET":   # 초당 한도 (주문은 다시 보내지 않음)
             time.sleep(1.2)
             return self._call(method, path, query, body, _retry=False)
