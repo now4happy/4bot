@@ -2,6 +2,7 @@
 # ==========================================================
 # FILE: /opt/bot-office/meritz_client.py   (MERITZ_CLIENT_vNEXT)
 # V1.1: 예약주문 발주 시간 선택 (장개시 0 / 장마감 10분 전 1 / 장마감 30분 전 2 / 장개시 30분 후 3)
+# v1.6.2 (2026-12-01): 판 68 — POST 자동 재전송 중단 (세라핀 검토 반영). EGW00121/123·EGW00200 재시도는 조회(GET)만 함. 예약주문·예약취소·환전 POST는 EGW를 받으면 즉시 올리고 호출부가 대조 뒤에만 재전송함.
 # v1.6.1 (2026-12-01): 판 67 — 토큰 만료 때 재발급 폭주 고침 (7번 판 66과 같은 수정 이식. 11-30 7번 EGW00123 사례: 토큰 만료 때마다 호출마다 새 토큰을 발급하면 발급 직후 토큰이 유효해지기도 전에 다음 토큰이 나와 유효화가 계속 밀림. fresh 발급 120초 최소 간격 + 같은 토큰으로 20초·40초 대기 재시도)
 # V1.2: 살아 있는 예약주문 목록 조회 (앱에서 직접 취소한 건 구분)
 # V1.3: USD 추정 예수금 조회(estm_frcr_amt) + 환전 적용환율/환전신청 초안 (버튼·명령에 연결하지 않음)
@@ -101,7 +102,7 @@ class Meritz:
             except ValueError:
                 raise MeritzError(f"HTTP {e.code} {path}")
         code = str(d.get("rsp_cd", ""))
-        if code in ("EGW00121", "EGW00123") and _retry:      # 토큰 만료 — 새 토큰은 발급 직후 바로 유효하지 않을 수 있어
+        if code in ("EGW00121", "EGW00123") and _retry and method == "GET":   # 토큰 만료 — 조회만 재시도. POST는 자동 재전송 안 함 (판 68, 세라핀 검토: EGW가 업무 처리 전 거절이라는 공식 보장 없음)
             self.token(fresh=True)                            # 같은 토큰으로 대기하며 재시도함 (재발급은 token() 이 최소 간격으로 막음)
             last = None
             for delay in TOKEN_RETRY_DELAYS:
@@ -113,7 +114,7 @@ class Meritz:
                         raise
                     last = e
             raise last
-        if code == "EGW00200" and _retry:                    # 초당 한도
+        if code == "EGW00200" and _retry and method == "GET":   # 초당 한도 (주문은 다시 보내지 않음)
             time.sleep(1.2)
             return self._call(method, path, query, body, _retry=False)
         if code not in OK_CODES:

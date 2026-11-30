@@ -1,5 +1,6 @@
 # ==========================================================
 # FILE: meritz_dca_bot/meritz_api.py   (MERITZ_DCA v1.0.1)
+# v1.3.4 (2026-12-01): 판 68 — POST 자동 재전송 중단 (세라핀 검토 반영). EGW00121/123 재시도는 조회(GET)만 함. 주문·환전 POST는 EGW를 받으면 즉시 올리고 호출부가 대조 뒤에만 재전송함.
 # v1.3.3 (2026-12-01): 판 67 — 토큰 만료 때 재발급 폭주 고침 (7번 판 66과 같은 수정 이식. 11-30 7번 EGW00123 사례: 토큰 만료 때마다 호출마다 새 토큰을 발급하면 발급 직후 토큰이 유효해지기도 전에 다음 토큰이 나와 유효화가 계속 밀림. fresh 발급 120초 최소 간격 + 같은 토큰으로 20초·40초 대기 재시도)
 # v1.3.2 (2026-11-19, audit-fix 6-6): usd_estimated_or_zero 추가, get_buying_power 가 이 값(estm_frcr_amt)을 돌려줌 — 주문 검사·SGOV·자동환전·브리핑이 같은 달러 잔고 소스(usd_estimated)
 # 메리츠증권 Open API — 메리츠 적립 봇(meritz_dca)용. 3번 toss_api.py 자리를 대신함 (미국주식만)
@@ -133,7 +134,7 @@ class MeritzApi:
             except ValueError:
                 raise MeritzError(f"HTTP {e.code} {path}")
         code = str(d.get("rsp_cd", ""))
-        if code in ("EGW00121", "EGW00123") and _retry:      # 토큰 만료 — 새 토큰은 발급 직후 바로 유효하지 않을 수 있어
+        if code in ("EGW00121", "EGW00123") and _retry and method == "GET":   # 토큰 만료 — 조회만 재시도. POST는 자동 재전송 안 함 (판 68, 세라핀 검토: EGW가 업무 처리 전 거절이라는 공식 보장 없음)
             self.token(fresh=True)                            # 같은 토큰으로 대기하며 재시도함 (재발급은 token() 이 최소 간격으로 막음)
             last = None
             for delay in TOKEN_RETRY_DELAYS:
