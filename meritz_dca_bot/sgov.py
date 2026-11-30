@@ -1,5 +1,8 @@
 # =====================================================================
 # FILE: meritz_dca_bot/sgov.py   (MERITZ_DCA v1.1.0)
+# v1.3.8 (2026-12-01): 판 66 — 관문 (a) 환율 자료: FRED 기본 + 야후 자동 폴백. FRED 요청의 meritz-dca User-Agent 제거(requests 기본값), 한 번에 한 출처의 전체 시계열만 사용(이어붙이지 않음),
+#   cache_newer 는 같은 출처 안에서만, 캐시에 provider·primary_ok_kst 기록, 두 출처의 (a) 판정이 다르면 source_disagree 건너뜀 (관문 식·X·회차·수량·주문·환전·장부 그대로)
+#   Muse 검증 수정 (2026-12-01): 야후 받기에 브라우저 User-Agent 추가 — 서버에서 requests 기본 UA는 야후 429, 브라우저 UA는 200 확인
 # v1.3.7 (2026-11-28): 판 60 — 알림 이모티콘 구분 추가 (표시만. 매매 판단·수량·가격·주문·장부·환전 그대로)
 # v1.3.2 (2026-11-19, audit-fix 6-1): buy_cash_buffer_pct 값이 없을 때의 대체값 1.0 → 10.0 (설정 기본값과 맞춤). SGOV 매수 수량 계산(ORDER_BUFFER_PCT 10%)은 그대로
 # SGOV(미국 초단기 국채 ETF) 회차 적립 — NKE/QLD 적립과 같은 봇·같은 4번 계좌, 판단 공식은 완전히 따로.
@@ -11,7 +14,7 @@
 #   - 설정: 상태 파일의 최상위 "sgov" 블록 (stocks 옆). stocks["SGOV"] 로 넣지 않음
 #   - 모으기만: 익절·N7 배수·분할매도·½ 매수 없음
 #   - 환율 관문 2개 (둘 다 통과해야 매수, 아니면 그 회차는 맨 뒤로 붙임 — 다음 회차에 몰아 사지 않음)
-#     (a) 회차 날 메리츠 적용환율 < 최근 fx_avg_months(36)개월 USD/KRW 일별 종가 평균 (공개 자료, 하루 1번 받아 저장)
+#     (a) 회차 날 메리츠 적용환율 < 최근 fx_avg_months(36)개월 USD/KRW 일별 종가 평균 (공개 자료: FRED 기본, 안 되면 야후. 하루 1번 받아 저장)
 #         자료 받기 실패·기간 부족 → 그 회차 건너뜀 (안전 쪽: 매수 없음)
 #     (b) 회차 날 환율이 7일 전보다 skip_jump_pct(기본 1.5)% 이상 오름 → 건너뜀
 #   - 연속 건너뜀은 메뉴 설정(skip_cap_mode): review(기본) / proceed3
@@ -23,8 +26,9 @@
 import calendar
 import copy
 import requests
-from datetime import date, timedelta
+from datetime import date, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from t_core import *
 import bridge as BR   # v1.2.7: SGOV 알림 파일 (표준 라이브러리만)
@@ -35,6 +39,9 @@ CAP_MODES = {
     "proceed3": "3회째는 절대 조건만 통과하면 진행",
 }
 FX_HISTORY_URL_DEFAULT = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXKOUS"   # FRED 공개 CSV (키 없음)
+FX_HISTORY_URL_YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart/USDKRW=X?range=5y&interval=1d"   # v1.3.8: 폴백 (키 없음)
+FX_YAHOO_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"   # v1.3.8 Muse 검증 수정: 야후는 기본 UA를 429로 막아 브라우저 UA를 씀 (서버 확인)
+FRESH_DAYS = 10               # v1.3.8: 마지막 날짜가 이 안이면 최신 (weekly_jump 의 기존 10일 한도)
 HIST_RETRY_SEC = 1800          # 받기 실패 뒤 다시 시도까지 (그동안 관문 (a) = 실패)
 REF_TOLERANCE_DAYS = 3         # '7일 전' 환율이 그날 없으면 최대 3일 더 앞까지 찾음
 
@@ -64,9 +71,21 @@ _DAILY = {"day": ""}
 
 def HIST_FETCH(url):
     """공개 환율 자료 받기 (테스트에서 바꿔 끼움). 실패하면 예외"""
-    r = requests.get(url, headers={"User-Agent": "meritz-dca/" + BOT_VERSION}, timeout=15)
+    r = requests.get(url, timeout=15)   # v1.3.8: User-Agent 는 requests 기본값 (meritz-dca UA 는 FRED 에서 응답 없음 — 2026-12-01 서버 확인)
     r.raise_for_status()
     return r.content.decode("utf-8", "replace")
+
+
+def HIST_FETCH_YAHOO(url):
+    """v1.3.8: 폴백(야후) 받기 (테스트에서 바꿔 끼움). 실패하면 예외"""
+    r = requests.get(url, headers={"User-Agent": FX_YAHOO_USER_AGENT}, timeout=15)
+    r.raise_for_status()
+    return r.content.decode("utf-8", "replace")
+
+
+def HIST_NOW():
+    """v1.3.8: 야후 '당일 값 버림' 기준 시각 (테스트에서 바꿔 끼움)"""
+    return datetime.now(timezone.utc)
 
 
 # ---------------------------------------------------------------- 설정 블록
@@ -186,39 +205,124 @@ def _write_json(p, data):
     os.replace(tmp, p)
 
 
-async def get_history(today_kst: str):
-    """(종가 목록 또는 None, 이유). 하루 1번만 받음. 조회 실패 시 최근 캐시로 판단하며 캐시가 없으면 None."""
+def parse_history_yahoo(text: str, now=None) -> list:
+    """v1.3.8: 야후 v8 chart JSON → [(YYYY-MM-DD, 값)] 오름차순. 날짜는 응답의 exchangeTimezoneName 기준.
+    null·0 이하·유한하지 않은 값은 제외, 그 시간대의 오늘과 그 뒤 날짜는 버림(미완성 값). 형식 오류·중복 날짜는 예외."""
+    res = json.loads(text)["chart"]["result"][0]
+    tz = ZoneInfo(res["meta"]["exchangeTimezoneName"])
+    stamps, values = res["timestamp"], res["indicators"]["quote"][0]["close"]
+    if len(stamps) != len(values): raise ValueError("야후 날짜·값 개수 불일치")
+    today = (now or HIST_NOW()).astimezone(tz).date()
+    out = {}
+    for ts, v in zip(stamps, values):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0: continue
+        d = datetime.fromtimestamp(ts, tz).date()
+        if d >= today: continue
+        k = d.isoformat()
+        if k in out: raise ValueError("야후 중복 날짜 " + k)
+        out[k] = float(v)
+    return sorted(out.items())
+
+
+def _cache_provider(c: dict):
+    """캐시의 출처 "fred"/"yahoo"/None. provider 키가 없는 예전 캐시는 source 글자로 추정
+    (손으로 고친 메모 'FRED ... unreachable, Yahoo 대용' 때문에 yahoo 를 먼저 봄)"""
+    if c.get("provider"): return c["provider"]
+    src = str(c.get("source") or "").lower()
+    if "yahoo" in src: return "yahoo"
+    if "fred" in src: return "fred"
+    return None
+
+
+async def _fetch_series(fetch, parse, url, event):
+    """한 출처의 전체 시계열 받기·검사. 실패하면 None (오류만 기록)"""
+    try:
+        closes = parse(await asyncio.to_thread(fetch, url))
+        if len(closes) < 100: raise ValueError(f"자료 너무 적음 ({len(closes)}행)")
+        return closes
+    except Exception as e:
+        RL.err(event, e, event_type="external_call")
+        return None
+
+
+async def get_history(today_kst: str, months: int = 36, info=None):
+    """(종가 목록 또는 None, 이유). 하루 1번만 받음. 조회 실패 시 최근 캐시로 판단하며 캐시가 없으면 None.
+    v1.3.8 선택 순서 (한 번에 한 출처의 전체 시계열만, 이어붙이지 않음):
+      1) FRED 가 평균 검사 통과 + 마지막 날짜 10일 이내  2) 야후가 같은 조건
+      3) FRED 가 평균 검사 통과(14일 이내)              4) 기존 캐시 (낡았는지는 avg_months 가 판단)
+    info(dict)를 주면 provider(사용 출처)와, 오늘 두 출처를 다 받았을 때 alt(비교용 FRED 평균)를 채움."""
+    info = {} if info is None else info
     p = _state("fx_usdkrw_history.json")
     c = _read_json(p, {})
-    if c.get("fetched_kst") == today_kst and c.get("closes"):
-        return [tuple(x) for x in c["closes"]], "cache_today"
+
+    def from_cache(why):
+        info["provider"] = _cache_provider(c)
+        alt = c.get("alt")
+        if isinstance(alt, dict) and alt.get("day") == today_kst:
+            info["alt"] = alt            # 오늘 만든 비교값은 캐시로 판단해도 유지 (source_disagree 를 캐시가 우회하지 못하게)
+        return [tuple(x) for x in c["closes"]], why
+
+    alt0 = c.get("alt")
+    stale_alt = isinstance(alt0, dict) and alt0.get("day") == today_kst and alt0.get("months") != int(months)
+    if c.get("fetched_kst") == today_kst and c.get("closes") and not stale_alt:
+        return from_cache("cache_today")
     if _HIST["fail_day"] == today_kst and time.time() - _HIST["fail_ts"] < HIST_RETRY_SEC:
         # v1.2.9: 30분 안 다시 받지 않는 것은 유지하되, 캐시가 있으면 그걸로 판단한다.
         # 2026-11-16에 이 분기가 None을 돌려줘 관문 (a)(b)가 둘 다 실패해 건너뛴 것이 원인이다.
         # v1.2.5의 except 블록과 같은 cache_stale 이유를 쓴다.
         if c.get("closes"):
-            return [tuple(x) for x in c["closes"]], "cache_stale"
+            return from_cache("cache_stale")
         return None, "fetch_failed_recently"
+
+    def usable(series):
+        return series is not None and avg_months(series, today_kst, months)[2] is None
+
+    def fresh(series):
+        return usable(series) and _d(series[-1][0]) >= _d(today_kst) - timedelta(days=FRESH_DAYS)
+
     url = str(SETTINGS.get("sgov_fx_history_url") or FX_HISTORY_URL_DEFAULT)
-    try:
-        closes = parse_history_csv(await asyncio.to_thread(HIST_FETCH, url))
-        if len(closes) < 100: raise ValueError(f"자료 너무 적음 ({len(closes)}행)")
-    except Exception as e:
+    fred = await _fetch_series(HIST_FETCH, parse_history_csv, url, "sgov_fx_history")
+    provider, closes, src, alt = None, None, None, None
+    if fresh(fred):
+        provider, closes, src = "fred", fred, url
+    else:
+        yahoo = await _fetch_series(HIST_FETCH_YAHOO, parse_history_yahoo, FX_HISTORY_URL_YAHOO, "sgov_fx_history_yahoo")
+        if fresh(yahoo):
+            provider, closes, src = "yahoo", yahoo, FX_HISTORY_URL_YAHOO
+            if usable(fred):   # 둘 다 받았고 FRED 가 14일 이내 → 두 평균의 (a) 판정 비교용 (비교는 gate_inputs)
+                alt = {"day": today_kst, "provider": "fred", "months": int(months), "avg": avg_months(fred, today_kst, months)[0]}
+        elif usable(fred):
+            provider, closes, src = "fred", fred, url
+
+    if provider is None:       # 4) 새로 쓸 자료 없음 → 검사에 걸린 자료는 저장하지 않고 기존 캐시
         _HIST.update(fail_ts=time.time(), fail_day=today_kst)
-        RL.err("sgov_fx_history", e, event_type="external_call")
+        if fred is not None and c.get("closes"):   # FRED 수신 자체는 성공 → 수신일만 남김 (자료·fetched_kst 그대로)
+            c["primary_ok_kst"] = today_kst
+            _write_json(p, c)
         # v1.2.5: 최신 일별 종가가 전날 캐시에 남아 있을 수 있으므로 조회 실패 시 사용.
         if c.get("closes"):
-            return [tuple(x) for x in c["closes"]], "cache_stale"
+            return from_cache("cache_stale")
         return None, "fetch_failed"
+
     # v1.2.9: 새로 받은 자료가 기존 캐시보다 오래됐으면(FRED 지연 등) 캐시를 덮지 않는다.
-    # 2026-11-17 실측: FRED 마지막 종가 2026-11-06, 캐시 마지막 2026-11-13(Yahoo).
-    # 덮어쓰면 weekly_jump이 no_reference가 되고 avg_months도 14일이 지나면 history_stale이 된다.
+    # v1.3.8: 이 규칙은 같은 출처 안에서만. 출처가 바뀔 때는 위 선택 순서를 따른다 (야후에 고정되지 않게).
     # closes는 오름차순 정렬돼 있고, 날짜는 ISO 문자열이라 문자열 비교가 날짜 비교와 같다.
-    if c.get("closes") and closes and closes[-1][0] < c["closes"][-1][0]:
-        RL.ev("external_call", "sgov_fx_history", "ok", "cache_newer", actor="scheduler", rows=len(c["closes"]), last=c["closes"][-1][0])
-        return [tuple(x) for x in c["closes"]], "cache_newer"
-    _write_json(p, {"fetched_kst": today_kst, "source": url.split("?")[0], "closes": closes})
-    RL.ev("external_call", "sgov_fx_history", "ok", None, actor="scheduler", rows=len(closes), last=closes[-1][0])
+    if c.get("closes") and _cache_provider(c) == provider and closes[-1][0] < c["closes"][-1][0]:
+        changed = False
+        if fred is not None:
+            c["primary_ok_kst"] = today_kst; changed = True
+        if alt is not None:
+            c["alt"] = alt; changed = True
+        if changed: _write_json(p, c)
+        RL.ev("external_call", "sgov_fx_history", "ok", "cache_newer", actor="scheduler", rows=len(c["closes"]), last=c["closes"][-1][0], provider=provider)
+        return from_cache("cache_newer")
+    data = {"fetched_kst": today_kst, "source": src.split("?")[0], "provider": provider,
+            "primary_ok_kst": today_kst if fred is not None else str(c.get("primary_ok_kst") or ""), "closes": closes}
+    if alt is not None: data["alt"] = alt
+    _write_json(p, data)
+    RL.ev("external_call", "sgov_fx_history", "ok", None, actor="scheduler", rows=len(closes), last=closes[-1][0], provider=provider)
+    info["provider"] = provider
+    if alt is not None: info["alt"] = alt
     return closes, "fetched"
 
 
@@ -278,7 +382,10 @@ def weekly_jump(rate_today: float, today_kst: str, closes):
 async def gate_inputs(client, sg: dict, today_kst: str) -> dict:
     """관문 판단에 쓰는 값 모으기 (조회만). 어떤 실패도 예외 대신 값 None 으로 → 관문 실패 = 매수 없음"""
     out = {"rate": None, "avg": None, "avg_n": 0, "avg_why": None, "jump": None, "jump_basis": None, "jump_ref": None}
-    closes, hwhy = await get_history(today_kst)
+    months = int(_f(sg.get("fx_avg_months"), 36))
+    info = {}
+    closes, hwhy = await get_history(today_kst, months, info)
+    out["provider"] = info.get("provider")
     try:
         r = await asyncio.to_thread(client.api.fx_applied_rate)
         rate = float(r.get("rate"))
@@ -289,7 +396,12 @@ async def gate_inputs(client, sg: dict, today_kst: str) -> dict:
     if closes is None:
         out["avg_why"] = hwhy
     else:
-        out["avg"], out["avg_n"], out["avg_why"] = avg_months(closes, today_kst, int(_f(sg.get("fx_avg_months"), 36)))
+        out["avg"], out["avg_n"], out["avg_why"] = avg_months(closes, today_kst, months)
+    alt = info.get("alt")
+    if alt and out["rate"] and out["avg"]:
+        out["used_avg"], out["alt_avg"], out["alt_provider"] = out["avg"], float(alt["avg"]), alt["provider"]
+        if (out["rate"] < out["avg"]) != (out["rate"] < out["alt_avg"]):   # v1.3.8: 두 출처의 (a) 판정이 다름 → 건너뜀
+            out["avg"], out["avg_why"] = None, "source_disagree"
     if out["rate"]:
         out["jump"], out["jump_basis"], out["jump_ref"] = weekly_jump(out["rate"], today_kst, closes)
     return out
@@ -378,7 +490,8 @@ def _kst_day():
 
 def _gate_txt(gi, g, x, months=36):
     a = f"(a) 적용환율 {gi['rate']:.2f} {'<' if g['a_ok'] else '≥'} {int(months)}개월 평균 {gi['avg']:.2f}" if gi.get("rate") and gi.get("avg") \
-        else f"(a) 자료 없음 ({g['a_why']}) → 안전하게 건너뜀"
+        else (f"(a) 두 환율 자료의 판정이 다름 ({g['a_why']}) → 안전하게 건너뜀" if g["a_why"] == "source_disagree"
+              else f"(a) 자료 없음 ({g['a_why']}) → 안전하게 건너뜀")
     b = f"(b) 7일 전 대비 {gi['jump']:+.2f}% ({'기준 미만' if g['b_ok'] else f'{x:g}% 이상'}, {gi.get('jump_basis')})" if gi.get("jump") is not None \
         else "(b) 7일 전 환율 없음 → 건너뜀"
     return a, b
@@ -433,7 +546,8 @@ async def sgov_step(client, order_fn, today_str: str, live: bool) -> dict:
         a_txt, b_txt = _gate_txt(gi, g, x, _f(sg.get("fx_avg_months"), 36))
         sg["last_decision"] = {"date": today_str, "action": dec["action"], "why": dec.get("why"), "rate": gi.get("rate"),
                                "avg": round(gi["avg"], 4) if gi.get("avg") else None,
-                               "jump": round(gi["jump"], 4) if gi.get("jump") is not None else None, "basis": gi.get("jump_basis")}
+                               "jump": round(gi["jump"], 4) if gi.get("jump") is not None else None, "basis": gi.get("jump_basis"),
+                               "provider": gi.get("provider")}
         aref = RL.audit("sgov_decision_input", sym=sym, n=n_now, total=n_tot, x=x, mode=sg.get("skip_cap_mode"),
                         streak=sg.get("skip_streak"), streak_b=sg.get("skip_streak_b"), **{k: v for k, v in gi.items() if k != "closes"})
         if dec["action"] in ("skip_a", "skip_b"):
@@ -564,7 +678,7 @@ def build_sgov_view(cfg: dict, notice: str = ""):
         f"· 연속 건너뜀: {int(_f(sg.get('skip_streak')))}회 (7일 상승 연속 {int(_f(sg.get('skip_streak_b')))}회)",
         "─────────────────",
         "[건너뜀 규칙 — 다음 회차 판단부터 적용, 바꿔도 바로 사지 않음]",
-        f" • (a) 회차 날 적용환율이 최근 {int(_f(sg.get('fx_avg_months'), 36))}개월 평균보다 낮아야 매수 (적용환율=메리츠 API 값, 평균=FRED USD/KRW 일별 종가 평균 — 출처·기준이 달라 같은 잣대가 아님)",
+        f" • (a) 회차 날 적용환율이 최근 {int(_f(sg.get('fx_avg_months'), 36))}개월 평균보다 낮아야 매수 (적용환율=메리츠 API 값, 평균=공개 USD/KRW 일별 자료 평균, FRED 우선·안 되면 야후 — 출처·기준이 달라 같은 잣대가 아님)",
         f" • (b) 7일 전보다 {x:g}% 이상 오르면 건너뜀 (X = {x:g}%)",
         f" • 연속 건너뜀: {CAP_MODES.get(mode, mode)}",
         " • 건너뛴 회차는 맨 뒤로 붙임 (다음 회차에 몰아 사지 않음) — 총 매수 횟수가 계획보다 늘어난다 (총 회차 수 +1)",
@@ -573,7 +687,8 @@ def build_sgov_view(cfg: dict, notice: str = ""):
         f" • 보유 {q:g}주 · 원금 ${pr:,.2f} · 평단 ${(pr / q if q > 1e-9 else 0):.4f}",
         f" • 분배금 누적 ${_f(lg.get('distributions_usd')):,.2f} · SGOV 대기 달러 ${_f(sg.get('wait_usd')):,.2f} (다음 회차에 재투자)",
         f" • 최근 판단: {ld.get('date') or '-'} {act}" + (f" · 환율 {ld['rate']:.2f} / 평균 {ld['avg']:.2f}" if ld.get("rate") and ld.get("avg") else "")
-        + (f" · 7일 {ld['jump']:+.2f}%" if ld.get("jump") is not None else ""),
+        + (f" · 7일 {ld['jump']:+.2f}%" if ld.get("jump") is not None else "")
+        + (f" · 평균 자료 {ld['provider']}" if ld.get("provider") else ""),
     ]
     if probs: lines += ["설정 확인 필요:"] + ["   · " + p for p in probs[:5]]
     if notice: lines = [notice, ""] + lines
@@ -610,7 +725,7 @@ async def sgov_add_distribution(amount: float):
 
 
 async def sgov_preview_lines(client, cfg: dict, today_et: str) -> list:
-    """--check 용 미리보기 (조회만, 저장·주문 없음)"""
+    """--check 용 미리보기 (주문·설정 저장 없음. 단 gate_inputs 가 환율 캐시·적용환율 기록 파일은 쓸 수 있음)"""
     sg = sgov_block(copy.deepcopy(cfg)); sym = sg["symbol"]
     out = [f"- SGOV 회차 적립: {'켜짐' if sg.get('enabled') else '꺼짐'} · {int(_f(sg.get('tranches_done')))}/{int(_f(sg.get('tranches_total')))}회"
            f" · 다음 {sg.get('next_due_date') or '-'} · X {_f(sg.get('skip_jump_pct'), 1.5):g}% · {sg.get('skip_cap_mode')}"
@@ -620,7 +735,7 @@ async def sgov_preview_lines(client, cfg: dict, today_et: str) -> list:
     gi = await gate_inputs(client, sg, _kst_day())
     g = eval_gates(gi, _f(sg.get("skip_jump_pct"), 1.5))
     a, b = _gate_txt(gi, g, _f(sg.get("skip_jump_pct"), 1.5), _f(sg.get("fx_avg_months"), 36))
-    out += ["  " + a, "  " + b]
+    out += ["  " + a, "  " + b, f"  평균 자료 출처: {gi.get('provider') or '미확인'}"]
     if pre:
         out.append(f"  → 오늘 계획: 판단 없음 ({pre})")
         return out
