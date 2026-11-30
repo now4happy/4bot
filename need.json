@@ -1,28 +1,28 @@
 {
   "ok": true,
-  "as_of_kst": "2026-11-27 16:30:00",
+  "as_of_kst": "2026-11-30 16:30:00",
   "accounts": [
     {
       "name": "토스",
       "lines": [
         {
           "currency": "USD",
-          "holding": 15220.83,
-          "need": 1592.56,
+          "holding": 15597.1,
+          "need": 1591.16,
           "sufficient": true,
           "auto_fx": "unavailable"
         },
         {
           "label": "바벨 씨드",
           "currency": "USD",
-          "holding": 15220.83,
+          "holding": 15597.1,
           "need": 20000.0,
           "sufficient": false,
           "auto_fx": "unavailable"
         },
         {
           "currency": "KRW",
-          "holding": 0.0,
+          "holding": 29.0,
           "need": null,
           "sufficient": null,
           "auto_fx": "unavailable"
@@ -35,15 +35,15 @@
         {
           "label": "P",
           "currency": "USD",
-          "holding": 50.39,
-          "need": 0.0,
+          "holding": 892.61,
+          "need": 829.68,
           "sufficient": true,
           "auto_fx": "on"
         },
         {
           "label": "VR6",
           "currency": "USD",
-          "holding": 67.41,
+          "holding": 67.42,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on"
@@ -51,17 +51,17 @@
         {
           "label": "3번",
           "currency": "USD",
-          "holding": 862.87,
+          "holding": 157.49,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on"
         },
         {
-          "label": "SGOV 11/27",
+          "label": "SGOV 11/30",
           "currency": "USD",
-          "holding": 862.87,
-          "need": 736.9,
-          "sufficient": true,
+          "holding": 157.49,
+          "need": 715.895,
+          "sufficient": false,
           "auto_fx": "on"
         }
       ]
@@ -71,8 +71,8 @@
       "lines": [
         {
           "currency": "USD",
-          "holding": 1798.37,
-          "need": 1461.555,
+          "holding": 1753.05,
+          "need": 1360.195,
           "sufficient": true,
           "auto_fx": "unavailable"
         },
@@ -90,7 +90,7 @@
       "lines": [
         {
           "currency": "KRW",
-          "holding": 310318.709897,
+          "holding": 130248.118297,
           "need": 60000.0,
           "sufficient": true,
           "auto_fx": "na"
@@ -98,6 +98,6 @@
       ]
     }
   ],
-  "total_need_usd": 23791.015000000003,
+  "total_need_usd": 24496.93,
   "total_need_krw": 60000.0
 }
