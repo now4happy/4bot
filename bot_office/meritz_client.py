@@ -2,6 +2,7 @@
 # ==========================================================
 # FILE: /opt/bot-office/meritz_client.py   (MERITZ_CLIENT_vNEXT)
 # V1.1: 예약주문 발주 시간 선택 (장개시 0 / 장마감 10분 전 1 / 장마감 30분 전 2 / 장개시 30분 후 3)
+# v1.6.3 (2026-12-01): 판 69 — POST가 EGW00121/123으로 거절되면 오래된 캐시 토큰을 무효화하고 갱신함 (클로드 1번 검증 지적). 발급 120초 안에는 재발급 안 함 (유효화 지연은 GET 대기 재시도가 처리). POST 재전송 없음, 원래 오류 그대로. EGW00200은 토큰 갱신 안 함.
 # v1.6.2 (2026-12-01): 판 68 — POST 자동 재전송 중단 (세라핀 검토 반영). EGW00121/123·EGW00200 재시도는 조회(GET)만 함. 예약주문·예약취소·환전 POST는 EGW를 받으면 즉시 올리고 호출부가 대조 뒤에만 재전송함.
 # v1.6.1 (2026-12-01): 판 67 — 토큰 만료 때 재발급 폭주 고침 (7번 판 66과 같은 수정 이식. 11-30 7번 EGW00123 사례: 토큰 만료 때마다 호출마다 새 토큰을 발급하면 발급 직후 토큰이 유효해지기도 전에 다음 토큰이 나와 유효화가 계속 밀림. fresh 발급 120초 최소 간격 + 같은 토큰으로 20초·40초 대기 재시도)
 # V1.2: 살아 있는 예약주문 목록 조회 (앱에서 직접 취소한 건 구분)
@@ -87,6 +88,27 @@ class Meritz:
         return tok
 
     # ---------------- 호출
+    def _refresh_token_after_post_egw(self):
+        """POST가 EGW00121/123으로 거절됐을 때 오래된 캐시 토큰을 무효화하고 갱신함 (판 69).
+        발급 120초 안에는 재발급하지 않음 — 갓 발급한 토큰은 메리츠 쪽 유효화 지연일 수 있어
+        GET 경로의 20초·40초 대기 재시도가 처리함. POST는 다시 보내지 않음.
+        갱신 실패는 원래 EGW 오류를 유지하기 위해 조용히 넘김. (클로드 1번 검증 지적)"""
+        try:
+            c = json.loads(self.token_cache.read_text())
+            issued_at = c.get("issued_at")
+            if issued_at is None:
+                issued_at = self.token_cache.stat().st_mtime
+            if (c.get("key") != self.key[:6]
+                    or time.time() - float(issued_at) < TOKEN_FRESH_MIN_INTERVAL):
+                return
+            self.token_cache.unlink(missing_ok=True)
+        except (OSError, ValueError, KeyError):
+            return
+        try:
+            self.token(fresh=True)
+        except MeritzError:
+            pass
+
     def _call(self, method, path, query=None, body=None, _retry=True):
         url = BASE + path + ("?" + urllib.parse.urlencode(query) if query else "")
         h = {"authorization": "Bearer " + self.token(), "mac_address": _mac(),
@@ -117,6 +139,8 @@ class Meritz:
         if code == "EGW00200" and _retry and method == "GET":   # 초당 한도 (주문은 다시 보내지 않음)
             time.sleep(1.2)
             return self._call(method, path, query, body, _retry=False)
+        if code in ("EGW00121", "EGW00123") and method == "POST":   # 판 69: POST 거절 때 오래된 캐시 토큰만 갱신함 (재전송 없음 — 원래 오류를 그대로 올림)
+            self._refresh_token_after_post_egw()
         if code not in OK_CODES:
             msg = " — ".join(x for x in (d.get("rsp_msg"), d.get("rsp_sub_msg")) if x)
             raise MeritzError(f"{code} {msg}".strip())
