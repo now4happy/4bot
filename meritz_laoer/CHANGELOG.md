@@ -1,5 +1,10 @@
 # 메리츠 SOXL 하이브리드모드 변경 기록
 
+## v1.6.2 · 2026-12-01 10:57 (KST)
+- 파일: main.py, seed_adjust.py, sniper_mode.py, tg_menu.py, tower_strategy.py
+- 내용: 판 73: 버킷 시드·F 완성 기준 금액 분리, 재제출 (meritz_laoer v2.28.0, CHANGELOG v1.6.2)
+- 브랜치: staging
+
 ## v1.6.2 · 2026-12-01 (작성, 미적용)
 - 파일: meritz_laoer/tower_strategy.py, meritz_laoer/sniper_mode.py, meritz_laoer/seed_adjust.py, meritz_laoer/main.py, meritz_laoer/tg_menu.py, meritz_laoer/README.md
 - 내용: 판 73 (v2.28.0): 버킷 시드·F 완성 기준 금액 분리. 스나이퍼 새 F 목표 = F 완성 기준 금액, 매수 1번은 버킷 시드 기준. 설정 변경으로 F 자동 재편 안 함(F 완성 기준 금액 변경은 미리보기 + 승인). 승인 재편에서 BUG-6~10 수정. 표시 수정, F 목표 생성 기준(target_source) 기록. 재편으로 나뉜 F 는 '재편분리' 표시로 자동 합병 제외. 목표 금액이 같으면 기준이 달라도 합병. 시험 파일은 검토용(staging 에 안 올림)
