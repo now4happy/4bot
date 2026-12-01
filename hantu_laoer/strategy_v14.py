@@ -112,6 +112,35 @@ class V14Strategy:
                 pass
             return None
 
+    def _buy_price_cap(self, current_price, prev_close):
+        # [SOXL 6008 수정 2026-12-02] KIS 'Too Agg 30%' / 거래소 [6008] Limit Price Too Aggressive:
+        # 매수 LOC 지정가가 전달 시점 기준가보다 30% 이상 높으면 거절된다. V14 매수가는 낡은
+        # 평단($103.38) 기준이라 폭락장(시장가 ~$40)에서는 전량 거절돼 11-24 이후 SOXL 체결이
+        # 0건이 됐다. 매수 지정가를 실시간 기준가(current/prev 중 큰 값)의 1.20배로 상한을 둔다.
+        # 30% 밴드보다 10%p 여유를 둬 장전(03:05 EST)~전달(09:20 EST) 사이 야간 변동에도
+        # 걸리지 않게 한다. 매도는 방향이 반대라 이 검사를 안 받으므로 건드리지 않는다.
+        ref = max(self._safe_float(current_price), self._safe_float(prev_close))
+        if ref <= 0:
+            return 0.0
+        return math.floor(ref * 1.20 * 100) / 100.0
+
+    def _cap_buy_prices(self, orders, cap):
+        if cap <= 0:
+            return orders
+        capped = []
+        for o in orders:
+            if isinstance(o, dict) and str(o.get('side')) == 'BUY':
+                p = self._safe_float(o.get('price'))
+                if p > cap:
+                    new_o = o.copy()
+                    new_o['price'] = cap
+                    new_o['desc'] = f"🛡️상한_{str(o.get('desc', ''))}"
+                    logging.info(f"🛡️ 매수 지정가 상한(${cap}) 적용: {o.get('desc', '')} ${p} → ${cap}")
+                    capped.append(new_o)
+                    continue
+            capped.append(o)
+        return capped
+
     def _apply_wash_trade_shield(self, c_orders, b_orders):
         all_o = c_orders + b_orders
         has_sell_moc = any(isinstance(o, dict) and o.get('type') in ['MOC', 'MOO'] and o.get('side') == 'SELL' for o in all_o)
@@ -238,6 +267,7 @@ class V14Strategy:
         bonus_orders = []
         process_status = "예방적방어선"
         is_zero_start_fact = False
+        buy_cap = self._buy_price_cap(current_price, prev_close)
 
         if market_type == "REG":
             if is_rev_active or t_val > (split - 1):
@@ -277,6 +307,8 @@ class V14Strategy:
         
                     process_status = "♻️리버스(진행중)"
                 
+                core_orders = self._cap_buy_prices(core_orders, buy_cap)
+                bonus_orders = self._cap_buy_prices(bonus_orders, buy_cap)
                 core_orders, bonus_orders = self._apply_wash_trade_shield(core_orders, bonus_orders)
                 orders = core_orders + bonus_orders
                 
@@ -353,6 +385,8 @@ class V14Strategy:
             if q_base > 0:
                 bonus_orders.extend(sorted([{"side": "BUY", "price": math.floor((one_portion_amt / (q_base + n)) * 100) / 100.0, "qty": 1, "type": "LOC", "desc": f"🧲줍줍(+{n}주)"} for n in range(1, 6) if math.floor((one_portion_amt / (q_base + n)) * 100) / 100.0 > 0.01], key=lambda x: x['price'], reverse=True))
 
+            core_orders = self._cap_buy_prices(core_orders, buy_cap)
+            bonus_orders = self._cap_buy_prices(bonus_orders, buy_cap)
             core_orders, bonus_orders = self._apply_wash_trade_shield(core_orders, bonus_orders)        
             orders = core_orders + bonus_orders
             
