@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
 # FILE: meritz_laoer/main.py   (MERITZ_LAOER v2.7.0 · 판 62 v2.21.0)
+# v2.27.0 (2026-12-01): 판 72 — 역환전 확정 거절(3099)은 5분 뒤 재시도 (하루 최대 3회). 확정 거절은 환전이 안 나간 게 확실해서 재시도해도 중복 없음. EGW·네트워크·시간 초과(불확실)는 예전대로 당일 중단. 2026-12-01 3099 거절 기록도 재시도 대상으로 봄
 # v2.23.0 (2026-12-01): 판 70 — 매도 실패 알림 구멍 메움. 틱이 매도 판단 전에 죽으면(시세·잔고·미체결·시장 상태 조회 실패) 핸들러 알림에 어느 조회가 실패했는지 문맥을 붙임. 신호가 있었다고 단정하지 않음. 하루 1번 게이트 그대로. 매매 판단·수량 변경 없음
 # v2.22.0 (2026-11-28): 판 63 — 7번 역환전(달러→원화 자동환전) 추가 (아침 환전 전, 내일 필요액 남기고 초과분만, 하루 상한 공유)
 # v2.21.0 (2026-11-28, 판 62 — 암살자 알림 HTML 태그 제거, 표시만. 매매 로직·게이트 판정 그대로)
@@ -2360,6 +2361,33 @@ def _next_rounds_inputs(s, api, cfg, rounds):
 
 
 _RFXM = {"day": "", "done": False, "next": 0.0, "warned": []}    # 판 63 역환전: 오늘 판단이 끝났는지·다시 시도할 시각·알린 이유 (메모리). 신청 중복은 rfx_<날짜>.json 이 막음
+RFX_MAX_RETRIES = 3    # 판 72: 확정 거절 재시도 상한 — 하루 3회까지만, 그 뒤는 당일 중단
+
+
+def _rfx_definite_reject(e):
+    """판 72: 다시 신청해도 안전한 확정 거절인가. MeritzError definite=True(서버가 오류 코드로 분명히 거절 — 환전 안 나감)이고
+    EGW(게이트웨이·토큰 오류 — 판 68: 업무 처리 전 거절이라는 공식 보장 없음)가 아니면 True. 네트워크·시간 초과는 definite=False라 False."""
+    if not isinstance(e, MeritzError) or not bool(getattr(e, "definite", False)):
+        return False
+    code = str(e).split(None, 1)[0] if str(e).split() else ""
+    return not code.startswith("EGW")
+
+
+def _rfx_marker_state(marker):
+    """판 72: 오늘 역환전 기록 파일 상태 → (kind, retries). kind: "done"(신청 완료·신청 전 기록·불확실 실패 — 다시 신청 안 함) | "retryable"(확정 거절 — 5분 뒤 재시도 대상).
+    옛 기록("실패 또는 불확실: MeritzError 3099 ...", 2026-12-01)도 재시도 대상으로 봄 — 3099는 확정 거절이라 환전이 안 나간 게 확실해서."""
+    try:
+        rec = json.load(open(marker, encoding="utf-8"))
+    except (OSError, ValueError):
+        return "done", 0
+    if not isinstance(rec, dict):
+        return "done", 0
+    result = str(rec.get("result") or "")
+    if result.startswith("거절됨(확정"):
+        return "retryable", int(rec.get("retries") or 1)
+    if result.startswith("실패 또는 불확실") and "3099" in result:
+        return "retryable", 1
+    return "done", 0
 
 
 def _rfx_skip(note, key, why, retry=True):
@@ -2377,7 +2405,8 @@ def run_fx_reverse_morning(s, api, note, live):
     """판 63 v2.22.0 역환전(달러→원화) → 상태 글자. loop 가 환전 창 안에서 run_fx_morning 보다 먼저 부름. 주문은 안 냄.
     남길 금액 = 아침 환전과 같은 필요 달러(hybrid_fx_plan, 휴장 전날이면 1+extra 회차). 초과분(예수금 − 남길 금액)이 reverse_fx_min_usd 이상이면
     하루 상한(정방향+역환전 합계) 안에서 달러 정수(버림)로 신청. 하루 한 번 (rfx_<날짜>.json 을 신청 전에 먼저 씀). live=False 면 계산만.
-    오늘 정방향 환전 기록(fx_<날짜>.json)이 있으면 안 함 — 아침 환전이 여유%를 더해 산 달러를 다음 loop 에서 되팔지 않게."""
+    오늘 정방향 환전 기록(fx_<날짜>.json)이 있으면 안 함 — 아침 환전이 여유%를 더해 산 달러를 다음 loop 에서 되팔지 않게.
+    판 72 v2.27.0: 확정 거절(3099 등 업무 거절 코드)은 환전이 안 나간 게 확실해서 5분 뒤 재시도 (하루 최대 3회). 불확실(네트워크·시간 초과·EGW)은 예전대로 당일 중단."""
     if not s.get("reverse_fx_enabled"):
         return "꺼짐"
     n = now_kst()
@@ -2389,8 +2418,13 @@ def run_fx_reverse_morning(s, api, note, live):
         _RFXM.update(day=d, done=False, next=0.0, warned=[])
     pre = "" if live else "dry_"
     marker = os.path.join(s["state_dir"], "data", f"{pre}rfx_{d}.json")
+    prior_retries = 0
     if os.path.exists(marker):
-        return "이미 함"
+        kind, prior_retries = _rfx_marker_state(marker)
+        if kind == "done":
+            return "이미 함"
+        if prior_retries >= RFX_MAX_RETRIES:
+            return "확인 끝"
     if os.path.exists(os.path.join(s["state_dir"], "data", f"{pre}fx_{d}.json")):
         return "아침 환전 뒤"
     if _RFXM["done"]:
@@ -2451,7 +2485,23 @@ def run_fx_reverse_morning(s, api, note, live):
     _RFXM["done"] = True
     try:
         res = api.fx_exchange(amount, rate, tm, crcd="USD", mnec_clcd="2")
-    except Exception as e:                                        # 네트워크 오류·시간 초과 포함 — 나갔는지 불확실하면 다시 신청 안 함
+    except Exception as e:
+        if _rfx_definite_reject(e):                               # 판 72: 서버가 오류 코드로 분명히 거절 — 환전이 안 나간 게 확실해서 5분 뒤 재시도 (하루 최대 3회)
+            retries = prior_retries + 1
+            if retries >= RFX_MAX_RETRIES:
+                cfg._save_json(marker, dict(rec, retries=retries,
+                                            result=f"거절됨(확정·재시도 {retries}/{RFX_MAX_RETRIES}회 — 오늘 중단): {type(e).__name__} {str(e)[:120]}"))
+                _RFXM["done"] = True
+                note.send(f"⚠️ 역환전 안 함: 확정 거절이 {RFX_MAX_RETRIES}회 반복돼 오늘 다시 신청 안 해요. 메리츠에서 환전 내역을 확인해 주세요 "
+                          f"(신청 ${amount:,}{capped} · {type(e).__name__}: {str(e)[:100]})")
+                return "거절됨-중단"
+            cfg._save_json(marker, dict(rec, retries=retries,
+                                        result=f"거절됨(확정·재시도 {retries}/{RFX_MAX_RETRIES}회): {type(e).__name__} {str(e)[:120]}"))
+            _RFXM["done"] = False
+            _RFXM["next"] = time.time() + 300
+            note.send(f"⚠️ 역환전 거절됨(확정): {type(e).__name__}: {str(e)[:100]} — 5분 뒤 다시 시도해요 (재시도 {retries}/{RFX_MAX_RETRIES}회, 신청 ${amount:,}{capped})")
+            return "거절됨"
+        # 네트워크 오류·시간 초과·EGW 포함 — 나갔는지 불확실하면 다시 신청 안 함 (판 63 그대로)
         cfg._save_json(marker, dict(rec, result=f"실패 또는 불확실: {type(e).__name__} {str(e)[:120]}"))
         note.send(f"⚠️ 역환전 안 함: 신청 실패 또는 불확실 — 오늘 다시 신청 안 해요. 메리츠에서 환전 내역을 확인해 주세요 "
                   f"(신청 ${amount:,}{capped} · {type(e).__name__}: {str(e)[:100]})")
