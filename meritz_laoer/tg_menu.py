@@ -1,5 +1,6 @@
 # ==========================================================
 # FILE: meritz_laoer/tg_menu.py   (MERITZ_LAOER v2.7.0 · 판 39 v2.12.0)
+# v2.28.0 (2026-12-01): 판 73 — F 재편 선택 버튼('sd:') 처리 · 레이더 다음 매수 = 새 F 목표(또는 채우는 F 의 저장 목표·남은 몫) + 매수 1번 금액 따로 · F 줄에 목표 생성 기준 · 시드 도움말 고침
 # v2.22.0 (2026-11-28): 판 63 — 7번 역환전(달러→원화 자동환전) 추가 (아침 환전 전, 내일 필요액 남기고 초과분만, 하루 상한 공유)
 # v2.12.0 수정 1차 (2026-11-24, 판 39 수정 1차): 설정값 줄의 '첫 기준가: 안 정함' 표시 삭제 (첫 매수는 가격 조건 없음)
 # v2.15.0 (2026-11-25, 판 41 할 일 5): 바벨 삭제 — [바벨 관제보드] 버튼·화면(barbell_text)·B_BBBOARD·BOOL_NAME 바벨 항목 제거, 매수 비율 모드는 복리↔단리 2순환(PM_NEXT·PM_CHANGES 에서 바벨 제거)
@@ -106,9 +107,9 @@ KEY_ITEM = {i["key"]: i for i in SET_ITEMS.values()}
 MEANS = {
     "sell_profit_pct": ("완성 F를 파는 기준이에요. 그 F 평단보다 이 %만큼 오르면 매도해요 (탑쌓기 매도).", "다음 판단부터 완성 F 파는 시점이 달라져요"),
     "sell_fraction_pct": ("탑쌓기 매도가 일어날 때 그 F 보유 중 파는 비중이에요 (정수 주 내림, 1주는 남김).", "다음 탑쌓기 매도부터 파는 양이 달라져요"),
-    "tower_box_seed_usd": ("버킷 하나의 시드(달러)예요. 매수 신호 1번에 이 금액의 모드 비율(복리 8%·단리 10%, 서브 신호는 4%)을 사요. 마지막 회차는 버킷에 남은 시드만큼 사요. 안 정하면 15000이에요.", "다음 매수부터 한 번에 사는 금액과 새 버킷 크기가 달라져요 (이미 있는 F는 안 바뀜)"),
+    "tower_box_seed_usd": ("버킷 하나의 시드(달러)예요. 매수 신호 1번에 이 금액의 모드 비율(복리 8%·단리 10%, 서브 신호는 4%)을 사요. 마지막 회차는 버킷에 남은 시드만큼 사요. 안 정하면 15000이에요.", "다음 매수부터 한 번에 사는 금액이 달라져요 (이미 있는 F의 목표·버킷은 안 바뀌고, 새 F 목표는 F 완성 기준 금액이에요)"),
     "tower_buy_gap_usd": ("탑쌓기 매매 모드에서 F 완성 기준 금액을 나눠 사는 칸 수예요 (시초가와 가장 가까운 칸부터 $1씩 아래로 이 칸 수만큼, 칸마다 같은 금액). 1~10 정수, 안 정하면 5예요. 스나이퍼 모드에서는 안 써요.", "탑쌓기 매매 모드의 다음 매수 계획부터 칸 수가 달라져요"),
-    "tower_floor_usd": ("한 F의 시드(달러)예요. F 원가가 이 금액에 닿으면 그 F는 완성이에요. 총 시드·F 수 한도는 없어요. 안 정하면 15000이에요.", "새 F·남은 몫 매수 금액과 F 완성 기준이 달라져요"),
+    "tower_floor_usd": ("한 F의 시드(달러)예요. F 원가가 이 금액에 닿으면 그 F는 완성이에요. 총 시드·F 수 한도는 없어요. 안 정하면 15000이에요.", "새로 만드는 F의 목표가 달라져요. 이미 있는 F는 그대로예요 — 다음 동기화 때 미리보기를 보내고, [F 재편 적용]을 눌러야만 다시 나눠요"),
     "tower_max_buy_layers_per_day": ("하루에 채울 F 수예요 (아침 환전 금액 = F 완성 기준 금액 × 이 값). 1~3 정수만 돼요. 안 정하면 1이에요.", "아침 환전액이 달라져요"),
     "tower_max_sell_layers_per_day": ("하루에 최대 몇 F까지 팔지예요. 1~3 정수만 돼요. 안 정하면 1이에요 (지금처럼 하루에 한 F). 같은 때 여러 F가 목표에 닿으면 번호가 큰 F(맨 위 F)부터 팔아요.", "다음 매도 확인부터 하루에 파는 F 수가 달라져요 (목표 이익률·매도 비중은 그대로)"),
     "auto_fx_buffer_pct": ("자동환전 때 부족분에 더해 환전하는 여유 비율이에요.", "다음 자동환전 금액이 달라져요"),
@@ -336,6 +337,18 @@ class MenuBot:
                         self._why("chat", "메뉴: 등록된 방이 아닌 곳의 버튼 누름은 무시 — telegram 파일 chat_id 확인", 60)
                         continue
                     data = str(cq.get("data") or "")
+                    if data.startswith("sd:"):          # v2.28.0 F 재편 선택 버튼 ('sd:<미리보기 표시>:a|k')
+                        try:
+                            parts = data.split(":")
+                            try:
+                                s = self.o.load_settings()
+                            except Exception:
+                                pass
+                            self.send(c, self.o.apply_seed_choice(s, parts[1], parts[2]) if len(parts) == 3 else "알 수 없는 버튼이에요", dry=s.get("dry_run", True))
+                        except Exception as e:
+                            logging.warning(f"텔레그램 F 재편 선택 처리 실패: {type(e).__name__}")
+                            self.send(c, "선택을 처리하지 못했어요. F 상태를 확인한 뒤 다시 눌러 주세요.", dry=s.get("dry_run", True))
+                        continue
                     if data.startswith("pk:"):          # v2.4.0 스나이퍼 가격 선택 버튼 ('pk:<층 평단>:s|t')
                         try:
                             parts = data.split(":")
@@ -505,6 +518,8 @@ class MenuBot:
         rows = sorted(_SN.sell_rows(st, s, px), key=lambda r: r["no"])
         pct_t = float(s.get("sell_profit_pct") or 0)
         out, fill = [], None
+        src = {int(_TW._f(f.get("id"))): _TW.source_ko(f) for f in _TW.top_down(st)}      # v2.28.0 F 목표 생성 기준 표시
+        split = {int(_TW._f(f.get("id"))) for f in _TW.top_down(st) if f.get("reorg_split")}
         for r in rows:
             g = r["gain_pct"]
             ratio = (r["cost"] / r["tgt_usd"]) if r["tgt_usd"] else 0.0
@@ -515,7 +530,7 @@ class MenuBot:
                 state = "재매수 대기" if r["rebuy"] else "탑업 중"
                 prog = f" ◧{int(round(ratio * 100))}%"
                 fill = fill or (r["no"], ratio, r["cost"], r["tgt_usd"], state)
-            out.append(f"⚡ <b>[{esc(r['label'])}: {r['qty']}주·${r['cost']:,.0f}]</b> <b>${r['avg']:.2f}</b> ➔ <b>${tg:.2f}</b> ({'+' if (g or 0) >= 0 else ''}{(g or 0):.2f}%) {esc(state)}{prog}")
+            out.append(f"⚡ <b>[{esc(r['label'])}: {r['qty']}주·${r['cost']:,.0f}]</b> <b>${r['avg']:.2f}</b> ➔ <b>${tg:.2f}</b> ({'+' if (g or 0) >= 0 else ''}{(g or 0):.2f}%) {esc(state)}{prog} · 목표 ${r['tgt_usd']:,.0f}({esc(src.get(r['id'], '기준 기록 없음'))}){' ' + _TW.REORG_SPLIT_KO if r['id'] in split else ''}")
             if not r["complete"]:                      # v2.6.0 버킷별 매도: 버킷마다 자기 평단·목표 (공격 버킷 +1.0% · 나머지 +1.0%)
                 for b in (r.get("boxes") or [])[:4]:
                     out.append(f"   ▫ 버킷 ${b['avg']:.2f} · {b['qty']}주 ➔ ${b['target']:.2f} (+{b['pct']:g}%{' · 공격' if b['role'] == 'L1' else ''}{' · 졸업 매도' if b.get('kind') == 'grad' else ''})")
@@ -525,6 +540,26 @@ class MenuBot:
             if isinstance(e, dict):
                 out.append("⚪ <b>[" + ("공사중" if e.get("kind") == "basement" else "새 버킷") + ": 0주·$0]</b>" + (f" 기준가 ${float(e.get('ref_px') or 0):.2f}" if float(e.get("ref_px") or 0) > 0 else " 스나이퍼 매수가 여기서 시작"))
         return out, fill
+
+    def next_buy_text(self, s, st, px):
+        """레이더 '다음 매수' (v2.28.0): 설정값을 따로 계산하지 않고 매수 계획과 같은 함수의 결과를 읽음 — 새 F 목표(new_floor.target) 또는 채우는 F 의 저장 목표·남은 몫, 매수 1번 금액은 따로"""
+        v = _SN.next_buy_view(s, st)
+        if _TW.trade_mode(s) == "tower":
+            if v["new_floor"] is None:
+                return f"{_SN.sniper_numbers(st).get(v['floor_id'], v['floor_id'])}F 목표 ${v['target']:,.0f} · 남은 몫 ${v['remaining']:,.0f}"
+            q, principal = _TW.totals(st)
+            plan = _TW.make_plan(s, st, q, principal, px, 1.0, 1e12, 0, ignore_auto_fx=True)      # 탑쌓기 매수 계획 그대로 (환율·예수금은 목표 금액에 안 씀, 상태 안 바꿈)
+            nf = next((o["new_floor"] for o in plan["orders"] if o.get("side") == "BUY" and o.get("new_floor")), None)
+            return f"새 F 목표 ${nf['target']:,.0f}" if nf else "새 F 계획 없음"
+        once = f"매수 1번 ${_TW.portion_usd(s):,.0f} (버킷 시드 ${_TW.box_seed(s):,.0f} × {_TW.portion_pct(s):g}%)"
+        if v["amount"] < _TW.portion_usd(s) - 1e-9:
+            once += f" · 이번은 남은 몫 ${v['amount']:,.0f}"
+        if v["new_floor"] is None:
+            head = f"{_SN.sniper_numbers(st).get(v['floor_id'], v['floor_id'])}F 목표 ${v['target']:,.0f} · 남은 몫 ${v['remaining']:,.0f}"
+        else:
+            head = f"새 F 목표 ${v['new_floor']['target']:,.0f}"
+        extra = f" · 공사중 빈 F 신호가 나면 새 F(목표 ${_TW.params(s)[0]:,.0f})를 먼저 채움" if v["has_empty"] else ""
+        return f"{head} · {once}{extra}"
 
     def board_text(self, s):
         """스나이퍼 레이더 (텔레그램 HTML). 스나이퍼 봇 형식: 굵은 제목·이모티콘 · F마다 한 줄 · 다음 매수 타점 · 구분선 · 기준 시각. 오늘 체결은 메모리에서 더해 실시간으로 보여줌. 조회만"""
@@ -575,9 +610,7 @@ class MenuBot:
                 lines.append(f"▫️ 기준 ${anchor:.2f}({esc(o.ANCHOR_KO.get(kind, kind))}) 대비 {sig['chg_pct']:+.2f}%" + (f" · 상한 ${cap:.2f}" if cap > 0 else "") + (f" · 원작 기준가 ${sig['ref_anchor']:.2f}(직전 매도가·가장 낮은 F 평단 중 낮은 값)" if sig.get("ref_anchor") else ""))
             else:
                 lines.append("▫️ 눌림 기준가가 아직 없어요 (첫 매수 체결 뒤에 생겨요)")
-            inc = next((f for f in fl if not _TW.is_complete(f)), None)
-            nxt = (f"{_SN.sniper_numbers(st).get(int(inc['id']), inc['id'])}F 남은 몫 ${max(0.0, float(inc.get('target') or fu) - float(inc.get('cost') or 0)):,.0f}" if inc is not None
-                   else f"새 시드 ${fu:,.0f}")
+            nxt = self.next_buy_text(s, st, px)
             lines.append(f"▫️ 신호: {esc(_SN.SIGNAL_KO.get(sig['signal_type'], sig['signal_type']))} · 다음 매수 {esc(nxt)} · 60초마다 확인")
         lines.append(div)
         if not d["api_bad"]:

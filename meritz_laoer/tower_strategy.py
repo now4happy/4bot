@@ -1,5 +1,7 @@
 # ==========================================================
 # FILE: meritz_laoer/tower_strategy.py   (MERITZ_LAOER v2.7.0 · 판 39 v2.12.0)
+# v2.28.0 (2026-12-01): 판 73 — F 마다 target 생성 기준 target_source('fu' F 완성 기준 금액 | 'box' 버킷 시드 | 'unknown' 예전 기록으로 알 수 없음)를 기록. 자동 합병(normalize·merge_due)은 목표 금액이 같으면 허용(합친 기준: box-fu → fu, unknown 은 상대방 것), 목표 금액이 다르고 기준이 다르거나 unknown 이면 안 함(알림). 재편으로 나뉜 F(reorg_split, '재편분리')는 자동 합병 제외.
+#   F 재편(seed_adjust) 뒤 미체결 주문 참조 표(st['order_remap']) 적용. 반영할 F 를 못 찾은 늦은 체결은 조용히 버리지 않고 보류 기록(st['held_fills'])·알림(st['notices']). 매매 신호·목표가·비율은 안 바꿈.
 # v2.16.0 (2026-11-25, 판 43): _apply_sell — 매도로 완성 F가 다시 미완성이 되면 빈 F(st['empty'])를 전부 없앰 → 다음 매수가 그 미완성 F부터 채움 (미완성 F 2개 방지)
 #   + Q1 합치기: 탑 매도로 미완성 F가 2개가 되면 방금 미완성이 된 F를 원래 있던 미완성 F에 합침 (merge_due — 매도 주문 전량 체결 때, 부분 체결로 끝나면 reconcile 때)
 #   + Q5 초과분 분리: 합산 원가가 F 목표($15,000)를 넘으면 목표를 안 넘는 가장 큰 정수 주식수는 원래 F 번호의 완성 F, 나머지는 같은 평단의 새 공사중 F (_split_over)
@@ -224,9 +226,74 @@ def ensure_state(st):
     legacy = bool(st.pop("sell_block", False))
     for f in st["floors"]:
         f.setdefault("locked", False)                                 # v2.4.0: 잠금 = 탑쌓기 매도 (이 층은 스나이퍼 매도 안 함)
+        if "target_source" not in f:
+            f["target_source"] = _legacy_source(f)
+        f.setdefault("reorg_split", False)                            # v2.28.0: 재편으로 나뉜 F (자동 합병 제외)
         if "rebuy_pending" not in f:
             f["rebuy_pending"] = bool(legacy and int(_f(f.get("qty"))) > 0 and not is_complete(f))
     return st
+
+
+SOURCE_KO = {"fu": "F 완성 기준 금액", "box": "버킷 시드", "unknown": "기준 기록 없음"}
+
+
+def _legacy_source(f):
+    """v2.28.0 이전에 만든 F 의 target 기준 추정 — 코드로 확인되는 것만: 스나이퍼 새 F 는 버킷 시드였고(v2.24.0 sniper_mode.plan_buy), 이관·재편·장부 바로잡기·탑쌓기 새 F 는 F 완성 기준 금액. 합친 F 등은 알 수 없음"""
+    kind = str(f.get("kind") or "")
+    if kind == "sniper":
+        return "box"
+    return "fu" if kind in ("migrated", "seed_adjust", "ledger_fix", "build") else "unknown"
+
+
+def source_of(f):
+    return str(f.get("target_source") or _legacy_source(f))
+
+
+def source_ko(f):
+    return SOURCE_KO.get(source_of(f), SOURCE_KO["unknown"])
+
+
+REORG_SPLIT_KO = "재편분리"
+
+
+def can_merge(a, b):
+    """v2.28.0: 자동 합병(normalize·merge_due)을 해도 되는 짝인지 (재편분리 표시는 부른 쪽이 따로 거름). 목표 금액이 같으면 허용, 다르면 기준이 같고 'unknown' 이 아닐 때만 (max)"""
+    if abs(_f(a.get("target")) - _f(b.get("target"))) < 0.005:
+        return True
+    return source_of(a) == source_of(b) != "unknown"
+
+
+def merged_source(a, b):
+    """v2.28.0: 자동 합병한 F 의 target 생성 기준 — 같으면 그대로, 한쪽이 unknown 이면 상대방 것, 그 밖(box-fu)은 fu"""
+    sa, sb = source_of(a), source_of(b)
+    if sa == sb:
+        return sa
+    if "unknown" in (sa, sb):
+        return sb if sa == "unknown" else sa
+    return "fu"
+
+
+def _merge_block_note(a, b):
+    return (f"합병 보류: 평단 ${floor_avg(a):.2f} F(목표 ${_f(a.get('target')):,.0f} · 기준 {source_ko(a)}) 와 "
+            f"평단 ${floor_avg(b):.2f} F(목표 ${_f(b.get('target')):,.0f} · 기준 {source_ko(b)}) 는 목표 금액이 달라(생성 기준이 다르거나 알 수 없음) 자동으로 합치지 않았어요")
+
+
+NOTICE_KEEP = 50
+
+
+def add_notice(st, text):
+    """다음 동기화 때 텔레그램으로 보낼 알림 (같은 글자는 한 번만)"""
+    q = st.setdefault("notices", [])
+    if text not in q:
+        q.append(text)
+        del q[:-NOTICE_KEEP]
+
+
+def hold_fill(st, order, q, amt, why):
+    """반영할 F 를 못 찾은 체결: F 상태는 안 바꾸고 보류 기록 + 알림 (장부는 호출한 쪽이 따로 반영 → 다음 reconcile 이 F 합계를 장부에 맞춤)"""
+    st.setdefault("held_fills", []).append({"no": str(order.get("no") or ""), "kind": str(order.get("kind") or ""), "floor_id": order.get("floor_id"),
+                                            "box_id": order.get("box_id"), "qty": int(q), "amount": round(_f(amt), 4), "why": why})
+    add_notice(st, f"늦은 체결 보류: 주문 {order.get('no') or '(번호 없음)'} {int(q)}주 ${_f(amt):,.2f} — {why}. F 에는 안 넣었어요 (장부 기준으로 다음 동기화가 F 합계를 맞춰요 — 확인 필요)")
 
 
 def floor_avg(f):
@@ -244,9 +311,9 @@ def is_tower(f):
     return bool(f.get("locked")) or is_complete(f)
 
 
-def _floor(fid, qty, cost, target, kind):
-    return {"id": int(fid), "qty": int(qty), "cost": round(_f(cost), 4), "target": float(target), "done": False, "closed": False,
-            "levels": [], "settled": [], "base_usd": 0.0, "carry_usd": 0.0, "kind": kind, "rebuy_pending": False, "locked": False, "boxes": []}
+def _floor(fid, qty, cost, target, kind, source="fu"):
+    return {"target_source": source, "id": int(fid), "qty": int(qty), "cost": round(_f(cost), 4), "target": float(target), "done": False, "closed": False,
+            "levels": [], "settled": [], "base_usd": 0.0, "carry_usd": 0.0, "kind": kind, "rebuy_pending": False, "locked": False, "boxes": [], "reorg_split": False}
 
 
 # ---------------------------------------------------------------- v2.6.0 버킷 (미완성 F의 매수 1건 = 버킷 1개)
@@ -715,12 +782,13 @@ def _apply_buy(st, order, q, amt):
         q, amt = _absorb_into_open_floor(st, order, q, amt)          # v2.2.5·v2.2.6: 위에 미완성 F가 있으면 그 F 빈칸 먼저
         if q <= 0:
             return
-        f = _floor(nf["id"], 0, 0.0, nf["target"], "build")
+        f = _floor(nf["id"], 0, 0.0, nf["target"], "build", nf.get("target_source") or "fu")
         f["levels"], f["base_usd"] = list(nf["levels"]), float(nf["base_usd"])
         f["settled"] = [p for p in (st.get("absorbed") or {}).get(str(int(_f(nf["id"]))), []) if p in f["levels"]]     # B5
         st["floors"].append(f)
         st["next_id"] = max(int(_f(st.get("next_id"))), int(nf["id"]) + 1)
     if f is None:
+        hold_fill(st, order, q, amt, "매수를 넣을 F 를 못 찾음")
         return
     if order.get("cap_levels"):                                      # v2.2.14 시초가 상한: 이 F의 칸을 '이미 산 칸 + 상한 칸' 으로 (같은 주문들이 몇 번 들어와도 결과 같음)
         f["levels"] = sorted({round(_f(p), 2) for p in (f.get("settled") or [])} | {round(_f(p), 2) for p in order["cap_levels"]}, reverse=True)
@@ -747,7 +815,7 @@ def _apply_sniper_buy(st, order, q, amt, gap, start_usd):
     if not isinstance(nf, dict):
         f = _split_rest(st, f) or f
     if f is None and isinstance(nf, dict):
-        f = _floor(nf["id"], 0, 0.0, nf["target"], "sniper")
+        f = _floor(nf["id"], 0, 0.0, nf["target"], "sniper", nf.get("target_source") or "box")     # 기준 표시가 없는 주문 = v2.24.0 이전에 낸 주문 (target = 버킷 시드)
         f["indep"] = bool(nf.get("indep"))                            # v2.4.0: 스나이퍼 선택으로 만든 F는 평단이 위 F보다 높아도 합병하지 않음
         st["floors"].append(f)
         st["next_id"] = max(int(_f(st.get("next_id"))), int(nf["id"]) + 1)
@@ -755,6 +823,7 @@ def _apply_sniper_buy(st, order, q, amt, gap, start_usd):
         if eid:
             st["empty"] = [e for e in (st.get("empty") or []) if str(e.get("id")) != str(eid)]
     if f is None:
+        hold_fill(st, order, q, amt, "매수를 넣을 F 를 못 찾음")
         return
     bs = sync_boxes(st, f)                                            # v2.6.0: 사기 전 보유분을 버킷으로 정리 (예전 상태면 1버킷)
     ono = str(order.get("no") or "").strip()
@@ -915,7 +984,11 @@ def apply_fill_delta(st, order, cum_qty, cum_amount, gap=GAP_USD, start_usd=0.0)
     dq, da = cq - pq, round(ca - pa, 4)
     if dq <= 0 or da <= 0:
         return 0, 0.0
-    apply_fill(st, order, dq, da, gap, start_usd)
+    rm = (st.get("order_remap") or {}).get(no) if no else None
+    if isinstance(rm, dict):
+        _apply_remapped(st, order, rm, dq, da, gap, start_usd)
+    else:
+        apply_fill(st, order, dq, da, gap, start_usd)
     if order.get("kind") == "sell" and cq >= int(_f(order.get("qty"))):
         merge_due(st, gap, start_usd, no=no)                          # v2.16.0 Q1: 매도 주문이 전량 체결되면 합침
     if no:
@@ -923,6 +996,52 @@ def apply_fill_delta(st, order, cum_qty, cum_amount, gap=GAP_USD, start_usd=0.0)
         while len(st["applied"]) > APPLIED_KEEP:
             st["applied"].pop(next(iter(st["applied"])))
     return dq, da
+
+
+REMAP_KEYS = ("floor_id", "box_id", "new_floor", "closes")
+
+
+def remapped_order(order, rm):
+    """F 재편 참조 표 rm 을 적용한 주문 사본 (표에 있는 키만 바꿈)"""
+    return dict(order, **{k: copy.deepcopy(rm[k]) for k in REMAP_KEYS if k in rm})
+
+
+def _apply_remapped(st, order, rm, q, amt, gap, start_usd):
+    """F 재편 전에 낸 주문의 체결. 매도는 옮겨간 F(버킷) 에서 먼저 빼고, 모자라면 같은 옛 F·버킷의 주식을 받은 다른 F(rm['spill'])에서 이어서 뺌. 그래도 남으면 보류 기록"""
+    if rm.get("hold"):
+        hold_fill(st, order, q, amt, "F 재편으로 주문이 가리키던 F 가 없어짐")
+        return
+    o = remapped_order(order, rm)
+    if o.get("kind") != "sell":
+        apply_fill(st, o, q, amt, gap, start_usd)
+        return
+    targets = [(o.get("floor_id"), o.get("box_id"))] + [tuple(x) for x in rm.get("spill") or []]
+    left_q, left_a, removed = int(q), _f(amt), 0.0
+    for fid, bid in targets:
+        if left_q <= 0:
+            break
+        f = _by_id(st, fid)
+        if f is None:
+            continue
+        have = int(_f(f.get("qty")))
+        if bid is not None:
+            box = next((b for b in boxes_view(f) if int(b["id"]) == int(bid)), None)
+            if box is None:
+                continue
+            have = int(box["qty"])
+        n = min(left_q, have)
+        if n <= 0:
+            continue
+        part = left_a if n == left_q else round(left_a * n / left_q, 4)
+        apply_fill(st, dict(o, floor_id=fid, box_id=bid), n, part, gap, start_usd)
+        removed += _f(st.pop("_cost_removed", 0.0))
+        left_q, left_a = left_q - n, round(left_a - part, 4)
+    if left_q > 0:
+        hold_fill(st, o, left_q, left_a, "F 재편 뒤 옮겨간 F 의 보유보다 매도 체결이 많음")
+    if left_q == 0:                                                   # 전부 F 에 반영했을 때만. 보류분이 있으면 장부는 평단 × 수량 규칙(원금이 덜 빠지지 않게)
+        st["_cost_removed"] = round(removed, 4)
+    else:
+        st.pop("_cost_removed", None)
 
 
 def applied_qty(st, order):
@@ -999,7 +1118,8 @@ def add_holdings(st, qty, avg, s=None):
 
 # ---------------------------------------------------------------- 동기화 · 정리
 def _merge(a, b, gap, start_usd=0.0, st=None):
-    m = _floor(min(int(a["id"]), int(b["id"])), int(a["qty"]) + int(b["qty"]), _f(a["cost"]) + _f(b["cost"]), max(_f(a["target"]), _f(b["target"])), "merged")
+    m = _floor(min(int(a["id"]), int(b["id"])), int(a["qty"]) + int(b["qty"]), _f(a["cost"]) + _f(b["cost"]), max(_f(a["target"]), _f(b["target"])), "merged",
+               source_of(a) if source_of(a) == source_of(b) else "unknown")
     _topup_setup(m, gap, start_usd)
     if not is_tower(m) and not (a.get("locked") or b.get("locked")):       # v2.6.0: 합친 F가 미완성이면 두 F의 버킷을 이어 붙임 (번호가 겹치면 새로 발급)
         seen, mb = set(), []
@@ -1020,12 +1140,18 @@ def merge_due(st, gap=GAP_USD, start_usd=0.0, no=None):
     notes = []
     for src in [f for f in top_down(st) if "merge_due" in f and (no is None or f["merge_due"] == no)]:
         key = src.pop("merge_due")
-        if int(_f(src.get("qty"))) <= 0 or is_complete(src):
+        if int(_f(src.get("qty"))) <= 0 or is_complete(src) or src.get("reorg_split"):
             continue
-        dst = next((f for f in top_down(st) if f is not src and "merge_due" not in f and int(_f(f.get("qty"))) > 0 and not is_complete(f)), None)
+        cands = [f for f in top_down(st) if f is not src and "merge_due" not in f and not f.get("reorg_split") and int(_f(f.get("qty"))) > 0 and not is_complete(f)]
+        dst = next((f for f in cands if can_merge(f, src)), None)
         if dst is None:
+            if cands:                                                 # v2.28.0: 합칠 수 없는 F 뿐 (목표 금액이 다름) → 합치기 예약에서 뺌 (알림)
+                text = _merge_block_note(cands[0], src)
+                notes.append(text)
+                add_notice(st, text)
             continue
         m = _merge(dst, src, gap, start_usd, st)
+        m["target_source"] = merged_source(dst, src)                  # v2.28.0 (_split_over 가 이 값을 이어받으므로 먼저 정함)
         m["id"] = int(dst["id"])                                      # 원래 있던 F 번호 유지 (그 F에 이미 나간 주문의 floor_id 가 계속 맞음)
         _topup_setup(m, gap, start_usd)
         m["rebuy_pending"] = bool((dst.get("rebuy_pending") or src.get("rebuy_pending")) and not m["done"])
@@ -1051,7 +1177,7 @@ def _split_over(st, m, gap, start_usd=0.0):
         return None
     full_cost = min(round(n * avg, 4), tg)
     nid = max(int(_f(st.get("next_id"))), max(int(_f(f.get("id"))) for f in st["floors"]) + 1)
-    rest = _floor(nid, q - n, c - full_cost, tg, "merged")
+    rest = _floor(nid, q - n, c - full_cost, tg, "merged", source_of(m))
     _topup_setup(rest, gap, start_usd)
     rest["rebuy_pending"] = bool(m.get("rebuy_pending") and not rest["done"])
     rest["indep"] = True                                              # 완성 F 와 평단이 같아서, 이 표시가 없으면 normalize 가 둘을 다시 합침
@@ -1088,10 +1214,16 @@ def normalize(st, gap=GAP_USD, start_usd=0.0):
     out = []
     for f in fl:
         cur = f
-        while out and floor_avg(cur) >= floor_avg(out[-1]) - 1e-9 and not (cur.get("indep") or out[-1].get("indep") or cur.get("keep_once") or out[-1].get("keep_once")):
+        while out and floor_avg(cur) >= floor_avg(out[-1]) - 1e-9 and not (cur.get("indep") or out[-1].get("indep") or cur.get("keep_once") or out[-1].get("keep_once")
+                                                                    or cur.get("reorg_split") or out[-1].get("reorg_split")):
+            if not can_merge(out[-1], cur):                          # v2.28.0: 목표 금액이 달라 합칠 수 없으면 알림
+                notes.append(_merge_block_note(out[-1], cur))
+                break
             top = out.pop()
             notes.append(f"F 합병: 평단 ${floor_avg(top):.2f} + 평단 ${floor_avg(cur):.2f} → 수량 {int(top['qty']) + int(cur['qty'])}주")
+            source = merged_source(top, cur)
             cur = _merge(top, cur, gap, start_usd, st)
+            cur["target_source"] = source
         out.append(cur)
     out.sort(key=lambda f: -floor_avg(f))                            # 위(평단 높은 F)부터 번호를 다시 붙임
     for i, f in enumerate(out, 1):

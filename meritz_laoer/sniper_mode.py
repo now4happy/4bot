@@ -1,5 +1,6 @@
 # ==========================================================
 # FILE: meritz_laoer/sniper_mode.py   (MERITZ_LAOER v2.12.0)
+# v2.28.0 (2026-12-01): 판 73 — 미완성 F 가 없을 때 새 F 의 목표·남은 몫 = F 완성 기준 금액 (예전: 버킷 시드). 매수 1번 금액은 버킷 시드 × 비율 그대로. next_buy_view (레이더가 같은 계산을 읽음). 매수 신호·매도 목표가·비율은 안 바꿈
 # v2.12.0 (2026-11-24, 판 39): ① first_buy_signal·exec_price 신설 — 보유 층 0개 = 원작 분기 A: 가격 조건 없이 현재가(소수 2자리 내림), 검문 순서 15:00 컷오프 → 개장 7분 쉴드 → 직전 1분봉 무머리 HA음봉 ② plan_buy(ha=)·make_plan(ha=) ③ anchor_info 에서 첫 기준가(sniper_first_anchor_usd) 삭제 ④ 레이더 문구 3곳 교체(NO_ANCHOR·trigger_lines)
 # v2.11.0 (2026-11-24, 판 38 시간 확대): STATUS_*·SELL_STATUS·BUY_STATUS·sell_ok·buy_ok 추가 (원작 is_active_buy_window 04:07~16:00 · is_active_sell_window 04:00~04:06 제외 전 구간 을 어댑터로 그대로 부름). 10분 게이트는 sub_grid.gate_status 가 04:07 부터 엶. 15:00 신규 진입 컷오프·개장 7분 쉴드(09:30~09:36)는 그대로 — 컷오프는 15:00~16:00 에만, 쉴드는 정규장 개장 직후에만 걸려 프리장 매수와 겹치지 않음
 # v1.4.4 (판 37 Case 113 이식 + 후속 — 버전 번호는 Muse 지정 전이라 미확정): ① 개장 7분 쉴드 매번 적용 ② 10분 게이트(04:07 ET 기점·정규장 안, 보유 층이 있을 때 추가매수만) ③ 상한 가드·기준가 상한 = 가장 낮은 층 평단(그대로) ④ 눌림 계단(-1/-2/-3.5/-5.5) 유지(항목 2 취소) ⑤ 층 태그 GRID_L1~L7 고정·7층 상한·L2_L7_MERGE_SORT 합병 (grid_tiers.py·tower_strategy._tag_on_buy·sniper_adapter.tiered — 1층이 팔리면 새 1층 안 생김) ⑥ 2층 공석 돌파 연결(OFF — 원작 Case 113 폐기). 항목 6(시간외)은 미적용 → 노션 질문
@@ -535,10 +536,38 @@ def exec_price(price):
     return max(0.01, math.floor((_f(price) + 1e-9) * 100.0) / 100.0)
 
 
+def new_floor_spec(s, st, indep=False):
+    """v2.28.0 스나이퍼 새 F: 목표 = F 완성 기준 금액(fu), 목표 생성 기준 'fu'. plan_buy 와 레이더가 같이 씀"""
+    nid = max(int(_f(st.get("next_id"))), max((int(_f(f.get("id"))) for f in TW.top_down(st)), default=0) + 1)
+    return {"id": nid, "target": TW.params(s)[0], "target_source": "fu", "indep": bool(indep)}
+
+
+def fill_target(s, inc):
+    """채우는 미완성 F 의 (저장 목표, 남은 몫)"""
+    tg = _f(inc.get("target") or TW.params(s)[0])
+    return tg, max(0.0, tg - _f(inc.get("cost")))
+
+
+def next_buy_view(s, st):
+    """표시용: 지금 상태에서 다음 본 매수가 채울 곳 (plan_buy 와 같은 함수 사용, 상태 안 바꿈). 빈 F 는 그 F 신호가 날 때만 먼저 채워지므로 has_empty 로 따로 알림
+    → {"new_floor": dict|None, "floor_id", "target", "remaining", "amount", "has_empty"}"""
+    fl = active_floors(st)
+    inc = next((f for f in fl if not TW.is_complete(f)), None)
+    nf = None
+    if inc is None:
+        nf = new_floor_spec(s, st)
+        fid, tg, rem = nf["id"], nf["target"], nf["target"]
+    else:
+        fid = int(_f(inc.get("id")))
+        tg, rem = fill_target(s, inc)
+    return {"new_floor": nf, "floor_id": fid, "target": tg, "remaining": rem, "amount": round(min(TW.portion_usd(s), rem), 2),
+            "has_empty": bool(fl and [e for e in (st.get("empty") or []) if isinstance(e, dict)])}
+
+
 def plan_buy(s, st, price, state, rsi, usd_cash, now_et, otype="LIMIT", is_trading_day=None, ha=None):
     """오늘 재장전 매수 계획 → {"order": 주문 또는 None, "notes", "signal", "target", "sub", "sub_gate"}. 상태·장부를 바꾸지 않음.
     v2.5.0 사는 금액 = min(신호 1번 몫, 그 버킷의 남은 시드): 몫 = 버킷 시드(tower_box_seed_usd, 기본 $15,000)의 8% (돌파 신호는 sniper_breakout_portion_pct, 기본 16%=$2,400 · 서브 신호는 4%) — 단리 고정. 시드 $15,000 이면 $1,200씩 12번, 13번째에 남은 $600 (13번은 정한 횟수가 아니라 계산 결과).
-    채울 버킷 = 빈 F(공사중, st["empty"]) → 위에서부터 첫 미완성 F(공사중) → 새 버킷(시드 = 버킷 시드). 새 버킷 가격은 신호 가격 (F 간격 규칙 없음). 신호 한 번에 1회분만 (여러 회분 한 번에 안 삼).
+    채울 버킷 = 빈 F(공사중, st["empty"]) → 위에서부터 첫 미완성 F(공사중) → 새 버킷(v2.28.0: 목표 = F 완성 기준 금액, 한 번 사는 금액은 버킷 시드 기준). 새 버킷 가격은 신호 가격 (F 간격 규칙 없음). 신호 한 번에 1회분만 (여러 회분 한 번에 안 삼).
     주식수는 정수 내림(시드를 안 넘김), 달러 예수금이 모자라면 살 수 있는 만큼만. 주문 가격 = 현재가 (지정가). 본 신호가 없고 서브 신호가 나면 서브 4% (out["sub"])"""
     fu, _nfl, _gap = TW.params(s)
     box, portion = TW.box_seed(s), TW.portion_usd(s)
@@ -582,13 +611,13 @@ def plan_buy(s, st, price, state, rsi, usd_cash, now_et, otype="LIMIT", is_tradi
         is_sub, per, per_pct, tag = True, TW.sub_portion_usd(s), TW.SUB_PORTION_PCT, sp["tag"]
     inc = next((f for f in fl if not TW.is_complete(f)), None) if chosen is None else None
     if chosen is not None or inc is None:
-        nid = max(int(_f(st.get("next_id"))), max((int(_f(f.get("id"))) for f in TW.top_down(st)), default=0) + 1)
-        remaining = box
-        fid, nf = nid, {"id": nid, "target": round(box, 2), "indep": bool(chosen and chosen["ref"] > 0)}
+        nf = new_floor_spec(s, st, bool(chosen and chosen["ref"] > 0))
+        remaining = nf["target"]
+        fid = nf["id"]
         label = "공사중 버킷" if chosen is not None else "새 버킷"
     else:
         fid, nf = int(_f(inc.get("id"))), None
-        remaining = max(0.0, _f(inc.get("target") or fu) - _f(inc.get("cost")))
+        remaining = fill_target(s, inc)[1]
         label = f"{labs.get(fid, TW.price_label(TW.floor_avg(inc)))} 공사중"
     amount = round(min(per, remaining), 2)
     opx = exec_price(px) if (first and not is_sub) else px      # 첫 매수만 원작 exec_order_p (소수 2자리 내림). 다른 매수는 예전 그대로

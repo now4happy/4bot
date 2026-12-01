@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # ==========================================================
 # FILE: meritz_laoer/main.py   (MERITZ_LAOER v2.7.0 · 판 62 v2.21.0)
+# v2.28.0 (2026-12-01): 판 73 — 동기화는 F 를 자동으로 다시 나누지 않음 — F 완성 기준 금액이 바뀌면 미리보기 + [F 재편 적용]/[기존 F 유지] 버튼 (apply_seed_choice). 승인 때 미체결 주문 기록의 F·버킷 번호를 새 번호로 옮김.
+#   재편 실패·합병 보류·늦은 체결 보류 알림을 텔레그램으로 보냄. 매매 신호·목표가·비율·BOT_VERSION 은 안 바꿈
 # v2.27.0 (2026-12-01): 판 72 — 역환전 확정 거절(3099)은 5분 뒤 재시도 (하루 최대 3회). 확정 거절은 환전이 안 나간 게 확실해서 재시도해도 중복 없음. EGW·네트워크·시간 초과(불확실)는 예전대로 당일 중단. 2026-12-01 3099 거절 기록도 재시도 대상으로 봄
 # v2.23.0 (2026-12-01): 판 70 — 매도 실패 알림 구멍 메움. 틱이 매도 판단 전에 죽으면(시세·잔고·미체결·시장 상태 조회 실패) 핸들러 알림에 어느 조회가 실패했는지 문맥을 붙임. 신호가 있었다고 단정하지 않음. 하루 1번 게이트 그대로. 매매 판단·수량 변경 없음
 # v2.22.0 (2026-11-28): 판 63 — 7번 역환전(달러→원화 자동환전) 추가 (아침 환전 전, 내일 필요액 남기고 초과분만, 하루 상한 공유)
@@ -2837,6 +2839,176 @@ def daily_close_text(s, d, items, tst, cfg=None):
     return "\n".join(lines)
 
 
+SEED_CHUNK = 3500           # 텔레그램 한 메시지에 담는 글자 수 (Notifier 가 3900 에서 자름)
+
+
+def _chunks(text, size=SEED_CHUNK):
+    out, cur = [], ""
+    for line in text.split("\n"):
+        if cur and len(cur) + len(line) + 1 > size:
+            out.append(cur)
+            cur = line
+        else:
+            cur = cur + "\n" + line if cur else line
+    return out + [cur]
+
+
+def send_seed_prompt(note, prompt):
+    """F 재편 미리보기 (길면 나눠 보내고 마지막 조각에 버튼) → 전부 보냈으면 True. 앞 조각을 못 보내면 버튼은 안 보냄 (일부만 보고 승인하지 않게)"""
+    parts = _chunks(prompt["text"])
+    for part in parts[:-1]:
+        if not note.send(part):
+            return False
+    return bool(note.send_buttons(parts[-1], prompt["buttons"]))
+
+
+def flush_notices(cfg, note, tst, extra=()):
+    """F 상태에 쌓인 알림(st['notices']) + extra 를 보냄. 못 보내면 남겨 두고 다음에 다시"""
+    queued = list(tst.get("notices") or [])
+    lines = queued + [x for x in extra if x not in queued]
+    if not lines:
+        return
+    if all([note.send(part) for part in _chunks("F 상태 확인 필요\n" + "\n".join("· " + x for x in lines))]):
+        tst["notices"] = []
+    else:
+        tst["notices"] = lines[-TW.NOTICE_KEEP:]
+    cfg._save_json(TOWER_FILE, tst)
+
+
+def prune_order_remap(s, cfg, tst):
+    """체결이 더 들어올 수 없는 주문의 재편 참조는 지움 (나중에 같은 주문번호가 나와도 옛 참조를 안 타게)"""
+    remap = tst.get("order_remap")
+    if not remap or tst.get("marks_pending"):
+        return
+    live = {str(o.get("no") or "").strip() for _mp, m in seed_order_marks(s, cfg) for o in (m.get("orders") or []) if isinstance(o, dict)}
+    kept = {k: v for k, v in remap.items() if k in live}
+    if kept != remap:
+        tst["order_remap"] = kept
+        cfg._save_json(TOWER_FILE, tst)
+
+
+def seed_after_sync(s, cfg, note, tst, reconcile_notes):
+    """동기화 뒤: 쌓인 알림·합병 보류 알림 → F 완성 기준 금액 변경 확인(미리보기). F 는 안 바꿈. 실패해도 동기화는 계속"""
+    try:
+        prune_order_remap(s, cfg, tst)
+    except Exception as e:
+        logging.warning(f"F 재편 참조 표 정리 실패 {type(e).__name__}")
+    try:
+        flush_notices(cfg, note, tst, [x for x in reconcile_notes if x.startswith("합병 보류")])
+    except Exception as e:
+        logging.warning(f"F 알림 보내기 실패 {type(e).__name__}")
+    try:
+        _st, prompt = SA.sync_seed(tst, s)
+        cfg._save_json(TOWER_FILE, tst)
+        if prompt is not None and send_seed_prompt(note, prompt):
+            tst["seed_pending"]["sent"] = True
+            cfg._save_json(TOWER_FILE, tst)
+    except Exception as e:
+        logging.exception(f"F 완성 기준 금액 변경 확인 실패: {type(e).__name__}")
+        note.send(f"F 완성 기준 금액 조정 중단: 변경 확인 중 오류가 났어요 ({type(e).__name__}). 기존 F 는 안 바꿨어요. 서버 로그를 확인해 주세요")
+
+
+def seed_order_marks(s, cfg):
+    """아직 체결이 더 들어올 수 있는 주문 기록 [(경로, 내용)] — 반영 전이거나, 반영했어도 늦은 체결 확인(run_late_fills) 전인 최근 기록"""
+    today = now_et().date()
+    out = []
+    for mp in pending_syncs(s["state_dir"]):
+        m = cfg._load_json(mp, {})
+        if not isinstance(m, dict) or m.get("late_done"):
+            continue
+        try:
+            age = (today - datetime.date.fromisoformat(os.path.basename(mp)[7:17])).days
+        except ValueError:
+            continue
+        if not m.get("synced") or age <= LATE_FILL_DAYS:
+            out.append((mp, m))
+    return out
+
+
+def repair_seed_marks(s, cfg, tst):
+    """F 재편 참조 표를 주문 기록 파일에 옮겨 적음 (당일 중복 매도 검사·부분 체결 보충이 새 번호를 보게). 값이 절대값이라 여러 번 해도 같음. 끝나면 tst['marks_pending'] 해제"""
+    remap = tst.get("order_remap") or {}
+    for mp, m in seed_order_marks(s, cfg):
+        changed = False
+        for key in ("orders", "attempts", "sell_attempts"):
+            rows = m.get(key)
+            if not isinstance(rows, list):
+                continue
+            for i, o in enumerate(rows):
+                rm = remap.get(str(o.get("no") or "").strip()) if isinstance(o, dict) else None
+                if isinstance(rm, dict) and not rm.get("hold"):
+                    rows[i] = TW.remapped_order(o, rm)
+                    changed = changed or rows[i] != o
+        if m.pop("sniper_rejected", None) is not None:      # 거절 기억의 키가 옛 F·버킷 번호라 비움 (같은 매도를 한 번 다시 시도할 수 있음)
+            changed = True
+        if changed:
+            cfg._save_json(mp, m)
+    tst.pop("marks_pending", None)
+    cfg._save_json(TOWER_FILE, tst)
+
+
+def repair_seed_marks_if_needed(s, note):
+    """재편 저장 뒤 주문 기록을 옮겨 적다 멈춘 경우 마저 함. 실패하면 정지"""
+    cfg = ConfigManager(s)
+    tst = cfg._load_json(TOWER_FILE, None)
+    if not (isinstance(tst, dict) and tst.get("marks_pending")):
+        return True
+    try:
+        repair_seed_marks(s, cfg, tst)
+        return True
+    except Exception as e:
+        logging.exception(f"F 재편 주문 기록 갱신 실패: {type(e).__name__}")
+        cfg.halt("F 재편 뒤 주문 기록 갱신 실패")
+        note.send("정지: F 재편 뒤 주문 기록을 새 F 번호로 옮기지 못했어요. 서버 로그를 확인한 뒤 정지를 풀어 주세요")
+        return False
+
+
+def apply_seed_choice(s, token, choice, note=None):
+    """텔레그램 [F 재편 적용](a)·[기존 F 유지](k) → 안내 글자. 주문·장부는 안 건드림 (F 상태 파일, 승인 때만 주문 기록의 F·버킷 번호)"""
+    cfg = ConfigManager(s)
+    if choice not in ("a", "k"):
+        return "알 수 없는 선택이에요"
+    tst = cfg._load_json(TOWER_FILE, None)
+    if not (isinstance(tst, dict) and isinstance(tst.get("floors"), list)):
+        return "F 상태 파일이 없어 처리하지 않았어요"
+    TW.ensure_state(tst)
+    state = SA.check_token(tst, s, token)
+    if state == "gone":
+        return "이미 처리했거나 지난 미리보기예요 (아무것도 안 바꿨어요)"
+    if state == "setting":
+        return "그 뒤에 F 완성 기준 금액이 또 바뀌었어요. 아무것도 안 바꿨어요 — 다음 동기화 때 새 미리보기를 보내요"
+    if choice == "k":
+        SA.keep(tst, s)
+        cfg._save_json(TOWER_FILE, tst)
+        return "기존 F 를 그대로 둬요. 이 금액으로는 다시 묻지 않아요 (새로 만드는 F 는 새 금액이 목표예요)"
+    note = note or Notifier(s["telegram_file"], dry_run=s.get("dry_run", True))
+    if state == "changed":
+        prompt = SA.prompt_for(tst, s)
+        cfg._save_json(TOWER_FILE, tst)
+        if send_seed_prompt(note, prompt):
+            tst["seed_pending"]["sent"] = True
+            cfg._save_json(TOWER_FILE, tst)
+        return "미리보기 뒤에 F 나 설정이 바뀌어서 적용하지 않았어요. 새 미리보기를 확인해 주세요"
+    pos = cfg.get_position()
+    if not pos or int(pos["qty"]) != TW.totals(tst)[0]:
+        return "F 합계와 장부 주식수가 달라 적용하지 않았어요 (동기화 뒤에 다시 눌러 주세요)"
+    marks = seed_order_marks(s, cfg)
+    if any(not m.get("synced") and (m.get("attempts") or []) for _mp, m in marks):
+        return "응답을 확인 못 한 주문이 있어 적용하지 않았어요 (확인된 뒤에 다시 눌러 주세요)"
+    refs = [o for _mp, m in marks for o in (m.get("orders") or []) if isinstance(o, dict) and not o.get("sim")]
+    ok, new, notes = SA.apply_approved(tst, s, refs)
+    if not ok:
+        note.send("\n".join(notes))
+        return "\n".join(notes)
+    new["marks_pending"] = True
+    cfg._save_json(TOWER_FILE, new)
+    if not repair_seed_marks_if_needed(s, note):
+        return "F 는 다시 나눴지만 주문 기록을 옮기지 못해 정지했어요"
+    for part in _chunks("\n".join(notes)):
+        note.send(part)
+    return "F 재편을 적용했어요"
+
+
 def run_sync(s, api, note, mark_path):
     cfg = ConfigManager(s)
     m = cfg._load_json(mark_path, {})
@@ -2870,8 +3042,8 @@ def run_sync(s, api, note, mark_path):
     pos = cfg.get_position()
     if tst is not None:                   # 매일 동기화: 층 상태를 장부(실제 보유분)에 맞추고, 꼬인 층은 합침
         tst, _tnotes = TW.reconcile(tst, int(pos["qty"]), float(pos["principal"]), TW.params(s)[2], s)
-        tst, _snotes = SA.adjust(tst, s)               # 판 33: 잔고 동기화의 둘째 일 — F 완성 기준 금액 조정 (시드가 안 바뀌었으면 아무것도 안 함)
         cfg._save_json(TOWER_FILE, tst)
+        seed_after_sync(s, cfg, note, tst, _tnotes)     # v2.28.0: F 는 자동으로 다시 안 나눔 — 변경 미리보기·알림만
     try:                                            # v2.2.6 체결 알림: 장중에 못 보낸(또는 아직 안 보낸) 몫만 — 주문별 notified_qty 기준
         send_fill_alerts(s, api, note, cfg, m, mark_path, items, d, tst)
     except Exception as e:
@@ -2928,6 +3100,7 @@ def run_late_fills(s, api, note, mp, today):
         pos = cfg.get_position()
         tst2, tnotes = TW.reconcile(tst, int(pos["qty"]), float(pos["principal"]), TW.params(s)[2], s)
         cfg._save_json(TOWER_FILE, tst2)
+        flush_notices(cfg, note, tst2)
         lines += [f"  {x}" for x in tnotes]
         note.send(f"{d} 동기화 시각(20:00 ET) 이후에 체결된 주문을 오늘 아침 장부에 반영\n" + "\n".join(lines) + f"\n장부 {pos['qty']}주 평단 ${cfg.avg_price(pos):.2f}")
     m["late_done"] = True
@@ -3002,6 +3175,9 @@ def loop():
                     run_ledger_migration(s, api, note, n.strftime("%Y-%m-%d"))
                 except Exception as e:
                     logging.warning(f"장부 바로잡기 중 오류: {type(e).__name__}")
+            if live and not repair_seed_marks_if_needed(s, note):     # v2.28.0: F 재편 뒤 주문 기록 갱신이 덜 끝났으면 마저 함 (실패하면 정지하고 이번 반복은 쉼)
+                idle(60)
+                continue
             if live:                     # 판 23 수정1 S1: 어제 이전 기록 중 16:10 뒤에 체결된 몫을 다음 날 첫 확인에 장부·층에 반영 — 오늘 스나이퍼 틱(잔고=장부 확인)보다 먼저
                 for mp in pending_syncs(state):
                     try:
