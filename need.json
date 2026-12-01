@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "as_of_kst": "2026-12-01 08:00:00",
+  "as_of_kst": "2026-12-01 16:30:00",
   "accounts": [
     {
       "name": "토스",
@@ -8,7 +8,7 @@
         {
           "currency": "USD",
           "holding": 15597.1,
-          "need": 1588.35,
+          "need": 1600.8,
           "sufficient": true,
           "auto_fx": "unavailable"
         },
@@ -36,7 +36,7 @@
           "label": "P",
           "currency": "USD",
           "holding": 1852.45,
-          "need": 0.0,
+          "need": 918.0,
           "sufficient": true,
           "auto_fx": "on"
         },
@@ -51,18 +51,18 @@
         {
           "label": "3번",
           "currency": "USD",
-          "holding": 157.49,
+          "holding": 787.49,
           "need": 0.0,
           "sufficient": true,
-          "auto_fx": "on"
+          "auto_fx": "off"
         },
         {
           "label": "SGOV 12/01",
           "currency": "USD",
-          "holding": 157.49,
+          "holding": 787.49,
           "need": 715.895,
-          "sufficient": false,
-          "auto_fx": "on"
+          "sufficient": true,
+          "auto_fx": "off"
         }
       ]
     },
@@ -71,8 +71,8 @@
       "lines": [
         {
           "currency": "USD",
-          "holding": 1753.05,
-          "need": 1157.615,
+          "holding": 1606.37,
+          "need": 1305.215,
           "sufficient": true,
           "auto_fx": "unavailable"
         },
@@ -90,7 +90,7 @@
       "lines": [
         {
           "currency": "KRW",
-          "holding": 70224.776287,
+          "holding": 170224.776287,
           "need": 60000.0,
           "sufficient": true,
           "auto_fx": "na"
@@ -98,6 +98,6 @@
       ]
     }
   ],
-  "total_need_usd": 23461.86,
+  "total_need_usd": 24539.91,
   "total_need_krw": 60000.0
 }
