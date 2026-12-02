@@ -40,6 +40,11 @@
 !/bithumb_laoeo_bot/*.py
 !/bithumb_laoeo_bot/README.md
 
+!/bithumb_a2_bot/
+/bithumb_a2_bot/*
+!/bithumb_a2_bot/*.py
+!/bithumb_a2_bot/README.md
+
 !/meritz_laoer/
 /meritz_laoer/*
 !/meritz_laoer/*.py

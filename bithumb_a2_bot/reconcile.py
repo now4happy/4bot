@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Balance reconciliation for the A2 Keltner live bot.
+
+The exchange balance is the source of truth; the local ledger (engine
+cash/qty) must match it before any order is placed and at the start of
+every poll. This is the primary fill confirmation (the 4bot pattern:
+b_core has no order-status lookup, so fills are confirmed by the next
+get_accounts() call).
+
+    reconcile(local_cash, local_qty, exchange_accounts,
+              krw_tolerance=None, qty_tolerance=1e-6, krw_excess=0.0)
+              -> (ok, detail)
+
+- BTC quantity must match the exchange BTC total (balance + locked)
+  within qty_tolerance (default 1e-6 BTC).
+- KRW rarely matches exactly (fees, slippage), so the KRW tolerance
+  defaults to max(500 KRW, 0.5% of local cash). This is an initial
+  value; see VERIFY.md section 10.
+- krw_excess: KRW in the account that the bot never trades (recorded
+  once at a clean live start: exchange KRW minus live capital). The
+  expected exchange KRW is local_cash + krw_excess; the excess is
+  carried in the bot state and restored after a restart, so a deposit
+  or withdrawal by the user shows up as a mismatch. Default 0.0
+  (no excess -- the old behaviour).
+- On mismatch: (False, detail) -- the caller must halt trading and
+  alert (reconcile_mismatch). Never trade on a mismatched ledger.
+"""
+
+
+def _account_total(accounts, currency):
+    total = 0.0
+    found = False
+    for acc in accounts or []:
+        if not isinstance(acc, dict) or acc.get('currency') != currency:
+            continue
+        found = True
+        try:
+            total += float(acc.get('balance') or 0.0)
+            total += float(acc.get('locked') or 0.0)
+        except (TypeError, ValueError):
+            return None, found
+    return total, found
+
+
+def reconcile(local_cash, local_qty, exchange_accounts,
+              krw_tolerance=None, qty_tolerance=1e-6, krw_excess=0.0):
+    local_cash = float(local_cash)
+    local_qty = float(local_qty)
+    krw_excess = float(krw_excess)
+    if krw_tolerance is None:
+        krw_tolerance = max(500.0, 0.005 * abs(local_cash))
+    krw_tolerance = float(krw_tolerance)
+    qty_tolerance = float(qty_tolerance)
+    exchange_krw, krw_found = _account_total(exchange_accounts, 'KRW')
+    exchange_qty, qty_found = _account_total(exchange_accounts, 'BTC')
+    detail = {
+        'local_cash': local_cash, 'local_qty': local_qty,
+        'exchange_krw': exchange_krw, 'exchange_qty': exchange_qty,
+        'krw_tolerance': krw_tolerance, 'qty_tolerance': qty_tolerance,
+        'krw_excess': krw_excess,
+        'expected_krw': local_cash + krw_excess,
+        'krw_diff': None, 'qty_diff': None, 'reason': None,
+    }
+    if exchange_krw is None or exchange_qty is None:
+        detail['reason'] = 'accounts_unparseable'
+        return False, detail
+    if not krw_found or not qty_found:
+        detail['reason'] = 'accounts_missing_currency'
+        return False, detail
+    krw_diff = exchange_krw - (local_cash + krw_excess)
+    qty_diff = exchange_qty - local_qty
+    detail['krw_diff'] = krw_diff
+    detail['qty_diff'] = qty_diff
+    if abs(qty_diff) > qty_tolerance:
+        detail['reason'] = 'qty_mismatch'
+        return False, detail
+    if abs(krw_diff) > krw_tolerance:
+        detail['reason'] = 'krw_mismatch'
+        return False, detail
+    return True, detail
