@@ -1,5 +1,6 @@
 # =====================================================================
 # FILE: meritz_dca_bot/t_ui.py   (MERITZ_DCA v1.1.0)
+# v1.4.4 (2026-12-02): 판 75 — 자금 화면에 역자동환전 켜짐/꺼짐 한 줄 (표시만)
 # v1.3.7 (2026-11-28): 판 60 — 알림 이모티콘 구분 추가 (표시만. 매매 판단·수량·가격·주문·장부·환전 그대로)
 # v1.3.2 (2026-11-19, audit-fix 6-4): build_panel_view 는 읽기 전용 — cycle_mode 를 buy_1 로 덮지 않고 낡은 설정을 저장하지 않음
 # 텔레그램 조작판 화면. 3번 toss_dca_bot/t_ui.py(v4.3.8)에서 옮김.
@@ -118,6 +119,7 @@ async def build_funds_view(client, notice=""):
     lines = ["💰 [자금 · 주식]", f"보유 달러: ${usd:,.2f}",
              "매매: " + ("자동" if SETTINGS.get("enabled") else "중지") + " / " + ("모의" if RUN.get("dry", True) else "실전"),
              "자동환전: " + ("켜짐" if SETTINGS.get("auto_fx", {}).get("on") else "꺼짐"),
+             "역자동환전: " + ("켜짐" if auto_rfx_on() else "꺼짐"),
              "적립 시드 (100일): " + " · ".join(f"{sym} ${float(stocks[sym].get('base_amount') or 0):,.2f}/회" for sym in ("NKE","QLD") if sym in stocks),
              "─────────────────", "환전: 주식분 (이 화면)"]
     lines.append(f"오늘 필요 (주식분): ${need:,.2f}" if need is not None else f"오늘 필요 (주식분): 미확인 ({error})")

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # =====================================================================
 # FILE: meritz_dca_bot/main.py   (MERITZ_DCA v1.1.1)
+# v1.4.4 (2026-12-02): 판 75 — 역자동환전(달러→원화, 하루 1번, settings auto_rfx 기본 꺼짐) 추가. 정방향 환전은 실행 직전 마지막 환전 시각 기록만 더함. 매매·주문·장부 변경 없음
 # v1.4.0 (2026-12-01): 판 70 — 매도 실패 즉시 알림 구멍 메움. 익절 definite 거절과 분할매도 실패(거절·불확실 전부)에도 익절 불확실과 같은 수준의 즉시 알림(패널 + hub critical, 당일 1번·동일 사유 기준). 즉시 알림이 간 종목은 10:20 ET 미진행 알람 목록에서 뺌. 매매 판단·수량·재시도 규칙 변경 없음
 # v1.3.9 (2026-11-28): 판 64 — 6번 남은 이모티콘 3곳 추가 (표시만. 요청 처리·검증·저장·주문·장부·환전 그대로)
 # v1.3.8 (2026-11-28): 판 61 — bridge 답장 이모티콘 구분 추가 (표시만. 요청 처리·검증·저장·주문·장부·환전 그대로)
@@ -39,7 +40,7 @@
 # v1.3.3 (2026-11-20, audit-fix-v2 6-9): 익절 외 일차·이월(buy_carry)은 주문 접수가 아니라 전량 체결 확인(sync_fills) 때 올림 — 접수만 되고 체결 안 되면 일차 그대로(오늘 재주문은 막음). 6-10 은 미확인(기록만)
 import argparse, copy, os, re, signal, subprocess, sys
 from datetime import timedelta
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -1255,6 +1256,7 @@ async def maybe_auto_fx(client, now=None):
             return "dry_run"
         # Persist before POST. Uncertain network results MUST NOT be retried.
         _fx_mark(day,"uncertain","before_exchange")
+        _fx_mark_last()                                  # v1.4.4: 마지막 환전 시각 (역자동환전 5분 간격 판단용, 실패해도 정방향은 그대로)
         try:
             await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), str(r2.get("exrt_stnd_time") or ""))
         except MeritzError as e:
@@ -1269,6 +1271,185 @@ async def maybe_auto_fx(client, now=None):
     except Exception as e:
         RL.err("auto_fx",e,event_type="decision")
         return "error"
+
+# ---------------------------------------------------------------- v1.4.4 판 75: 역자동환전 (달러 → 원화, 하루 1번)
+# 켜기는 settings.json auto_rfx {"on": true, "at": "", "max_usd": 1000} (Muse 대화로만 · 기본 꺼짐 · 버튼·메뉴 없음).
+# 정방향(maybe_auto_fx)은 그대로. 같은 시간창·공휴일·안전장치를 쓰고, 오늘 정방향 환전이 끝났으면 안 함.
+RFX_KEEP_USD, RFX_MIN_USD, FX_GAP_MIN = 1000, 100, 5   # P/VR6 역자동환전(bot_office/fanding_trade.py)과 같은 값. 지시문 판 75
+
+def rfx_amount(est, need):
+    """역자동환전 금액 = 보유 달러(추정) − max($1,000, 앞으로 쓸 달러) 를 $10 내림. $100 미만이면 None"""
+    try:
+        e, n = Decimal(str(est)), Decimal(str(need))
+    except Exception:
+        return None
+    if not e.is_finite() or not n.is_finite():
+        return None
+    raw = e - max(Decimal(RFX_KEEP_USD), n)
+    if raw <= 0:
+        return None
+    amt = (raw / 10).quantize(Decimal(1), rounding=ROUND_FLOOR) * 10
+    return amt if amt >= RFX_MIN_USD else None
+
+def _fx_last_path():
+    return Path(SETTINGS["state_dir"]) / "fx_last_at.json"
+
+def _fx_mark_last(now=None):
+    """마지막 환전 시각(정방향·역방향 모두, 실행 직전) 기록. 성공 True. 정방향은 실패해도 흐름을 막지 않음"""
+    try:
+        p = _fx_last_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps({"at": (now or datetime.now(FX_KST)).isoformat()}), encoding="utf-8")
+        os.replace(tmp, p)
+        return True
+    except Exception as e:
+        RL.err("fx_last_mark", e, event_type="decision")
+        return False
+
+def _fx_minutes_since_last(now):
+    """마지막 환전 뒤 지난 분. 기록 없음 → None. 파일이 깨졌으면 예외"""
+    p = _fx_last_path()
+    if not p.exists():
+        return None
+    at = datetime.fromisoformat(str(json.loads(p.read_text(encoding="utf-8")).get("at")))
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=FX_KST)
+    return (now - at).total_seconds() / 60
+
+def _fx_forward_result(day):
+    """오늘 정방향 환전 기록의 결과. 기록 없음 → None, 읽을 수 없음 → 'unreadable'"""
+    p = _fx_record_path(day)
+    if not p.exists():
+        return None
+    try:
+        return str(json.loads(p.read_text(encoding="utf-8")).get("result") or "")
+    except Exception:
+        return "unreadable"
+
+def _rfx_record_path(day):
+    return Path(SETTINGS["state_dir"]) / ("auto_rfx_" + day + ".json")
+
+def _rfx_write(day, result, detail="", create=False):
+    p = _rfx_record_path(day)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = {"date_kst": day, "result": result, "detail": detail}
+    if create:
+        with p.open("x", encoding="utf-8") as f:     # 이미 있으면 FileExistsError → 같은 날 2번째는 안 함
+            json.dump(data, f, ensure_ascii=False)
+    else:
+        p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+def _rfx_finish(day, result, detail, base, extra=""):
+    """기록(running → 결과) + 알림(자금 화면 패널 + 알림 허브). 알림이 실패해도 기록은 남김"""
+    try:
+        _rfx_write(day, result, detail)
+    except Exception as e:
+        RL.err("auto_rfx_record", e, event_type="decision")
+    if result == "ok":
+        txt = f"💱 [역자동환전 완료] · {base}\n✅ 환전 완료" + (f" · {extra}" if extra else "")
+        level = "info"
+    elif result == "stop":
+        txt = f"💱 [역자동환전 중단] · {base}\n⏸️ {detail}\n돈은 움직이지 않았어요. 오늘은 다시 하지 않아요."
+        level = "info"
+    else:
+        txt = (f"💱 [역자동환전 확인 안 됨] · {base}\n⚠️ 실행 결과를 확인하지 못했어요 ({detail}). 환전이 됐을 수도 있어 다시 하지 않아요.\n"
+               "메리츠 앱의 환전 내역에서 먼저 확인해 주세요.")
+        level = "critical"
+    RL.ev("decision", "auto_rfx", result, detail or None, actor="scheduler", level=("INFO" if result == "ok" else "WARN"))
+    try:
+        send_panel(txt, [])
+    except Exception as e:
+        RL.err("auto_rfx_panel", e, event_type="decision")
+    _hub_alert(HUB_NAME, level, txt)
+    return result
+
+async def maybe_auto_rfx(client, now=None):
+    """역자동환전 1회 판단·실행. 어떤 예외도 밖으로 내지 않음(매매 틱을 막지 않음). Dry-run NEVER calls fx_exchange."""
+    try:
+        return await _auto_rfx_core(client, now)
+    except Exception as e:
+        RL.err("auto_rfx", e, event_type="decision")
+        return "error"
+
+async def _auto_rfx_core(client, now=None):
+    now = (now or datetime.now(FX_KST)).astimezone(FX_KST)
+    day = now.strftime("%Y-%m-%d")
+    hm = now.strftime("%H:%M")
+    on, max_usd = auto_rfx_cfg()
+    if not on: return "disabled"                                                       # a
+    if now.weekday() >= 5 or not ("09:00" <= hm <= "15:30"): return "outside_hours"      # b (정방향과 같은 시간창)
+    if not kr_fx_day(now.date()): return "kr_holiday"                                    # c
+    if not SETTINGS.get("enabled"): return "disabled"                                    # d
+    if not RUN.get("key_ok"): return "key_bad"
+    if not RUN.get("dry") and live_gate(): return "gate_blocked"
+    cfg = await DcaConfigManager.load()
+    if not cfg.get("is_master_active", False): return "master_off"                       # e
+    # f: 오늘 정방향이 ok·dry_run 이면 안 함. 결과를 모르는 uncertain·읽기 실패도 안 함(돈이 움직였을 수 있음). no_gap·no_price·stop·기록 없음은 진행
+    if _fx_forward_result(day) in ("ok", "dry_run", "uncertain", "unreadable"): return "forward_done"
+    if _rfx_record_path(day).exists(): return "already_done"                             # g
+    try:                                                                                 # h
+        gap = _fx_minutes_since_last(now)
+    except Exception as e:
+        if RL.once("rfx_last_unreadable"): RL.err("auto_rfx_last_at", e, event_type="decision")
+        return "last_unreadable"
+    if gap is not None and gap < FX_GAP_MIN: return "too_soon"
+    try:                                                                                 # i
+        need = Decimal(str(await dca_fx_plan(client, cfg)))
+        est = Decimal(str(await asyncio.to_thread(client.api.usd_estimated)))
+    except Exception as e:
+        if RL.once("rfx_plan_unreadable"): RL.ev("decision", "auto_rfx", "skipped", "plan_unreadable", actor="scheduler", level="WARN", error=type(e).__name__)
+        return "no_data"
+    amount = rfx_amount(est, need)                                                       # j
+    if amount is None: return "no_gap"
+    keep = max(Decimal(RFX_KEEP_USD), need)
+    base = f"보유 달러(추정) ${est:,.2f} − 남길 달러 ${keep:,.2f} → ${amount:,.2f}"
+    try:                                                                                 # n: 실행 전에 running 기록 (재시작해도 다시 안 함)
+        _rfx_write(day, "running", "", create=True)
+    except FileExistsError:
+        return "already_done"
+    why = ""                                                                             # k
+    if amount > max_usd:
+        why = f"1회 상한 ${max_usd:,.0f}를 넘어요"
+    else:
+        try: cash = Decimal(str(await asyncio.to_thread(client.api.usd_cash_or_zero)))
+        except Exception: cash = None
+        if cash is None or not cash.is_finite():
+            why = "결제된 달러(예수금)를 못 읽었어요"
+        elif amount > cash:
+            why = f"결제된 달러(예수금 ${cash:,.2f})보다 많아요 — 미결제 달러는 원화로 못 바꿀 수 있어요"
+    rate2, time2 = None, ""
+    if not why:                                                                          # l
+        try:
+            r1 = await asyncio.to_thread(client.api.fx_applied_rate, mnec_clcd="2")
+            r2 = await asyncio.to_thread(client.api.fx_applied_rate, mnec_clcd="2")
+            rate1, rate2 = Decimal(str(r1["rate"])), Decimal(str(r2["rate"]))
+            time2 = str(r2.get("exrt_stnd_time") or "")
+            if not (rate1.is_finite() and rate2.is_finite() and rate1 > 0 and rate2 > 0): raise ValueError("rate")
+        except Exception as e:
+            why = f"매도 적용환율 조회 실패 ({type(e).__name__}) — 환전 가능 시간이 아닐 수 있어요"
+        else:
+            if abs(rate2 - rate1) / rate1 >= Decimal("0.01"):
+                why = f"실행 직전 환율이 {rate1:,.4f} → {rate2:,.4f} 로 1% 이상 바뀌었어요"
+    if why:
+        return _rfx_finish(day, "stop", why, base)
+    RL.ev("decision", "auto_rfx", "ok", "dry_run" if RUN.get("dry") else "live", actor="scheduler", need_usd=float(need), amount_usd=float(amount), rate=float(rate2))
+    if RUN.get("dry"):                                                                   # m
+        _rfx_write(day, "dry_run", str(amount))
+        return "dry_run"
+    if not _fx_mark_last(now):
+        return _rfx_finish(day, "stop", "마지막 환전 시각을 기록하지 못해 환전하지 않았어요", base)
+    try:                                                                                 # n: 이 호출 한 줄만 실제 돈이 움직임 (mnec_clcd 2 = 외화 매도)
+        await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), time2, crcd="USD", mnec_clcd="2")
+    except MeritzError as e:
+        msg = str(e)
+        if msg.startswith("API 3099"):               # 매수 후 5분 안에는 매도 불가 — 증권사가 거절, 돈 안 움직임
+            return _rfx_finish(day, "stop", f"매수 직후 5분 안에는 매도할 수 없어요 ({msg})", base)
+        return _rfx_finish(day, "uncertain", msg, base)
+    except Exception as e:
+        return _rfx_finish(day, "uncertain", type(e).__name__, base)
+    return _rfx_finish(day, "ok", str(amount), base, f"적용환율 {rate2:,.2f} · 입금 원화 약 {amount * rate2:,.0f}원(환율×달러, 추정)")
+
 
 _NOTICED_RANGE = set()   # 이번 실행에서 이미 알린 표 (파일 기록과 함께 쓰는 메모리 캐시)
 
@@ -1319,7 +1500,7 @@ async def build_bridge_snapshot(client):
     now = time.time()
     snap = {"v": 1, "ts": now, "ts_kst": datetime.now(KST_TZ).strftime("%Y-%m-%d %H:%M:%S"), "bot_version": BOT_VERSION,
             "mode": {"enabled": bool(SETTINGS.get("enabled")), "dry_run": bool(RUN.get("dry", True)),
-                     "auto_fx_on": bool((SETTINGS.get("auto_fx") or {}).get("on")), "master_on": bool(cfg.get("is_master_active", False))},
+                     "auto_fx_on": bool((SETTINGS.get("auto_fx") or {}).get("on")), "auto_rfx_on": auto_rfx_on(), "master_on": bool(cfg.get("is_master_active", False))},
             "ledger_file": os.path.basename(DcaConfigManager.CONFIG_FILE or ""),
             "usd": None, "usd_error": None, "need_total": None, "need_sgov": None, "need_stock": None, "need_error": None,
             "sgov": {k: copy.deepcopy(sg.get(k)) for k in SNAP_SGOV_KEYS}, "sgov_tranche_now": SG.tranche_amount(sg),
@@ -1428,6 +1609,7 @@ async def scheduler_loop(client):
         try:
             refresh_settings()
             await maybe_auto_fx(client)
+            await maybe_auto_rfx(client)                         # v1.4.4 판 75: 역자동환전 (기본 꺼짐, 예외는 안에서 처리)
             await maybe_table_range_notice()                     # r4 질문 6: 표 범위 끝 1주일 전 알림 (막지 않음)
             if SETTINGS.get("enabled", False) and RUN.get("key_ok"):
                 await SG.sgov_daily_refresh(client)            # 조회만: 공개 환율 자료 + 메리츠 적용환율 기록 (하루 1번)

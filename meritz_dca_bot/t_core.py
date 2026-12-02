@@ -1,5 +1,6 @@
 # =====================================================================
 # FILE: meritz_dca_bot/t_core.py   (MERITZ_DCA v1.1.1)
+# v1.4.4 (2026-12-02): 판 75 — BOT_VERSION + auto_rfx_cfg/auto_rfx_on (역자동환전 설정 읽기, 키 없으면 꺼짐). 매매·주문·환전 판단 변경 없음
 # v1.3.10 (2026-11-28): 판 65 — bridge 요청 목록 ts 정렬 오류 수정 (정렬 키만. 검증·거부 사유·요청 처리 그대로)
 # v1.3.9 (2026-11-28): 판 64 — 6번 남은 이모티콘 3곳 추가 (표시만. 요청 처리·검증·저장·주문·장부·환전 그대로)
 # v1.3.8 (2026-11-28): 판 61 — bridge 답장 이모티콘 구분 추가 (표시만. 요청 처리·검증·저장·주문·장부·환전 그대로)
@@ -39,13 +40,34 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from dca_engine import DcaConfigManager
 
-BOT_VERSION = "v1.4.3"
+BOT_VERSION = "v1.4.4"
 BOT_TITLE = "6번 메리츠 적립"
 HUB_NAME = "6번 메리츠 적립"
 KST_TZ, EST_TZ = ZoneInfo("Asia/Seoul"), ZoneInfo("America/New_York")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SETTINGS = {}          # main 이 매 반복마다 다시 읽어 채움
+
+
+def auto_rfx_cfg():
+    """v1.4.4 (판 75): settings.json 의 auto_rfx {"on", "at", "max_usd"} → (켜짐 여부, 1회 상한 USD).
+    키가 없거나 on 이 True 가 아니면 꺼짐. max_usd 가 없거나 숫자가 아니거나 0 이하면 1000 (첫 실환전 상한)."""
+    from decimal import Decimal
+    af = SETTINGS.get("auto_rfx")
+    af = af if isinstance(af, dict) else {}
+    cap = Decimal(1000)
+    try:
+        v = Decimal(str(af.get("max_usd")))
+        if v.is_finite() and v > 0:
+            cap = v
+    except Exception:
+        pass
+    return af.get("on") is True, cap
+
+
+def auto_rfx_on():
+    return auto_rfx_cfg()[0]
+
 RUN = {"dry": True, "gate": [], "key_ok": False}   # 화면·알림 표시용 현재 모드
 TG_TOKEN, CHAT_ID = "", ""
 fail_reasons = {}
