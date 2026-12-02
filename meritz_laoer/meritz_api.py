@@ -1,5 +1,8 @@
 # ==========================================================
 # FILE: meritz_laoer/meritz_api.py   (MERITZ_LAOER v2.2.6 · 판 39 v2.12.0 1분봉)
+# v2.26.0 (2026-12-02): 판 74 — 7번 스나이퍼 시세 조회 EGW00121 틱 사망 고침 (2026-12-01 21:44:10 UTC 사건). 근본 원인: 만료 직전 갈아 끼운 새 토큰이 메리츠 쪽에서 60초를 넘어 유효해지지 않았는데(관측 ≥122초),
+#   GET 재시도는 같은 토큰으로 20초·40초(합 60초)만 기다리고 재발급은 120초 간격에 막혀 있어서 그 사이에 틱이 죽음 (판 66이 남긴 구멍). 고침: ① 20초·40초 재시도가 모두 실패하면 새 토큰 나이가 120초(TOKEN_FRESH_MIN_INTERVAL)가 될 때까지만 더 기다렸다가 딱 1번 재발급하고 같은 20초·40초로 다시 재시도 (GET만)
+#   ② 첫 EGW 시각·토큰 지문·발급 시각·나이·재시도 회차·재발급을 로그에 남김 (토큰 값은 안 남김 — sha256 앞 12자 지문만). POST는 그대로 재전송 없음 (판 68). 재발급 최소 간격 120초·매매 로직·수량·가격·60초 규칙은 안 건드림
 # v2.25.0 (2026-12-01): 판 69 — POST가 EGW00121/123으로 거절되면 오래된 캐시 토큰을 무효화하고 갱신함 (클로드 1번 검증 지적). 발급 120초 안에는 재발급 안 함 (유효화 지연은 GET 대기 재시도가 처리). POST 재전송 없음, 원래 오류 그대로. EGW00200은 토큰 갱신 안 함.
 # v2.24.0 (2026-12-01): 판 68 — POST 자동 재전송 중단 (세라핀 검토 반영). EGW00121/123·EGW00200 재시도는 조회(GET)만 함. 주문·정정·취소·환전 POST는 EGW를 받으면 즉시 올리고 호출부가 대조 뒤에만 재전송함. EGW가 업무 처리 전 거절이라는 공식 보장이 없어 중복 주문 위험이 있기 때문. 멱등 키 없음.
 # v2.23.0 (2026-12-01): 판 66 — 토큰 만료 때 재발급 폭주 고침 (11-30 09:39·21:40 EGW00123 사례). 토큰이 만료되면 _call 이 틱마다 token(fresh=True) 로 새 토큰을 발급했는데, 발급 직후 토큰이 메리츠 쪽에 아직 유효하지 않은 상태에서 다음 틱이 또 새 토큰을 발급해 유효화가 계속 뒤로 밀림 — 3초 틱마다 EGW00123 반복되다 틱이 멈춘 뒤에야 살아남. 그래서 (1) fresh 발급은 최소 간격 안에는 캐시 토큰을 그대로 쓰고, (2) EGW00121/123 에는 같은 토큰으로 20초·40초 대기하며 최대 3번 재시도함. 주문·조회 경로 모두 같은 _call 을 씀
@@ -26,6 +29,7 @@
 # ==========================================================
 import hashlib
 import json
+import logging
 import math
 import os
 import time
@@ -42,7 +46,20 @@ ORDER_TYPES = {"LOC": ("32", "7"), "MOC": ("34", "7"), "LIMIT": ("01", "0")}
 #   발급 직후 토큰이 메리츠 쪽에 바로 유효하지 않을 수 있어, 만료 때마다 새 토큰을
 #   발급하면 유효화가 계속 뒤로 밀린다. fresh 발급 최소 간격 + 같은 토큰 재시도 대기로 끊음.
 TOKEN_FRESH_MIN_INTERVAL = 120   # fresh 토큰 발급 최소 간격 (초)
-TOKEN_RETRY_DELAYS = (20, 40)    # EGW00121/123 재시도 전 대기 (초) — 합 60초
+TOKEN_RETRY_DELAYS = (20, 40)    # EGW00121/123 재시도 전 대기 (초) — 합 60초. 판 74: 재발급 뒤에도 같은 값으로 한 번 더 재시도함 (재발급 1회뿐 — 한 번 호출이 최대 약 3분 멈출 수 있음)
+
+
+def _utc(ts):
+    """판 74 로그용: epoch → 'MM-DD HH:MM:SS' UTC (모르면 '?')"""
+    try:
+        return time.strftime("%m-%d %H:%M:%S", time.gmtime(float(ts)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "?"
+
+
+def _tok_fp(tok):
+    """판 74 로그용: 토큰 sha256 앞 12자 지문 (토큰 원문은 로그·제출물에 안 씀)"""
+    return hashlib.sha256(str(tok).encode()).hexdigest()[:12] if tok else "-"
 
 
 class MeritzError(RuntimeError):
@@ -144,9 +161,74 @@ class MeritzApi:
         except MeritzError:
             pass
 
+    def _token_meta(self):
+        """판 74: 캐시 토큰의 (발급 시각, 지문) — 로그·재발급 대기 계산용. 못 읽거나 키가 다르면 (None, '-'). 예외를 던지지 않음"""
+        try:
+            c = json.loads(self.token_cache.read_text())
+            if c.get("key") != hashlib.sha256(self.key.encode()).hexdigest()[:12]:
+                return None, "-"
+            ia = c.get("issued_at")
+            if ia is None:
+                ia = self.token_cache.stat().st_mtime
+            return float(ia), _tok_fp(c.get("token"))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None, "-"
+
+    def _retry_get_after_egw(self, method, path, query, body, code, used_tok):
+        """판 74: GET 이 EGW00121/123 을 받았을 때의 재시도 (조회만 — POST 는 호출하지 않음, 판 68).
+        1단계(판 66 그대로): 캐시 토큰(120초 넘게 묵었으면 여기서 재발급)으로 20초·40초 대기 재시도.
+        2단계(판 74 추가): 1단계가 모두 실패하면 캐시 토큰 나이가 TOKEN_FRESH_MIN_INTERVAL 이 될 때까지만 더 기다렸다가 딱 1번 재발급하고 같은 20초·40초로 다시 재시도.
+          (2026-12-01 21:43:10 UTC 사건: 새 토큰 X 가 ≥122초 유효해지지 않았고, 123초 뒤 재발급한 Y 는 바로 쓸 수 있었음 — 로그 근거, 재발급 간격 120초는 그대로)
+        재발급은 token(fresh=True) 가 하며 최소 간격(120초)을 어기지 않음. 재발급을 못 하면(발급 실패·간격 안) 2단계는 건너뛰고 원래 EGW 오류를 올림. 로그에 토큰 값은 안 씀(지문만)"""
+        t0 = time.time()
+        ia, fp0 = self._token_meta()
+        age0 = f"{int(t0 - ia)}초" if ia is not None else "미확인"
+        logging.warning(f"메리츠 토큰 오류 {code} 시작 {method} {path} — 첫 EGW {_utc(t0)} UTC · 쓴 토큰 지문 {_tok_fp(used_tok)} · "
+                        f"캐시 토큰 지문 {fp0} 발급 {_utc(ia)} UTC (나이 {age0})")
+        self.token(fresh=True)                                 # 캐시 토큰이 120초 안이면 그대로, 넘었으면 재발급 (token() 이 간격을 지킴)
+        _, fp_now = self._token_meta()
+        if fp_now != fp0:
+            logging.warning(f"메리츠 토큰 재발급 (1단계 시작) {fp0} → {fp_now}")
+        last, n, tried = None, 0, fp_now
+        for stage in (1, 2):
+            if stage == 2:
+                ia, fp = self._token_meta()
+                if ia is not None:
+                    wait = TOKEN_FRESH_MIN_INTERVAL - (time.time() - ia)
+                    if wait > 0:
+                        logging.warning(f"메리츠 토큰 {fp} 나이가 재발급 간격({TOKEN_FRESH_MIN_INTERVAL}초)에 닿을 때까지 {int(wait) + 1}초 더 기다림")
+                        time.sleep(wait + 1)
+                try:
+                    self.token(fresh=True)
+                except Exception as e:                          # 재발급 실패(HTTP·연결) — 원래 EGW 오류를 그대로 올림 (조회 재시도뿐이라 안전)
+                    logging.warning(f"메리츠 토큰 재발급 실패 ({type(e).__name__}) — 재시도 그만둠")
+                    break
+                _, fp_new = self._token_meta()
+                if fp_new == tried:
+                    logging.warning("메리츠 토큰 재발급 안 됨(간격 안 또는 캐시 못 읽음) — 재시도 그만둠")
+                    break
+                logging.warning(f"메리츠 토큰 재발급 (2단계) {tried} → {fp_new}")
+                tried = fp_new
+            for delay in TOKEN_RETRY_DELAYS:
+                n += 1
+                time.sleep(delay)
+                try:
+                    r = self._call(method, path, query, body, _retry=False)
+                    logging.warning(f"메리츠 토큰 오류 복구 — 재시도 {n}회째 성공 · 토큰 지문 {self._token_meta()[1]} · 첫 EGW 뒤 {int(time.time() - t0)}초")
+                    return r
+                except MeritzError as e:
+                    if "EGW00121" not in str(e) and "EGW00123" not in str(e):
+                        raise
+                    last = e
+                    _, tried = self._token_meta()
+                    logging.warning(f"메리츠 토큰 재시도 {n}회째({stage}단계, 대기 {delay}초) 실패 {str(e)[:12]} · 토큰 지문 {tried}")
+        logging.warning(f"메리츠 토큰 오류 포기 — 재시도 {n}회 모두 실패 · 첫 EGW 뒤 {int(time.time() - t0)}초 · 토큰 지문 {self._token_meta()[1]}")
+        raise last
+
     def _call(self, method, path, query=None, body=None, _retry=True):
         url = BASE + path + ("?" + urllib.parse.urlencode(query) if query else "")
-        h = {"authorization": "Bearer " + self.token(), "mac_address": _mac(),
+        tok = self.token()
+        h = {"authorization": "Bearer " + tok, "mac_address": _mac(),
              "content-type": "application/json; charset=utf-8"}
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, headers=h, method=method)
@@ -160,17 +242,7 @@ class MeritzApi:
                 raise MeritzError(f"HTTP {e.code} {path}")
         code = str(d.get("rsp_cd", ""))
         if code in ("EGW00121", "EGW00123") and _retry and method == "GET":   # 토큰 만료 — 조회만 재시도. POST는 자동 재전송 안 함 (판 68, 세라핀 검토: EGW가 업무 처리 전 거절이라는 공식 보장 없음)
-            self.token(fresh=True)                            # 같은 토큰으로 대기하며 재시도함 (재발급은 token() 이 최소 간격으로 막음)
-            last = None
-            for delay in TOKEN_RETRY_DELAYS:
-                time.sleep(delay)
-                try:
-                    return self._call(method, path, query, body, _retry=False)
-                except MeritzError as e:
-                    if "EGW00121" not in str(e) and "EGW00123" not in str(e):
-                        raise
-                    last = e
-            raise last
+            return self._retry_get_after_egw(method, path, query, body, code, tok)   # 판 74: 재시도 본체 (1단계 판 66 그대로 + 2단계 재발급 1회)
         if code == "EGW00200" and _retry and method == "GET":   # 초당 한도 (주문은 다시 보내지 않음)
             time.sleep(1.2)
             return self._call(method, path, query, body, _retry=False)
