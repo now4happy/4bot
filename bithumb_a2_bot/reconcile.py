@@ -22,24 +22,32 @@ get_accounts() call).
   carried in the bot state and restored after a restart, so a deposit
   or withdrawal by the user shows up as a mismatch. Default 0.0
   (no excess -- the old behaviour).
+- A currency with no entry in the accounts list means zero: Bithumb
+  omits zero-balance currencies from /v1/accounts (a clean account
+  has no BTC entry). A missing entry is therefore treated as 0.0, not
+  as an error; the diff checks still fail closed whenever the local
+  side disagrees with the exchange.
 - On mismatch: (False, detail) -- the caller must halt trading and
   alert (reconcile_mismatch). Never trade on a mismatched ledger.
 """
 
 
 def _account_total(accounts, currency):
+    """Total (balance + locked) for one currency, or None on bad data.
+
+    A currency with no entry means zero -- Bithumb omits zero-balance
+    currencies from /v1/accounts -- so a missing entry returns 0.0.
+    """
     total = 0.0
-    found = False
     for acc in accounts or []:
         if not isinstance(acc, dict) or acc.get('currency') != currency:
             continue
-        found = True
         try:
             total += float(acc.get('balance') or 0.0)
             total += float(acc.get('locked') or 0.0)
         except (TypeError, ValueError):
-            return None, found
-    return total, found
+            return None
+    return total
 
 
 def reconcile(local_cash, local_qty, exchange_accounts,
@@ -51,8 +59,8 @@ def reconcile(local_cash, local_qty, exchange_accounts,
         krw_tolerance = max(500.0, 0.005 * abs(local_cash))
     krw_tolerance = float(krw_tolerance)
     qty_tolerance = float(qty_tolerance)
-    exchange_krw, krw_found = _account_total(exchange_accounts, 'KRW')
-    exchange_qty, qty_found = _account_total(exchange_accounts, 'BTC')
+    exchange_krw = _account_total(exchange_accounts, 'KRW')
+    exchange_qty = _account_total(exchange_accounts, 'BTC')
     detail = {
         'local_cash': local_cash, 'local_qty': local_qty,
         'exchange_krw': exchange_krw, 'exchange_qty': exchange_qty,
@@ -63,9 +71,6 @@ def reconcile(local_cash, local_qty, exchange_accounts,
     }
     if exchange_krw is None or exchange_qty is None:
         detail['reason'] = 'accounts_unparseable'
-        return False, detail
-    if not krw_found or not qty_found:
-        detail['reason'] = 'accounts_missing_currency'
         return False, detail
     krw_diff = exchange_krw - (local_cash + krw_excess)
     qty_diff = exchange_qty - local_qty

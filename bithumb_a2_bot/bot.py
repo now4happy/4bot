@@ -96,6 +96,32 @@ def load_config(path):
     return cfg
 
 
+def load_live_engine(bot, cfg, start_excess):
+    """Load the engine for a live start: resume a live state file, or
+    start fresh with live capital and the clean-start excess.
+
+    A state file from a paper run is NOT a live resume: its capital is
+    the paper capital, not the live capital. Resuming it would trade
+    the paper ledger (wrong cash, no excess recorded) and fail
+    reconciliation. Detect it by capital -- a live state always has
+    capital == live.capital -- and start fresh instead.
+    """
+    if bot.store.exists():
+        try:
+            engine = KeltnerEngine.from_state(bot.store.load())
+        except Exception as exc:
+            bot._alert('state_corrupt', 'state.json load failed: '
+                       + type(exc).__name__ + ' ' + str(exc)[:200])
+            raise
+        if engine.capital != cfg['live']['capital']:
+            engine = make_engine(cfg, live=True)
+            engine.krw_excess = start_excess
+        return engine
+    engine = make_engine(cfg, live=True)
+    engine.krw_excess = start_excess
+    return engine
+
+
 def make_engine(cfg, live=False):
     p = cfg['params']
     capital = cfg['live']['capital'] if live else cfg['capital']
@@ -856,6 +882,7 @@ def main(argv=None):
         if reason:
             # Fee mismatch is a warning only: chance returns the
             # standard rate, not the account's effective rate.
+            print('live fee gate warning: ' + str(reason))
             bot._alert('live_fee_mismatch',
                        'live fee gate warning: ' + str(reason))
         # Gate (2b): clean start -- no BTC/ETH holdings, KRW at least
@@ -892,16 +919,7 @@ def main(argv=None):
         # re-recorded, so a deposit/withdrawal since the first start
         # shows up as a reconcile mismatch (fail closed). A fresh
         # start records the gate-2b surplus now.
-        if bot.store.exists():
-            try:
-                bot.engine = KeltnerEngine.from_state(bot.store.load())
-            except Exception as exc:
-                bot._alert('state_corrupt', 'state.json load failed: '
-                           + type(exc).__name__ + ' ' + str(exc)[:200])
-                raise
-        else:
-            bot.engine = make_engine(cfg, live=True)
-            bot.engine.krw_excess = start_excess
+        bot.engine = load_live_engine(bot, cfg, start_excess)
         ok, detail = bot._reconcile_now(bot.engine.cash, bot.engine.qty)
         if not ok:
             bot._alert('reconcile_mismatch',
