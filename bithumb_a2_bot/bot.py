@@ -96,6 +96,20 @@ def load_config(path):
     return cfg
 
 
+def should_bootstrap(engine):
+    """Whether a live start must warm the indicators from history.
+
+    A fresh engine (just created, no minute processed yet) needs the
+    bootstrap; a resumed engine already carries its indicator state
+    (last_minute is set) and must not replay history over it. Keying
+    this off the state file's existence is wrong: a paper state file
+    can exist while the engine is fresh, and then the bootstrap would
+    be skipped and the bot would sit unready for ~6 days (35 x 4H bars
+    at live speed).
+    """
+    return engine.last_minute is None
+
+
 def load_live_engine(bot, cfg, start_excess):
     """Load the engine for a live start: resume a live state file, or
     start fresh with live capital and the clean-start excess.
@@ -929,7 +943,7 @@ def main(argv=None):
         # Gate (4): bootstrap (parquet or REST). A fresh live start
         # warms the indicators, then resets the paper ledger to the
         # exchange balances; a held exchange position refuses start.
-        if bot.store.exists():
+        if not should_bootstrap(bot.engine):
             print('resumed from state: last_minute='
                   + str(bot.engine.last_minute)
                   + ' ready=' + str(bot.engine.ready)
