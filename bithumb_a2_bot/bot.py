@@ -136,9 +136,18 @@ def check_fee_gate(chance, cfg):
     Returns (ok, reason). chance is the parsed response dict, or an
     error string when the lookup itself failed. This gate does not
     exist in the 4bot; it is new in A2 live mode.
+
+    The chance bid/ask fee is the exchange standard rate, NOT the
+    account's effective rate: on 2026-12-02 the chance fee was 0.0025
+    while real fills were charged 0.0004 (749.25 KRW on 1,873,266.69 KRW
+    of sells, and 4.32 on 10,812.76 plus 5.29 on 13,244.24). A fee
+    mismatch therefore warns (returned as the reason with ok=True)
+    instead of refusing live; the min_total check and a lookup
+    failure still refuse.
     """
     if not isinstance(chance, dict):
         return False, 'chance_lookup_failed'
+    warn = None
     if cfg.get('live', {}).get('fee_check', True):
         for key in ('bid_fee', 'ask_fee'):
             try:
@@ -146,8 +155,9 @@ def check_fee_gate(chance, cfg):
             except (TypeError, ValueError):
                 return False, 'chance_missing_' + key
             if abs(fee - float(cfg['fee'])) > 1e-12:
-                return False, ('fee_mismatch: %s=%s config_fee=%s'
-                               % (key, fee, cfg['fee']))
+                warn = ('fee_mismatch: %s=%s config_fee=%s'
+                        % (key, fee, cfg['fee']))
+                break
     if cfg.get('live', {}).get('min_order_check', True):
         try:
             min_total = float(chance['market']['bid']['min_total'])
@@ -157,7 +167,7 @@ def check_fee_gate(chance, cfg):
             return False, ('min_total_mismatch: min_total=%s '
                            'config_min_order=%s'
                            % (min_total, cfg['min_order']))
-    return True, None
+    return True, warn
 
 
 CLEAN_START_DUST = 1e-8
@@ -843,6 +853,11 @@ def main(argv=None):
             bot._alert('live_fee_mismatch',
                        'live fee gate failed: ' + str(reason))
             raise SystemExit('refusing live: fee gate failed: ' + str(reason))
+        if reason:
+            # Fee mismatch is a warning only: chance returns the
+            # standard rate, not the account's effective rate.
+            bot._alert('live_fee_mismatch',
+                       'live fee gate warning: ' + str(reason))
         # Gate (2b): clean start -- no BTC/ETH holdings, KRW at least
         # live.capital. Amounts go to the RL audit log only; the
         # alert names the coin(s), never a quantity or amount.
