@@ -121,7 +121,7 @@ class OrderMachine:
         return self.orders.get(local_id)
 
     # -- placing -------------------------------------------------------
-    def place(self, side, kind, qty_or_total, position_id=None):
+    def place(self, side, kind, qty_or_total, position_id=None, local_id=None):
         """Place one market order. Returns (order or None, reason or None).
 
         kind: 'entry' | 'signal_exit' | 'stop_exit'. Entry is a market
@@ -135,7 +135,7 @@ class OrderMachine:
         if self.has_open(kind=kind, position_id=position_id):
             return None, 'duplicate_open_order'
         order = {
-            'local_id': uuid.uuid4().hex, 'side': side, 'kind': kind,
+            'local_id': local_id or uuid.uuid4().hex, 'side': side, 'kind': kind,
             'qty_or_total': qty_or_total, 'exchange_uuid': None,
             'state': 'CREATED', 'filled_qty': 0.0, 'filled_funds': 0.0,
             'avg_price': None, 'fee_paid': 0.0,
@@ -300,6 +300,7 @@ class OrderMachine:
             self._apply_status(order, payload)
             return order
         if kind == 'error':
+            first_error = order['lookup_errors'] == 0
             order['lookup_errors'] += 1
             order['absent_polls'] = 0
             order['absent_balance'] = None
@@ -307,7 +308,8 @@ class OrderMachine:
                 order['state'] = 'UNKNOWN'
             order['last_error'] = 'lookup_failed'
             order['updated_at'] = _now_iso()
-            self._alert('order_unknown', 'order status lookup failed')
+            if first_error:
+                self._alert('order_unknown', 'order status lookup failed')
             return order
         # Explicit "not found": count it, with a balance window (7.2).
         snap = self._balance_snapshot()
@@ -398,6 +400,23 @@ class OrderMachine:
             if order['state'] in OPEN_STATES:
                 self.poll(order)
         return self.open_orders()
+
+    def adopt(self, local_id, side, kind, qty_or_total, position_id=None):
+        """Restart (design 9): re-create an UNKNOWN record for an order
+        whose pending record was committed but whose order file was not
+        saved. It is resolved only by lookup (7.1), never re-sent."""
+        order = {
+            'local_id': local_id, 'side': side, 'kind': kind,
+            'qty_or_total': qty_or_total, 'exchange_uuid': None,
+            'state': 'UNKNOWN', 'filled_qty': 0.0, 'filled_funds': 0.0,
+            'avg_price': None, 'fee_paid': 0.0,
+            'created_at': _now_iso(), 'updated_at': _now_iso(),
+            'attempts': 0, 'last_error': 'adopted_from_pending',
+            'position_id': position_id,
+            'absent_polls': 0, 'absent_balance': None, 'lookup_errors': 0,
+        }
+        self.orders[local_id] = order
+        return order
 
     # -- persistence ---------------------------------------------------
     def state(self):

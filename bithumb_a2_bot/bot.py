@@ -60,6 +60,7 @@ import os
 import signal
 import sys
 import time
+import uuid
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -73,7 +74,10 @@ from failsafe import FailSafe  # noqa: E402
 from feed import BithumbFeed, FeedError  # noqa: E402
 from keltner_live import KeltnerEngine, floor_qty  # noqa: E402
 from kill_switch import KillSwitch  # noqa: E402
-from order_machine import OrderMachine  # noqa: E402
+from order_machine import OPEN_STATES, OrderMachine  # noqa: E402
+from live_recovery import (BALANCE_FAIL_LIMIT, LOOKUP_FAIL_LIMIT,  # noqa: E402
+                           MAX_EXIT_ORDERS, TERMINAL_OK, Recovery,
+                           complete_exit, exit_quantity, owned_tolerance)
 from reconcile import qty_tolerance_for, reconcile  # noqa: E402
 from shared_krw import (SharedKrw, SharedLedgerError,  # noqa: E402
                         other_coin)
@@ -339,6 +343,8 @@ class Bot:
         self._pre_poll_qty = None
         self.api = None
         self.machine = None
+        self.recovery = None
+        self._mismatch_alerted = set()
         self.kill_switch = None
         self.failsafe = None
         self.panel = None
@@ -360,6 +366,9 @@ class Bot:
                                         coin=coin,
                                         balance_fn=self._balance_totals)
             self._load_orders()
+            self.recovery = Recovery(state_dir, coin=coin,
+                                     fee=cfg['fee'])
+            self._recovery_adopt()
 
     # -- live helpers --------------------------------------------------
     def _load_orders(self):
@@ -750,15 +759,18 @@ class Bot:
 
     # -- exits survive a mismatch (every coin except BTC) --------------
     def _exits_survive_mismatch(self):
-        """BTC keeps the original fail-closed behaviour."""
-        return self.coin != 'BTC'
+        """Design 5.1: every coin, BTC included. Entries halt; exits run
+        under the 4.1 quantity cap and the EXIT_PENDING record."""
+        return True
 
     def _halt_mismatch_once(self, where, detail):
-        if not self.live_halted:
-            self._halt_live('reconcile_mismatch', 'reconcile_mismatch',
-                            'balance mismatch ' + where + ': '
-                            + str(detail.get('reason'))
-                            + '; entries halted, exits continue')
+        reason = str(detail.get('reason'))
+        self.live_halted = True
+        self.live_halt_reason = self.live_halt_reason or 'reconcile_mismatch'
+        if reason not in self._mismatch_alerted:
+            self._mismatch_alerted.add(reason)
+            self._alert('reconcile_mismatch', 'balance mismatch ' + where
+                        + ': ' + reason + '; entries halted, exits continue')
 
     def _sellable_qty(self):
         """Quantity the exchange reports as available, floored to 1e-8.
@@ -775,155 +787,334 @@ class Bot:
         return floor_qty(total)
 
     # -- live execution ------------------------------------------------
+    # -- phase 2 recovery (design 2, 3, 4, 7, 8, 9) --------------------
+    def _manual(self, reason, detail):
+        """Flag a condition that only a person may clear, halt entries."""
+        if self.recovery.flag_manual(reason):
+            self._alert('order_unknown', 'manual check: ' + reason + ' '
+                        + str(detail)[:200])
+        self.live_halted = True
+        self.live_halt_reason = self.live_halt_reason or reason
+
+    def _recovery_adopt(self):
+        """Restart (9): re-create records for pending orders the order
+        file does not hold. They are resolved by lookup only."""
+        rec = self.recovery
+        ep = rec.entry_pending
+        if ep is not None and self.machine.get(ep['local_id']) is None:
+            self.machine.adopt(ep['local_id'], 'bid', 'entry',
+                               ep['target_total'], ep.get('position_id'))
+        ex = rec.exit_pending
+        if ex is not None:
+            for lid in ex['local_ids']:
+                if self.machine.get(lid) is None:
+                    led = rec.data['ledger']['orders'].get(lid, {})
+                    self.machine.adopt(lid, 'ask', ex['kind'],
+                                       led.get('req', 0.0), ex['exit_id'])
+        if rec.has_pending():
+            print('restart: PENDING present -> exit-only mode, no new entries')
+
     def _execute_live_fill(self, fill, expected_cash, expected_qty):
         """Place the real order for one engine fill.
 
-        Returns (ok, new_expected_cash, new_expected_qty). On any
-        failure the bot halts new entries (sticky) and alerts; the
-        order is never retried.
+        Entry: ENTRY_PENDING is committed before the order (8.1).
+        Exit: EXIT_PENDING is committed before the order (2.1) and sold
+        as min(available, bot-owned) (4.1). Returns
+        (ok, new_expected_cash, new_expected_qty).
         """
         side = 'bid' if fill['side'] == 'buy' else 'ask'
         reason = fill['reason']
         kind = ('entry' if reason == 'entry'
                 else ('stop_exit' if reason == 'stop' else 'signal_exit'))
-        is_entry = kind == 'entry'
-        if is_entry:
+        if kind == 'entry':
             if not self.power:
                 self._alert('order_failed', 'entry blocked: power off')
                 return False, expected_cash, expected_qty
             if self.kill_switch is not None and self.kill_switch.blocks_entry():
                 self._alert('kill_switch', 'entry blocked: kill switch active')
                 return False, expected_cash, expected_qty
-            if self.live_halted or (self.failsafe is not None
-                                    and self.failsafe.blocks_entry()):
+            block = self.recovery.entry_block_reason()
+            if (block is not None or self.live_halted
+                    or (self.failsafe is not None
+                        and self.failsafe.blocks_entry())):
+                print('entry blocked: ' + str(block or 'halted'))
                 return False, expected_cash, expected_qty
-        # Balance reconciliation before every order, against the
-        # expected ledger (pre-poll snapshot advanced by live fills
-        # already placed this batch).
         ok, detail = self._reconcile_now(expected_cash, expected_qty)
         if not ok:
-            if is_entry or not self._exits_survive_mismatch():
+            if kind == 'entry':
                 self._halt_live('reconcile_mismatch', 'reconcile_mismatch',
                                 'balance mismatch before order: '
                                 + str(detail.get('reason')))
                 return False, expected_cash, expected_qty
             self._halt_mismatch_once('before exit', detail)
-        # The quantity this order should fill, for the check below.
-        wanted_qty = fill['qty']
-        exit_id = None
-        if not is_entry and self._exits_survive_mismatch():
-            # Sell what the exchange holds, not what the ledger thinks.
-            wanted_qty = self._sellable_qty()
-            if wanted_qty is None:
-                self._halt_live('accounts_unavailable', 'order_failed',
-                                'exit NOT sent: accounts unavailable; '
-                                'check the holding by hand')
-                return False, expected_cash, expected_qty
-            if wanted_qty * fill['fill_price'] < self.cfg['min_order']:
-                self._halt_live('nothing_to_sell', 'order_failed',
-                                'exit not sent: exchange quantity is zero '
-                                'or below min order')
-                return False, expected_cash, expected_qty
-            # The engine position is already closed here, so give each
-            # exit its own id: an old UNKNOWN exit must not block it.
-            exit_id = 'exit:' + str(fill['time'])
-        if is_entry:
-            qty_or_total = int(round(fill['qty'] * fill['fill_price']))
-            if qty_or_total < self.cfg['min_order']:
-                self._halt_live('below_min_order', 'order_failed',
-                                'entry total below min order; ledger mismatch')
-                return False, expected_cash, expected_qty
-        else:
-            qty_or_total = wanted_qty
-        # Tell the other coin an order is in flight BEFORE sending it.
-        if is_entry:
-            expected_delta = -qty_or_total * (1.0 + self.cfg['fee'])
-        else:
-            expected_delta = (qty_or_total * fill['fill_price']
-                              * (1.0 - self.cfg['fee']))
+        if kind == 'entry':
+            return self._start_entry(fill, side, expected_cash, expected_qty)
+        return self._start_exit(fill, kind, expected_cash, expected_qty)
+
+    def _start_entry(self, fill, side, expected_cash, expected_qty):
+        qty_or_total = int(round(fill['qty'] * fill['fill_price']))
+        if qty_or_total < self.cfg['min_order']:
+            self._halt_live('below_min_order', 'order_failed',
+                            'entry total below min order; ledger mismatch')
+            return False, expected_cash, expected_qty
+        expected_delta = -qty_or_total * (1.0 + self.cfg['fee'])
+        local_id = uuid.uuid4().hex
+        pos_id = self._position_id()
+        self.recovery.commit_entry(local_id, qty_or_total, fill['time'],
+                                   pos_id, fill['qty'], fill['fill_price'])
         pending = None
         if self.shared is not None:
             try:
                 pending = self.shared.add_pending(self.coin, expected_delta)
             except (SharedLedgerError, OSError):
-                self._halt_live('shared_ledger', 'order_failed',
-                                'shared ledger write failed')
-                if is_entry:
-                    return False, expected_cash, expected_qty
-        order, err = self.machine.place(side, kind, qty_or_total,
-                                        position_id=(exit_id
-                                                     or self._position_id()))
-        if order is None or order['state'] == 'FAILED':
-            self._settle_shared(pending, side, None, expected_delta)
+                # Nothing was sent: keep ENTRY_PENDING, needs a person.
+                self._manual('entry_not_sent', 'shared ledger write failed')
+                return False, expected_cash, expected_qty
+        order, err = self.machine.place(side, 'entry', qty_or_total,
+                                        position_id=pos_id, local_id=local_id)
         if order is None:
-            # Duplicate open order: refuse, do not reorder.
-            self._halt_live('duplicate_open_order', 'order_failed',
-                            'duplicate open order refused: ' + str(err))
-            return False, expected_cash, expected_qty
-        if order['state'] in ('UNKNOWN', 'FAILED'):
-            self._halt_live(order['state'].lower(), 'order_unknown'
-                            if order['state'] == 'UNKNOWN' else 'order_failed',
-                            'live order %s: %s'
-                            % (order['state'], order.get('last_error')))
-            return False, expected_cash, expected_qty
-        # Confirm to a terminal state via lookup.
-        order = self.machine.poll(order)
-        self._settle_shared(pending, side, order, expected_delta)
-        if order['state'] == 'UNKNOWN':
-            self._halt_live('order_unknown', 'order_unknown',
-                            'order status unknown after submit; no reorder')
+            self._manual('entry_duplicate', str(err))
             return False, expected_cash, expected_qty
         if order['state'] == 'FAILED':
-            self._halt_live('order_failed', 'order_failed',
-                            'live order failed')
+            # Explicit rejection: no automatic rollback (decision 1).
+            self._settle_shared(pending, side, None, expected_delta)
+            self._manual('entry_rejected', order.get('last_error'))
             return False, expected_cash, expected_qty
-        if order['state'] == 'NOT_FOUND':
-            # Confirmed absent (design 7.2, decision 1): no automatic
-            # rollback. Halt and leave the check to a person.
-            self._halt_live('order_not_found', 'order_unknown',
-                            'order confirmed absent at exchange; no fill; '
-                            'manual check, no auto rollback')
+        if order['state'] == 'UNKNOWN':
+            self._settle_shared(pending, side, order, expected_delta)
+            self._halt_live('order_unknown', 'order_unknown',
+                            'entry status unknown; ENTRY_PENDING kept, '
+                            'resolved by lookup on every poll; no reorder')
             return False, expected_cash, expected_qty
+        order = self.machine.poll(order)
+        self.recovery.book(order)
+        self._settle_shared(pending, side, order, expected_delta)
+        if order['state'] == 'FILLED':
+            self.recovery.clear_entry()
+            return self._entry_fill_result(order, fill,
+                                           expected_cash, expected_qty)
         if order['state'] in ('SUBMITTED', 'PARTIAL'):
-            # Still open after one lookup: leave it open; the next poll
-            # resolves it. Do not place another order for this fill.
-            # The expected ledger advances by the executed part only.
+            # Still open: _resolve_pending finishes it. The expected
+            # ledger advances by the executed part only.
             filled = order['filled_qty']
             if filled > 0:
-                if is_entry:
-                    expected_cash -= order['filled_funds'] + order['fee_paid']
-                    expected_qty += filled
-                else:
-                    expected_cash += order['filled_funds'] - order['fee_paid']
-                    expected_qty -= filled
+                expected_cash -= order['filled_funds'] + order['fee_paid']
+                expected_qty += filled
             return True, expected_cash, expected_qty
-        # FILLED (or CANCELLED with a partial fill recorded).
+        if order['state'] == 'UNKNOWN':
+            self._halt_live('order_unknown', 'order_unknown',
+                            'entry status unknown after submit; no reorder')
+            return False, expected_cash, expected_qty
+        # NOT_FOUND or CANCELLED with no fill: nothing confirmed. The
+        # position stays in the engine; a person decides (decision 1).
+        self._manual('entry_' + order['state'].lower(),
+                     order.get('last_error'))
+        return False, expected_cash, expected_qty
+
+    def _entry_fill_result(self, order, fill, expected_cash, expected_qty):
         filled = order['filled_qty']
         avg = order['avg_price']
         fee = order['fee_paid']
         try:
-            RL.audit('live_fill', coin=self.coin, kind=kind, side=side,
-                     paper_qty=fill['qty'],
-                     paper_fill_price=fill['fill_price'],
+            RL.audit('live_fill', coin=self.coin, kind='entry', side='bid',
+                     paper_qty=fill['qty'], paper_fill_price=fill['fill_price'],
                      paper_fee=fill['fee'], real_qty=filled,
                      real_avg_price=avg, real_fee=fee,
                      exchange_uuid=order.get('exchange_uuid'))
         except Exception:
             pass
-        if filled <= 0 or (avg is not None
-                           and abs(filled - wanted_qty)
-                           > qty_tolerance_for(self.coin, wanted_qty)):
-            # Real fill does not match the paper ledger: halt.
+        if filled <= 0 or (avg is not None and abs(filled - fill['qty'])
+                           > qty_tolerance_for(self.coin, fill['qty'])):
+            self.recovery.flag_manual('entry_ledger_mismatch')
             self._halt_live('ledger_mismatch', 'reconcile_mismatch',
                             'real fill differs from paper fill')
             return False, expected_cash, expected_qty
-        if is_entry:
-            expected_cash -= order['filled_funds'] + fee
-            expected_qty += filled
-        else:
-            expected_cash += order['filled_funds'] - fee
-            expected_qty -= filled
+        expected_cash -= order['filled_funds'] + fee
+        expected_qty += filled
         return True, expected_cash, expected_qty
+
+    def _start_exit(self, fill, kind, expected_cash, expected_qty):
+        rec = self.recovery
+        if rec.exit_pending is not None:
+            # 2.2 / 9.1: one exit at a time. The open EXIT_PENDING already
+            # covers this position; the engine signal does not create one.
+            print('exit signal ignored: EXIT_PENDING already present')
+            return True, expected_cash, expected_qty
+        if rec.is_ledger_empty() and fill['qty'] > 0:
+            # Pre-phase-2 holding: adopt the quantity once, flagged.
+            rec.backfill(fill['qty'], fill['fill_price'])
+            self._alert('order_unknown', 'ledger backfilled from engine '
+                        'quantity (no real fills recorded before phase 2)')
+        owned = rec.owned_qty()
+        if owned <= owned_tolerance(self.coin, owned):
+            self._manual('ledger_flat_on_exit',
+                         'exit signal but bot-owned quantity is zero')
+            return False, expected_cash, expected_qty
+        exit_id = 'exit:' + str(fill['time'])
+        rec.commit_exit(exit_id, kind, owned, exit_id, fill['fill_price'])
+        self._drive_exit()
+        return True, expected_cash, expected_qty
+
+    def _exit_reference_price(self, ex):
+        """Real average of this exit's fills, else the signal price."""
+        total_q = total_v = 0.0
+        for lid in ex['local_ids']:
+            o = self.machine.get(lid)
+            if o and o['filled_qty'] > 0 and o['avg_price']:
+                total_q += o['filled_qty']
+                total_v += o['filled_qty'] * o['avg_price']
+        if total_q > 0:
+            return total_v / total_q
+        return float(ex['paper_price'])
+
+    def _drive_exit(self):
+        """One step of an EXIT_PENDING: resolve its orders (7.1, 7.4),
+        complete it if A~G hold, otherwise send the next remainder order
+        (7.6) when the exchange allows it."""
+        rec = self.recovery
+        ex = rec.exit_pending
+        if ex is None:
+            return
+        orders = [self.machine.get(lid) for lid in ex['local_ids']]
+        for order in orders:
+            if order is None:
+                continue
+            if order['state'] in OPEN_STATES:
+                self.machine.poll(order)
+            rec.book(order)
+        open_orders = [o for o in orders
+                       if o is not None and o['state'] in OPEN_STATES]
+        if open_orders:
+            for o in open_orders:
+                if o['lookup_errors'] >= LOOKUP_FAIL_LIMIT:
+                    self._manual('exit_lookup_limit', o['local_id'][:8])
+            return
+        for o in orders:
+            if o is not None and o['state'] in ('FAILED', 'NOT_FOUND'):
+                # 7.5: no retry; 7.2: absence is a person's call.
+                self._manual('exit_order_' + o['state'].lower(),
+                             o.get('last_error'))
+                return
+        if self._try_complete_exit():
+            return
+        owned = rec.owned_qty()
+        if len(ex['local_ids']) >= MAX_EXIT_ORDERS:
+            self._manual('exit_order_limit', 'remainder not sold')
+            return
+        accounts = self._exchange_accounts()
+        if not accounts:
+            if rec.bump('exit', 'balance_failures') >= BALANCE_FAIL_LIMIT:
+                self._manual('accounts_unavailable_exit', 'no balance read')
+            self._halt_mismatch_once('exit', {'reason': 'accounts_unavailable'})
+            return
+        avail, locked = _holding_split(accounts, self.coin)
+        tol = owned_tolerance(self.coin, owned)
+        if locked > tol:
+            rec.flag_exit('locked_balance')
+            self._manual('exit_locked_balance', 'locked=%s' % locked)
+            return
+        qty, excess = exit_quantity(owned, avail, tol)
+        if excess:
+            self._manual('excess_holding',
+                         'exchange holds more than bot-owned; not sold')
+        ref = self._exit_reference_price(ex)
+        if qty <= 0:
+            return
+        if qty * ref < self.cfg['min_order']:
+            if rec.flag_exit('dust'):
+                self._alert('dust_held', 'exit remainder below min order: '
+                            + str(qty) + ' ' + self.coin + ' (manual)')
+            return
+        qty = floor_qty(qty)
+        local_id = uuid.uuid4().hex
+        rec.add_exit_order(local_id, qty, ex['paper_price'])
+        order, err = self.machine.place('ask', ex['kind'], qty,
+                                        position_id=ex['exit_id'],
+                                        local_id=local_id)
+        if order is None:
+            self._manual('exit_duplicate_open', str(err))
+            return
+        if order['state'] == 'FAILED':
+            self._manual('exit_order_rejected', order.get('last_error'))
+            return
+        # UNKNOWN or open: resolved on the next poll, never re-sent.
+
+    def _try_complete_exit(self):
+        """2.3 completion A~G. Provisional definitions: see VERIFY.md."""
+        rec = self.recovery
+        ex = rec.exit_pending
+        orders = [self.machine.get(lid) for lid in ex['local_ids']]
+        booked = all(rec.has_order(lid) and rec.data['ledger']['orders'][lid]
+                     ['booked_terminal'] for lid in ex['local_ids'])
+        owned = rec.owned_qty()
+        tol = owned_tolerance(self.coin, owned)
+        ref = self._exit_reference_price(ex)
+        accounts = self._exchange_accounts()
+        avail, locked = _holding_split(accounts, self.coin) if accounts else (0.0, 0.0)
+        recon_ok = False
+        recon_detail = {}
+        if accounts:
+            recon_ok, recon_detail = self._reconcile_now(
+                self.engine.cash, self.engine.qty)
+        is_dust = owned > tol and owned * ref < self.cfg['min_order']
+        ex_qty = (recon_detail.get('exchange_qty')
+                  if isinstance(recon_detail, dict) else None)
+        dust_ok = (is_dust and ex_qty is not None
+                   and abs(ex_qty - owned) <= tol)
+        checks = {
+            'A': bool(orders) and all(o is not None and o['state'] in
+                                      TERMINAL_OK for o in orders),
+            'B': bool(orders) and booked,
+            'C': owned <= tol or owned * ref < self.cfg['min_order'],
+            'D': recon_ok or dust_ok,
+            'E': bool(accounts) and not rec.data['manual'],
+            'F': locked <= owned_tolerance(self.coin, 0.0),
+            'G': self.engine.position is None and abs(self.engine.qty) < 1e-12,
+        }
+        ok, missing = complete_exit(checks)
+        if not ok:
+            return False
+        rec.clear_exit()
+        if owned <= tol:
+            rec.reset_cycle()  # 3.3: drift reset only when flat
+        self.pending_events.append({'time': datetime.utcnow(),
+                                    'event': 'exit_completed',
+                                    'side': 'ask', 'notional': 0,
+                                    'reason': ex['kind'],
+                                    'position_id': ex['exit_id']})
+        print('exit completed: ' + ex['exit_id'])
+        return True
+
+    def _resolve_pending(self):
+        """Every poll (design 6, 7.1, 7.4): re-query every open order,
+        book real fills, and resolve ENTRY_PENDING and EXIT_PENDING."""
+        if not self.live or self.recovery is None:
+            return
+        for order in list(self.machine.orders.values()):
+            if order['state'] in OPEN_STATES:
+                self.machine.poll(order)
+            if self.recovery.has_order(order['local_id']):
+                self.recovery.book(order)
+        ep = self.recovery.entry_pending
+        if ep is not None:
+            order = self.machine.get(ep['local_id'])
+            if order is not None and order['state'] == 'FILLED':
+                self.recovery.clear_entry()
+                if (self.live_halted and self.live_halt_reason
+                        in ('order_unknown', 'order_failed')):
+                    ok, _ = self._reconcile_now(self.engine.cash,
+                                                self.engine.qty)
+                    if ok:
+                        self.live_halted = False
+                        self.live_halt_reason = None
+                        print('entry resolved as filled; halt cleared')
+            elif order is not None and order['state'] in (
+                    'NOT_FOUND', 'FAILED', 'CANCELLED'):
+                if order['filled_qty'] <= 0:
+                    self._manual('entry_' + order['state'].lower(),
+                                 order.get('last_error'))
+        self._drive_exit()
+        self._save_orders()
 
     def _settle_shared(self, pending, side, order, expected_delta):
         """Book the real KRW result of one order in the shared ledger.
@@ -963,6 +1154,8 @@ class Bot:
         self._save_orders()
 
     def poll_once(self):
+        if self.live:
+            self._resolve_pending()  # 6, 7: every poll, before new minutes
         try:
             minutes = self.feed.new_minutes(self.engine.last_minute)
         except FeedError as exc:
@@ -988,16 +1181,9 @@ class Bot:
             ok, detail = self._reconcile_now(self._pre_poll_cash,
                                              self._pre_poll_qty)
             if not ok:
-                if (self._exits_survive_mismatch() and detail.get('reason')
-                        in ('qty_mismatch', 'krw_mismatch')):
-                    # Keep processing so stop and signal exits fire.
-                    self._halt_mismatch_once('at poll start', detail)
-                else:
-                    self._halt_live('reconcile_mismatch',
-                                    'reconcile_mismatch',
-                                    'balance mismatch at poll start: '
-                                    + str(detail.get('reason')))
-                    return 0
+                # Design 6: every reason keeps the minute loop, the signal
+                # and the stop running. Only entries halt.
+                self._halt_mismatch_once('at poll start', detail)
         new_fills_before = len(self.engine.fills)
         for (t, o, h, l, c, v) in minutes:
             self.engine.process_minute(t, o, h, l, c, v)
@@ -1034,6 +1220,16 @@ class Bot:
         print('stopped cleanly; state saved.')
 
 
+def _holding_split(accounts, coin):
+    """(available, locked) of one currency; a missing entry is zero."""
+    avail = locked = 0.0
+    for acc in accounts or []:
+        if isinstance(acc, dict) and acc.get('currency') == coin:
+            avail += float(acc.get('balance') or 0.0)
+            locked += float(acc.get('locked') or 0.0)
+    return avail, locked
+
+
 def _holding(accounts, coin):
     """balance + locked of one currency (a missing entry is zero)."""
     return sum(float(a.get('balance') or 0.0) + float(a.get('locked') or 0.0)
@@ -1068,7 +1264,8 @@ def start_eth_live(eth, btc, http_get=None, sleep=None):
         ok, detail = eth._reconcile_now(eth.engine.cash, eth.engine.qty)
         if not ok:
             reason = detail.get('reason')
-            if (eth.engine.position is None
+            if not eth.recovery.has_pending() and (
+                    eth.engine.position is None
                     or reason not in ('qty_mismatch', 'krw_mismatch')):
                 _refuse_eth('balance mismatch: ' + str(reason))
             # Holding a position: start anyway so it can still be closed.

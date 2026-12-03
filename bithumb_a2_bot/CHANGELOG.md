@@ -11,8 +11,8 @@
 - 브랜치: staging
 
 ## vNEXT · 2026-12-03 (KST)
-- 파일: bithumb_api.py, order_machine.py, bot.py
-- 내용: ETH 청산 복구 v3.2 1단계 — ETH 주문 경로를 POST /v2/orders로 이동 (client_order_id 조회, 없음 3폴링 확정, 확정 시 halt·수동 확인, 자동 롤백 없음), BTC 주문 경로는 v1 그대로, ETH 실전 스위치 기본 OFF 유지
+- 파일: bot.py, order_machine.py, live_recovery.py
+- 내용: ETH 청산 복구 v3.2 2단계 — EXIT_PENDING·ENTRY_PENDING 영속, 실체결 원장·누적 차이 감시(BTC 포함), 청산 수량 = min(가용, 봇 소유), 대조 실패 시 분 처리 계속(BTC 포함), UNKNOWN 재조회 루프, 재시작 청산 전용 모드 + 보완 3건(DUST 잔여 시 청산 완료, UNKNOWN 알림 주문별 1회, 드리프트 이중 계산 제거), BTC 주문 경로는 v1 그대로, ETH 실전 스위치 기본 OFF 유지
 - 브랜치: staging
 
 ## v1.0.4 · 2026-12-02 16:51 (KST)
