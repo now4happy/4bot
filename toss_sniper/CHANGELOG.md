@@ -1,0 +1,7 @@
+# 2번 토스 스나이퍼 변경 기록
+
+## v1.2.9 · 2026-12-03 12:17 (KST)
+- 파일: assassin_plugin.py, barbell_plugin.py, defense_plugin.py, main.py, main_runtime.py, mergy.py, plugin_updater.py, quant_engine.py, quant_engine_core.py, quant_indicators_plugin.py, sniper_plugin.py, sniper_plugin_core.py, soxl_v6_barbell_engine.py, tg_ui_plugin.py, toss_api.py, toss_api_core.py, toss_hook_patch.py, toss_token_share.py
+- 내용: toss_sniper: staging에서 배포 불가 3개 파일 제외 (.gitignore, API.txt, 프롬프트.txt) — 업데이트봇 classify 차단 해소. 원작 d6e7bda·검증 ZIP에 보존됨.
+- 브랜치: staging
+
