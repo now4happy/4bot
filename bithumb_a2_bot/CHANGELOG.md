@@ -12,7 +12,7 @@
 
 ## vNEXT · 2026-12-03 (KST)
 - 파일: bot.py, order_machine.py, live_recovery.py
-- 내용: ETH 청산 복구 v3.2 2단계 — EXIT_PENDING·ENTRY_PENDING 영속, 실체결 원장·누적 차이 감시(BTC 포함), 청산 수량 = min(가용, 봇 소유), 대조 실패 시 분 처리 계속(BTC 포함), UNKNOWN 재조회 루프, 재시작 청산 전용 모드 + 보완 3건(DUST 잔여 시 청산 완료, UNKNOWN 알림 주문별 1회, 드리프트 이중 계산 제거), BTC 주문 경로는 v1 그대로, ETH 실전 스위치 기본 OFF 유지
+- 내용: ETH 청산 복구 v3.2 2단계 — EXIT_PENDING·ENTRY_PENDING 영속, 실체결 원장·누적 차이 감시(BTC 포함), 청산 수량 = min(가용, 봇 소유), 대조 실패 시 분 처리 계속(BTC 포함), UNKNOWN 재조회 루프, 재시작 청산 전용 모드 + 보완 3건(DUST 잔여 시 청산 완료, UNKNOWN 알림 주문별 1회, 드리프트 이중 계산 제거) + DUST 우회 수정 (DUST 예외를 수량 불일치로 좁힘: reason이 qty_mismatch이고 원화 차이가 허용오차 이내일 때만 D 통과), BTC 주문 경로는 v1 그대로, ETH 실전 스위치 기본 OFF 유지
 - 브랜치: staging
 
 ## v1.0.4 · 2026-12-02 16:51 (KST)

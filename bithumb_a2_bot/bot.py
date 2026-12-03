@@ -1059,8 +1059,24 @@ class Bot:
         is_dust = owned > tol and owned * ref < self.cfg['min_order']
         ex_qty = (recon_detail.get('exchange_qty')
                   if isinstance(recon_detail, dict) else None)
-        dust_ok = (is_dust and ex_qty is not None
-                   and abs(ex_qty - owned) <= tol)
+        recon_reason = (recon_detail.get('reason')
+                        if isinstance(recon_detail, dict) else None)
+        krw_diff = (recon_detail.get('krw_diff')
+                    if isinstance(recon_detail, dict) else None)
+        krw_tol = (recon_detail.get('krw_tolerance')
+                   if isinstance(recon_detail, dict) else None)
+        dust_ok = (
+            is_dust
+            and recon_reason == 'qty_mismatch'
+            and isinstance(ex_qty, (int, float))
+            and not isinstance(ex_qty, bool)
+            and abs(float(ex_qty) - owned) <= tol
+            and isinstance(krw_diff, (int, float))
+            and not isinstance(krw_diff, bool)
+            and isinstance(krw_tol, (int, float))
+            and not isinstance(krw_tol, bool)
+            and abs(float(krw_diff)) <= float(krw_tol)
+        )
         checks = {
             'A': bool(orders) and all(o is not None and o['state'] in
                                       TERMINAL_OK for o in orders),
