@@ -51,12 +51,13 @@ def _now_iso():
 class OrderMachine:
     """One open order per (kind, position_id); no automatic retries."""
 
-    def __init__(self, api, alert=None):
+    def __init__(self, api, alert=None, coin='BTC'):
         # api: object with place_order(coin, side, qty_or_total, ord_type)
         # and get_order(uuid) -> (ok, result). alert: callable(kind, detail)
         # or None (alerts are then only recorded via RL).
         self.api = api
         self.alert = alert
+        self.coin = coin
         self.orders = {}  # local_id -> record dict
 
     # -- helpers -------------------------------------------------------
@@ -73,7 +74,7 @@ class OrderMachine:
                 RL.ev('external_call', event, outcome, reason,
                       actor='scheduler', level='INFO' if outcome == 'ok' else 'ERROR',
                       chain=order['local_id'][:8],
-                      coin_ref=RL.ref('BTC'),
+                      coin_ref=RL.ref(self.coin),
                       broker_ref=RL.ref(order.get('exchange_uuid')),
                       audit_ref=RL.audit(
                           event, local_id=order['local_id'],
@@ -131,7 +132,7 @@ class OrderMachine:
         self.orders[order['local_id']] = order
         ord_type = 'price' if (side == 'bid' and kind == 'entry') else 'market'
         try:
-            ok, result = self.api.place_order('BTC', side, qty_or_total,
+            ok, result = self.api.place_order(self.coin, side, qty_or_total,
                                               ord_type)
         except Exception as exc:
             order['state'] = 'UNKNOWN'
@@ -264,8 +265,8 @@ class OrderMachine:
         return {'orders': [dict(o) for o in self.orders.values()]}
 
     @classmethod
-    def restore(cls, api, alert, saved):
-        obj = cls(api, alert)
+    def restore(cls, api, alert, saved, coin='BTC'):
+        obj = cls(api, alert, coin=coin)
         if isinstance(saved, dict):
             for order in saved.get('orders', []):
                 if isinstance(order, dict) and order.get('local_id'):

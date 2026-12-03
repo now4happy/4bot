@@ -73,20 +73,22 @@ def build_main_view(snap):
     """Main screen. snap: dict from the bot (see A2Panel.snapshot)."""
     pos = snap.get('position')
     if pos:
-        pos_line = ('포지션: 보유 중 (진입 %s원, 손절 %s원, 수량 %s BTC)'
-                    % (pos.get('entry'), pos.get('stop'), pos.get('qty')))
+        pos_line = ('포지션: 보유 중 (진입 %s원, 손절 %s원, 수량 %s %s)'
+                    % (pos.get('entry'), pos.get('stop'), pos.get('qty'),
+                       snap.get('coin', 'BTC')))
     else:
         pos_line = '포지션: 없음'
     text = ('[A2 켈트너 %s]\n\n'
             '모드: %s\n'
             'ready: %s (4시간 봉 %s개)\n'
             '%s\n'
-            '현금: %s원 / BTC: %s\n'
+            '현금: %s원 / %s: %s\n'
             '체결: %s건\n'
             '전원: %s | 킬 스위치: %s | 웹소켓: %s'
             % (snap.get('version', ''), snap.get('mode', 'paper'),
                snap.get('ready'), snap.get('bars_completed'),
-               pos_line, snap.get('cash'), snap.get('qty'),
+               pos_line, snap.get('cash'), snap.get('coin', 'BTC'),
+               snap.get('qty'),
                snap.get('fills', 0),
                'ON' if snap.get('power', True) else 'OFF',
                '발동' if snap.get('kill_switch') else '해제',
@@ -327,3 +329,69 @@ class A2Panel:
             self._thread.join(timeout=10)
             return True
         return False
+
+
+class _CoinPanel(A2Panel):
+    """One coin's screens inside the two-coin panel. Same screens and
+    actions as A2Panel; every button gets the coin prefix."""
+
+    def __init__(self, coin, parent, **hooks):
+        super().__init__(token=parent.token, chat_id=parent.chat_id,
+                         tg_caller=parent.tg_caller, **hooks)
+        self.coin = coin
+
+    def send_panel(self, text, inline_kb, msg_id=None):
+        prefix = self.coin.lower() + ':'
+        kb = [[{'text': b['text'], 'callback_data': prefix + b['callback_data']}
+               for b in row] for row in inline_kb]
+        kb.append([{'text': '코인 선택', 'callback_data': 'home'}])
+        super().send_panel('[' + self.coin + '] ' + text, kb, msg_id)
+
+
+class MultiCoinPanel(A2Panel):
+    """First screen picks BTC or ETH. ONE polling thread for both.
+
+    coins: {coin: hooks dict (snapshot/actions/get_accounts/get_history)
+    or a string saying why that coin is not running}.
+    """
+
+    def __init__(self, coins, token=None, chat_id=None, env_file=None,
+                 tg_caller=None):
+        super().__init__(token=token, chat_id=chat_id, env_file=env_file,
+                         tg_caller=tg_caller)
+        self.coins = dict(coins)
+        self.subs = {c: _CoinPanel(c, self, **h) for c, h in coins.items()
+                     if isinstance(h, dict)}
+
+    def send_home(self, msg_id=None):
+        lines = ['[A2 켈트너] 코인 선택']
+        row = []
+        for coin, hooks in self.coins.items():
+            if isinstance(hooks, dict):
+                row.append({'text': coin, 'callback_data':
+                            coin.lower() + ':main'})
+            else:
+                lines.append('%s: 실행 안 함 (%s)' % (coin, hooks))
+        self.send_panel('\n'.join(lines), [row] if row else [], msg_id)
+
+    def handle_callback(self, cb):
+        if str(cb.get('message', {}).get('chat', {}).get('id', '')) != str(self.chat_id):
+            return False
+        data = cb.get('data', '')
+        coin, sep, action = data.partition(':')
+        sub = self.subs.get(coin.upper()) if sep else None
+        if sub is not None:
+            return sub.handle_callback(dict(cb, data=action))
+        # 'home', or an unprefixed button from an old message: no action,
+        # only the coin picker.
+        self.tg_api('answerCallbackQuery', {'callback_query_id': cb.get('id')})
+        self.send_home(cb.get('message', {}).get('message_id'))
+        return True
+
+    def handle_message(self, msg):
+        if str(msg.get('chat', {}).get('id', '')) != str(self.chat_id):
+            return False
+        if not msg.get('text', '').strip():
+            return False
+        self.send_home()
+        return True

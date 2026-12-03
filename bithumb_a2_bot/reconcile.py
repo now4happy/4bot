@@ -8,11 +8,12 @@ b_core has no order-status lookup, so fills are confirmed by the next
 get_accounts() call).
 
     reconcile(local_cash, local_qty, exchange_accounts,
-              krw_tolerance=None, qty_tolerance=1e-6, krw_excess=0.0)
+              krw_tolerance=None, qty_tolerance=None, krw_excess=0.0, coin='BTC')
               -> (ok, detail)
 
-- BTC quantity must match the exchange BTC total (balance + locked)
-  within qty_tolerance (default 1e-6 BTC).
+- The coin quantity (`coin`, default BTC) must match the exchange total (balance + locked)
+  within qty_tolerance. Default: qty_tolerance_for(coin, local_qty) --
+  BTC 1e-6; other coins max(1e-6, 0.1% of the ledger quantity).
 - KRW rarely matches exactly (fees, slippage), so the KRW tolerance
   defaults to max(500 KRW, 0.5% of local cash). This is an initial
   value; see VERIFY.md section 10.
@@ -50,17 +51,31 @@ def _account_total(accounts, currency):
     return total
 
 
+QTY_TOLERANCE_ABS = 1e-6
+QTY_TOLERANCE_REL = 0.001
+
+
+def qty_tolerance_for(coin, qty):
+    """Allowed gap between a ledger quantity and the exchange quantity.
+    BTC keeps the absolute 1e-6."""
+    if coin == 'BTC':
+        return QTY_TOLERANCE_ABS
+    return max(QTY_TOLERANCE_ABS, abs(float(qty)) * QTY_TOLERANCE_REL)
+
+
 def reconcile(local_cash, local_qty, exchange_accounts,
-              krw_tolerance=None, qty_tolerance=1e-6, krw_excess=0.0):
+              krw_tolerance=None, qty_tolerance=None, krw_excess=0.0, coin='BTC'):
     local_cash = float(local_cash)
     local_qty = float(local_qty)
     krw_excess = float(krw_excess)
     if krw_tolerance is None:
         krw_tolerance = max(500.0, 0.005 * abs(local_cash))
     krw_tolerance = float(krw_tolerance)
+    if qty_tolerance is None:
+        qty_tolerance = qty_tolerance_for(coin, local_qty)
     qty_tolerance = float(qty_tolerance)
     exchange_krw = _account_total(exchange_accounts, 'KRW')
-    exchange_qty = _account_total(exchange_accounts, 'BTC')
+    exchange_qty = _account_total(exchange_accounts, coin)
     detail = {
         'local_cash': local_cash, 'local_qty': local_qty,
         'exchange_krw': exchange_krw, 'exchange_qty': exchange_qty,

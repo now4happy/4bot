@@ -71,18 +71,20 @@ from bootstrap_rest import BootstrapError, bootstrap_rest  # noqa: E402
 from broker import LiveBroker, PaperBroker  # noqa: E402
 from failsafe import FailSafe  # noqa: E402
 from feed import BithumbFeed, FeedError  # noqa: E402
-from keltner_live import KeltnerEngine  # noqa: E402
+from keltner_live import KeltnerEngine, floor_qty  # noqa: E402
 from kill_switch import KillSwitch  # noqa: E402
 from order_machine import OrderMachine  # noqa: E402
-from reconcile import reconcile  # noqa: E402
+from reconcile import qty_tolerance_for, reconcile  # noqa: E402
+from shared_krw import (SharedKrw, SharedLedgerError,  # noqa: E402
+                        other_coin)
 from state import StateStore  # noqa: E402
 from stop_monitor import StopMonitor  # noqa: E402
 from ws_feed import BithumbWsFeed  # noqa: E402
 
 try:
-    from a2_panel import A2Panel  # noqa: E402
+    from a2_panel import A2Panel, MultiCoinPanel  # noqa: E402
 except ImportError:  # pragma: no cover
-    A2Panel = None
+    A2Panel = MultiCoinPanel = None
 
 
 def load_config(path):
@@ -136,6 +138,18 @@ def load_live_engine(bot, cfg, start_excess):
     return engine
 
 
+def is_live_resume(bot, cfg):
+    """True when the state file is a warmed-up live ledger."""
+    if not bot.store.exists():
+        return False
+    try:
+        engine = KeltnerEngine.from_state(bot.store.load())
+    except Exception:
+        return False  # load_live_engine reports the corruption
+    return (engine.capital == cfg['live']['capital']
+            and engine.last_minute is not None)
+
+
 def make_engine(cfg, live=False):
     p = cfg['params']
     capital = cfg['live']['capital'] if live else cfg['capital']
@@ -168,6 +182,27 @@ def bootstrap(engine, path):
                               float(row.volume))
         n += 1
     return n
+
+
+def eth_enabled(cfg):
+    return bool(cfg.get('coins', {}).get('ETH', {}).get('enabled'))
+
+
+def coin_config(cfg, coin):
+    """The ETH config: the shared (BTC) config plus coins.ETH overrides.
+
+    live.enabled is NOT inherited: ETH trades live only when
+    coins.ETH.live.enabled is explicitly true.
+    """
+    out = json.loads(json.dumps(cfg))
+    over = cfg.get('coins', {}).get(coin, {})
+    out.setdefault('live', {})['enabled'] = False
+    for key, value in over.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key].update(value)
+        else:
+            out[key] = value
+    return out
 
 
 def check_fee_gate(chance, cfg):
@@ -265,8 +300,12 @@ def check_clean_start(accounts, live_capital):
 
 
 class Bot:
-    def __init__(self, cfg, state_dir, live=False, api=None):
+    def __init__(self, cfg, state_dir, live=False, api=None, coin='BTC',
+                 shared=None, tag=''):
         self.cfg = cfg
+        self.coin = coin
+        self.shared = shared  # SharedKrw, or None (single coin)
+        self.tag = tag        # alert prefix when two coins run
         self.live = bool(live)
         self.store = StateStore(state_dir)
         self.state_dir = state_dir
@@ -317,7 +356,8 @@ class Bot:
                 ks_file = os.path.join(os.path.dirname(
                     os.path.abspath(state_dir)), ks_file)
             self.kill_switch = KillSwitch(ks_file)
-            self.machine = OrderMachine(self.api, alert=self._alert)
+            self.machine = OrderMachine(self.api, alert=self._alert,
+                                        coin=coin)
             self._load_orders()
 
     # -- live helpers --------------------------------------------------
@@ -328,7 +368,7 @@ class Bot:
             with open(self._orders_path, 'r', encoding='utf-8') as f:
                 saved = json.load(f)
             self.machine = OrderMachine.restore(self.api, self._alert,
-                                                saved)
+                                                saved, coin=self.coin)
         except Exception:
             pass
 
@@ -376,8 +416,27 @@ class Bot:
         excess = 0.0
         if self.engine is not None:
             excess = float(getattr(self.engine, 'krw_excess', 0.0) or 0.0)
-        return reconcile(local_cash, local_qty, accounts,
-                         krw_excess=excess)
+        try:
+            data = self.shared.load() if self.shared is not None else None
+        except SharedLedgerError:
+            return False, {'reason': 'shared_ledger_unreadable'}
+        if data is None:
+            if self.coin != 'BTC':
+                return False, {'reason': 'not_allocated'}
+            return reconcile(local_cash, local_qty, accounts,
+                             krw_excess=excess)
+        # Two coins on one KRW balance (see shared_krw.py). BTC's
+        # recorded krw_excess is the untouched pool.
+        if self.coin != 'BTC' or self.engine is None:
+            excess = float(data['pool'])
+        first = None
+        for held in SharedKrw.candidates(data, other_coin(self.coin)):
+            ok, detail = reconcile(local_cash, local_qty, accounts,
+                                   krw_excess=excess + held, coin=self.coin)
+            if ok:
+                return ok, detail
+            first = first or detail
+        return False, first
 
     def clean_start_check(self):
         """Clean-start gate: GET /v1/accounts must show no BTC/ETH
@@ -399,6 +458,7 @@ class Bot:
             p = self.engine.position
             pos = {'entry': p['entry'], 'stop': p['stop'], 'qty': p['qty']}
         return {
+            'coin': self.coin,
             'version': self.cfg.get('version', ''),
             'mode': 'live' if self.live else 'paper',
             'ready': bool(self.engine and self.engine.ready),
@@ -416,8 +476,8 @@ class Bot:
         lines = []
         if self.engine is not None:
             for fill in self.engine.fills[-15:]:
-                lines.append('%s %s %s BTC @ %s (%s)' % (
-                    fill['time'], fill['side'], fill['qty'],
+                lines.append('%s %s %s %s @ %s (%s)' % (
+                    fill['time'], fill['side'], fill['qty'], self.coin,
                     fill['fill_price'], fill['reason']))
         return lines
 
@@ -427,7 +487,7 @@ class Bot:
         if self.engine is not None:
             return [{'currency': 'KRW', 'balance': self.engine.cash,
                      'locked': 0, 'avg_buy_price': 0},
-                    {'currency': 'BTC', 'balance': self.engine.qty,
+                    {'currency': self.coin, 'balance': self.engine.qty,
                      'locked': 0, 'avg_buy_price': 0}]
         return []
 
@@ -440,6 +500,22 @@ class Bot:
             pass
         return self.power
 
+    def panel_hooks(self):
+        return {
+            'snapshot': self._panel_snapshot,
+            'actions': {
+                'toggle_power': self._toggle_power,
+                'kill_on': (lambda: self.kill_switch.activate()
+                            if self.kill_switch else None),
+                'kill_off': (lambda: self.kill_switch.deactivate()
+                             if self.kill_switch else None),
+                'ws_on': lambda: self.start_ws(),
+                'ws_off': lambda: self.stop_ws(),
+            },
+            'get_accounts': self._panel_accounts,
+            'get_history': self._panel_history,
+        }
+
     def start_panel(self):
         """Start the Telegram panel thread if configured. Never raises."""
         if A2Panel is None or self.panel is not None:
@@ -447,18 +523,7 @@ class Bot:
         try:
             panel = A2Panel(
                 env_file=self.cfg.get('alerts', {}).get('env_file'),
-                snapshot=self._panel_snapshot,
-                actions={
-                    'toggle_power': self._toggle_power,
-                    'kill_on': (lambda: self.kill_switch.activate()
-                                if self.kill_switch else None),
-                    'kill_off': (lambda: self.kill_switch.deactivate()
-                                 if self.kill_switch else None),
-                    'ws_on': lambda: self.start_ws(),
-                    'ws_off': lambda: self.stop_ws(),
-                },
-                get_accounts=self._panel_accounts,
-                get_history=self._panel_history)
+                **self.panel_hooks())
             if not panel.start():
                 return False
             self.panel = panel
@@ -477,6 +542,7 @@ class Bot:
     # -- alerts / feeds ------------------------------------------------
     def _alert(self, kind, detail):
         """Send (or log, when Telegram is unconfigured) one fault alert."""
+        detail = self.tag + str(detail)
         ok, reason = self.alerts.send(kind, detail)
         if not ok:
             print('alert [' + kind + '] not sent (' + reason + '): '
@@ -497,7 +563,7 @@ class Bot:
             return True
         try:
             self.ws_feed = BithumbWsFeed(ws_cfg.get('url'),
-                                         ws_cfg.get('symbol', 'BTC_KRW'),
+                                         ws_cfg.get('symbol', self.coin + '_KRW'),
                                          on_trade=self.monitor.on_tick)
             self.ws_feed.start()
         except Exception as exc:
@@ -603,9 +669,11 @@ class Bot:
             return 'resumed'
         self.engine = make_engine(self.cfg, live=self.live)
         source = self.cfg.get('bootstrap', {}).get('source', 'parquet')
+        if self.coin != 'BTC':
+            source = 'rest'  # the parquet loader reads BTC files only
         if source == 'rest':
             try:
-                n = bootstrap_rest(self.engine)
+                n = bootstrap_rest(self.engine, market='KRW-' + self.coin)
             except BootstrapError as exc:
                 self._alert('state_corrupt', 'REST bootstrap failed: '
                             + str(exc)[:200])
@@ -659,6 +727,32 @@ class Bot:
                                 + ' < min order; position held since '
                                 + str(pos_time))
 
+    # -- exits survive a mismatch (every coin except BTC) --------------
+    def _exits_survive_mismatch(self):
+        """BTC keeps the original fail-closed behaviour."""
+        return self.coin != 'BTC'
+
+    def _halt_mismatch_once(self, where, detail):
+        if not self.live_halted:
+            self._halt_live('reconcile_mismatch', 'reconcile_mismatch',
+                            'balance mismatch ' + where + ': '
+                            + str(detail.get('reason'))
+                            + '; entries halted, exits continue')
+
+    def _sellable_qty(self):
+        """Quantity the exchange reports as available, floored to 1e-8.
+        None when the accounts cannot be read."""
+        accounts = self._exchange_accounts()
+        if not accounts:
+            return None
+        try:
+            total = sum(float(a.get('balance') or 0.0) for a in accounts
+                        if isinstance(a, dict)
+                        and a.get('currency') == self.coin)
+        except (TypeError, ValueError):
+            return None
+        return floor_qty(total)
+
     # -- live execution ------------------------------------------------
     def _execute_live_fill(self, fill, expected_cash, expected_qty):
         """Place the real order for one engine fill.
@@ -687,10 +781,31 @@ class Bot:
         # already placed this batch).
         ok, detail = self._reconcile_now(expected_cash, expected_qty)
         if not ok:
-            self._halt_live('reconcile_mismatch', 'reconcile_mismatch',
-                            'balance mismatch before order: '
-                            + str(detail.get('reason')))
-            return False, expected_cash, expected_qty
+            if is_entry or not self._exits_survive_mismatch():
+                self._halt_live('reconcile_mismatch', 'reconcile_mismatch',
+                                'balance mismatch before order: '
+                                + str(detail.get('reason')))
+                return False, expected_cash, expected_qty
+            self._halt_mismatch_once('before exit', detail)
+        # The quantity this order should fill, for the check below.
+        wanted_qty = fill['qty']
+        exit_id = None
+        if not is_entry and self._exits_survive_mismatch():
+            # Sell what the exchange holds, not what the ledger thinks.
+            wanted_qty = self._sellable_qty()
+            if wanted_qty is None:
+                self._halt_live('accounts_unavailable', 'order_failed',
+                                'exit NOT sent: accounts unavailable; '
+                                'check the holding by hand')
+                return False, expected_cash, expected_qty
+            if wanted_qty * fill['fill_price'] < self.cfg['min_order']:
+                self._halt_live('nothing_to_sell', 'order_failed',
+                                'exit not sent: exchange quantity is zero '
+                                'or below min order')
+                return False, expected_cash, expected_qty
+            # The engine position is already closed here, so give each
+            # exit its own id: an old UNKNOWN exit must not block it.
+            exit_id = 'exit:' + str(fill['time'])
         if is_entry:
             qty_or_total = int(round(fill['qty'] * fill['fill_price']))
             if qty_or_total < self.cfg['min_order']:
@@ -698,9 +813,27 @@ class Bot:
                                 'entry total below min order; ledger mismatch')
                 return False, expected_cash, expected_qty
         else:
-            qty_or_total = fill['qty']
+            qty_or_total = wanted_qty
+        # Tell the other coin an order is in flight BEFORE sending it.
+        if is_entry:
+            expected_delta = -qty_or_total * (1.0 + self.cfg['fee'])
+        else:
+            expected_delta = (qty_or_total * fill['fill_price']
+                              * (1.0 - self.cfg['fee']))
+        pending = None
+        if self.shared is not None:
+            try:
+                pending = self.shared.add_pending(self.coin, expected_delta)
+            except (SharedLedgerError, OSError):
+                self._halt_live('shared_ledger', 'order_failed',
+                                'shared ledger write failed')
+                if is_entry:
+                    return False, expected_cash, expected_qty
         order, err = self.machine.place(side, kind, qty_or_total,
-                                        position_id=self._position_id())
+                                        position_id=(exit_id
+                                                     or self._position_id()))
+        if order is None or order['state'] == 'FAILED':
+            self._settle_shared(pending, side, None, expected_delta)
         if order is None:
             # Duplicate open order: refuse, do not reorder.
             self._halt_live('duplicate_open_order', 'order_failed',
@@ -714,6 +847,7 @@ class Bot:
             return False, expected_cash, expected_qty
         # Confirm to a terminal state via lookup.
         order = self.machine.poll(order)
+        self._settle_shared(pending, side, order, expected_delta)
         if order['state'] == 'UNKNOWN':
             self._halt_live('order_unknown', 'order_unknown',
                             'order status unknown after submit; no reorder')
@@ -740,7 +874,7 @@ class Bot:
         avg = order['avg_price']
         fee = order['fee_paid']
         try:
-            RL.audit('live_fill', kind=kind, side=side,
+            RL.audit('live_fill', coin=self.coin, kind=kind, side=side,
                      paper_qty=fill['qty'],
                      paper_fill_price=fill['fill_price'],
                      paper_fee=fill['fee'], real_qty=filled,
@@ -749,7 +883,8 @@ class Bot:
         except Exception:
             pass
         if filled <= 0 or (avg is not None
-                           and abs(filled - fill['qty']) > 1e-6):
+                           and abs(filled - wanted_qty)
+                           > qty_tolerance_for(self.coin, wanted_qty)):
             # Real fill does not match the paper ledger: halt.
             self._halt_live('ledger_mismatch', 'reconcile_mismatch',
                             'real fill differs from paper fill')
@@ -762,6 +897,32 @@ class Bot:
             expected_qty -= filled
         return True, expected_cash, expected_qty
 
+    def _settle_shared(self, pending, side, order, expected_delta):
+        """Book the real KRW result of one order in the shared ledger.
+        order None = nothing reached the exchange. UNKNOWN, or a fill
+        without funds data, stays pending (both outcomes accepted)."""
+        if pending is None:
+            return
+        try:
+            if order is None or order['state'] == 'FAILED':
+                self.shared.settle(self.coin, pending, 0.0)
+                return
+            if order['state'] == 'UNKNOWN' or (
+                    order['filled_qty'] > 0 and order['filled_funds'] <= 0):
+                return
+            funds = order['filled_funds']
+            # No fee in the response: book the config fee, so the other
+            # coin's view does not drift a little with every order.
+            fee = order['fee_paid'] or funds * self.cfg['fee']
+            applied = -(funds + fee) if side == 'bid' else funds - fee
+            remaining = 0.0
+            if order['state'] in ('SUBMITTED', 'PARTIAL'):
+                remaining = expected_delta - applied
+            self.shared.settle(self.coin, pending, applied, remaining)
+        except (SharedLedgerError, OSError):
+            self._halt_live('shared_ledger', 'order_failed',
+                            'shared ledger write failed')
+
     def _execute_live_fills(self, new_fills):
         """Execute real orders for this poll's new engine fills."""
         expected_cash = self._pre_poll_cash
@@ -769,8 +930,8 @@ class Bot:
         for fill in new_fills:
             ok, expected_cash, expected_qty = self._execute_live_fill(
                 fill, expected_cash, expected_qty)
-            if not ok:
-                break
+            if not ok and not self._exits_survive_mismatch():
+                break  # others: later exits in this batch still run
         self._save_orders()
 
     def poll_once(self):
@@ -799,10 +960,16 @@ class Bot:
             ok, detail = self._reconcile_now(self._pre_poll_cash,
                                              self._pre_poll_qty)
             if not ok:
-                self._halt_live('reconcile_mismatch', 'reconcile_mismatch',
-                                'balance mismatch at poll start: '
-                                + str(detail.get('reason')))
-                return 0
+                if (self._exits_survive_mismatch() and detail.get('reason')
+                        in ('qty_mismatch', 'krw_mismatch')):
+                    # Keep processing so stop and signal exits fire.
+                    self._halt_mismatch_once('at poll start', detail)
+                else:
+                    self._halt_live('reconcile_mismatch',
+                                    'reconcile_mismatch',
+                                    'balance mismatch at poll start: '
+                                    + str(detail.get('reason')))
+                    return 0
         new_fills_before = len(self.engine.fills)
         for (t, o, h, l, c, v) in minutes:
             self.engine.process_minute(t, o, h, l, c, v)
@@ -837,6 +1004,170 @@ class Bot:
         self.stop_panel()
         self._persist()
         print('stopped cleanly; state saved.')
+
+
+def _holding(accounts, coin):
+    """balance + locked of one currency (a missing entry is zero)."""
+    return sum(float(a.get('balance') or 0.0) + float(a.get('locked') or 0.0)
+               for a in accounts
+               if isinstance(a, dict) and a.get('currency') == coin)
+
+
+def _refuse_eth(reason):
+    raise SystemExit(reason)  # start_eth() alerts once
+
+
+def start_eth_live(eth, btc, http_get=None, sleep=None):
+    """Live start of ETH. Raises SystemExit/Exception to refuse; the
+    BTC bot is changed only after every ETH gate and the bootstrap pass.
+    """
+    cfg = eth.cfg
+    ok, chance = eth.api.get_order_chance('KRW-ETH')
+    gate_ok, reason = (check_fee_gate(chance, cfg) if ok
+                       else (False, 'chance_lookup_failed'))
+    if not gate_ok:
+        _refuse_eth('fee gate failed: ' + str(reason))
+    if reason:
+        eth._alert('live_fee_mismatch', 'live fee gate warning: ' + reason)
+    amount = float(cfg['live']['capital'])
+    data = eth.shared.load()
+    if data is not None:  # resume
+        if not eth.store.exists():
+            _refuse_eth('allocated but state is missing; manual review')
+        eth.engine = KeltnerEngine.from_state(eth.store.load())
+        if eth.engine.capital != amount or eth.engine.last_minute is None:
+            _refuse_eth('allocated but state is not a live state')
+        ok, detail = eth._reconcile_now(eth.engine.cash, eth.engine.qty)
+        if not ok:
+            reason = detail.get('reason')
+            if (eth.engine.position is None
+                    or reason not in ('qty_mismatch', 'krw_mismatch')):
+                _refuse_eth('balance mismatch: ' + str(reason))
+            # Holding a position: start anyway so it can still be closed.
+            eth._halt_mismatch_once('at restart', detail)
+        return
+
+    def gates():
+        if btc.live_halted or btc.machine.open_orders():
+            _refuse_eth('BTC has a halt or an open order; not allocating')
+        pool = float(btc.engine.krw_excess)
+        if pool < amount:
+            _refuse_eth('BTC recorded krw_excess is below ETH capital')
+        ok, detail = btc._reconcile_now(btc.engine.cash, btc.engine.qty)
+        if not ok:
+            _refuse_eth('BTC reconciliation failed: '
+                        + str(detail.get('reason')))
+        accounts = eth._exchange_accounts()
+        if not accounts:
+            _refuse_eth('accounts unavailable')
+        if _holding(accounts, 'ETH') > CLEAN_START_DUST:
+            _refuse_eth('exchange already holds ETH')
+        return pool
+
+    gates()
+    engine = make_engine(cfg, live=True)
+    bootstrap_rest(engine, market='KRW-ETH', http_get=http_get, sleep=sleep)
+    pool = gates()  # the account may have moved during the bootstrap
+    # Warm-up fills are not real: start a clean ledger.
+    engine.position = None
+    engine.qty = 0.0
+    engine.cash = amount
+    engine.fills, engine.trades, engine.log = [], [], []
+    engine.fee_total = engine.slip_total = 0.0
+    eth.engine = engine
+    eth._persist()  # inert until the allocation below is written
+    eth.shared.allocate(amount, pool, btc.engine.cash)  # commit point
+    btc.engine.krw_excess = pool - amount
+    btc._persist()
+
+
+def start_eth(cfg, base, btc, live, api):
+    """Build and start the ETH bot. Returns (bot or None, reason).
+    Never raises: an ETH problem must not stop BTC."""
+    try:
+        ecfg = coin_config(cfg, 'ETH')
+        if live and not ecfg['live']['enabled']:
+            return None, 'coins.ETH.live.enabled=false'
+        state_dir = ecfg.get('state_dir', 'state_eth')
+        if not os.path.isabs(state_dir):
+            state_dir = os.path.join(base, state_dir)
+        if os.path.abspath(state_dir) == os.path.abspath(btc.state_dir):
+            return None, 'state_dir is the same as BTC'
+        eth = Bot(ecfg, state_dir, live=live, api=api, coin='ETH',
+                  shared=btc.shared if live else None, tag='[ETH] ')
+        if (live and eth.kill_switch.path == btc.kill_switch.path):
+            return None, 'kill switch file is the same as BTC'
+        if live:
+            start_eth_live(eth, btc)
+        else:
+            eth.load_or_bootstrap(None)
+        return eth, None
+    except (Exception, SystemExit) as exc:
+        reason = str(exc)[:200] or type(exc).__name__
+        print('ETH not started: ' + reason)
+        btc.alerts.send('clean_start_blocked', '[ETH] not started: ' + reason)
+        return None, reason
+
+
+def poll_isolated(bot):
+    """One poll of one coin; its failure never reaches the other coin.
+    New entries of the failing coin halt; exits keep being tried."""
+    try:
+        bot.poll_once()
+        return True
+    except Exception as exc:
+        print(bot.coin + ' poll failed: ' + type(exc).__name__ + ' '
+              + str(exc)[:200])
+        if not bot.live_halted:
+            bot.live_halted = True
+            bot.live_halt_reason = 'poll_exception'
+            try:
+                bot._alert('failsafe_halt', bot.coin + ' poll failed: '
+                           + type(exc).__name__ + '; entries halted')
+            except Exception:
+                pass
+        return False
+
+
+def run_coins(btc, eth, eth_reason=None, once=False, panel=None):
+    """Two coins in one process: one loop, one Telegram panel."""
+    bots = [b for b in (btc, eth) if b is not None]
+    for b in bots:
+        b.start_ws()
+    if panel is None and MultiCoinPanel is not None:
+        try:
+            panel = MultiCoinPanel(
+                {'BTC': btc.panel_hooks(),
+                 'ETH': eth.panel_hooks() if eth else str(eth_reason)},
+                env_file=btc.cfg.get('alerts', {}).get('env_file'))
+            if not panel.start():
+                panel = None
+        except Exception:
+            panel = None
+    poll = btc.cfg['feed']['poll_seconds']
+    while not btc.stop_requested:
+        for b in bots:
+            if btc.stop_requested:
+                break
+            if len(bots) == 1:
+                b.poll_once()  # ETH not running: BTC behaves as before
+            else:
+                poll_isolated(b)
+        if once:
+            break
+        deadline = time.time() + poll
+        while time.time() < deadline and not btc.stop_requested:
+            time.sleep(1)
+    for b in bots:
+        b.stop_ws()
+    if panel is not None:
+        panel.stop()
+    for b in bots:
+        try:
+            b._persist()
+        except Exception as exc:
+            print(b.coin + ' state save failed: ' + type(exc).__name__)
+    print('stopped cleanly; state saved.')
 
 
 def main(argv=None):
@@ -875,7 +1206,9 @@ def main(argv=None):
     state_dir = cfg.get('state_dir', 'state')
     if not os.path.isabs(state_dir):
         state_dir = os.path.join(base, state_dir)
-    bot = Bot(cfg, state_dir, live=args.live, api=api)
+    shared = SharedKrw(base) if args.live else None
+    bot = Bot(cfg, state_dir, live=args.live, api=api, shared=shared,
+              tag='[BTC] ' if eth_enabled(cfg) else '')
 
     def _stop(signum, frame):
         bot.stop_requested = True
@@ -904,7 +1237,13 @@ def main(argv=None):
         # alert names the coin(s), never a quantity or amount.
         # detail['krw_excess'] is the surplus above live capital,
         # recorded once below (fresh start only).
-        ok, reason, detail = bot.clean_start_check()
+        # A resumed live ledger (it may hold a position) is not put
+        # through the clean-start gate again; reconciliation below
+        # still checks it against the exchange.
+        if is_live_resume(bot, cfg):
+            ok, reason, detail = True, None, {}
+        else:
+            ok, reason, detail = bot.clean_start_check()
         if not ok:
             try:
                 RL.audit('clean_start_blocked', reason=reason,
@@ -934,6 +1273,14 @@ def main(argv=None):
         # shows up as a reconcile mismatch (fail closed). A fresh
         # start records the gate-2b surplus now.
         bot.engine = load_live_engine(bot, cfg, start_excess)
+        data = shared.load()
+        if data is not None:
+            if should_bootstrap(bot.engine):
+                # Fresh BTC ledger: ETH's KRW is not part of the pool.
+                bot.engine.krw_excess = start_excess - data['booked']['ETH']
+                shared.set_pool(bot.engine.krw_excess, 'BTC', bot.engine.cash)
+            else:
+                bot.engine.krw_excess = float(data['pool'])
         ok, detail = bot._reconcile_now(bot.engine.cash, bot.engine.qty)
         if not ok:
             bot._alert('reconcile_mismatch',
@@ -1017,10 +1364,21 @@ def main(argv=None):
                     raise SystemExit('refusing live: clean start failed: '
                                      'krw_mismatch')
                 bot.engine.krw_excess = exchange_krw - live_capital
+                if data is not None:
+                    bot.engine.krw_excess -= data['booked']['ETH']
+                    if bot.engine.krw_excess < 0.0:
+                        raise SystemExit('refusing live: clean start failed: '
+                                         'krw_mismatch')
+                    shared.set_pool(bot.engine.krw_excess, 'BTC',
+                                    bot.engine.cash)
             bot._persist()
     else:
         bot.load_or_bootstrap(args.bootstrap)
-    bot.run(once=args.once)
+    if not eth_enabled(cfg):
+        bot.run(once=args.once)
+        return 0
+    eth, eth_reason = start_eth(cfg, base, bot, args.live, api)
+    run_coins(bot, eth, eth_reason, once=args.once)
     return 0
 
 

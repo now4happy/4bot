@@ -95,7 +95,8 @@ def _default_http_get(url):
         raise BootstrapError('bad json: ' + str(exc)[:200])
 
 
-def fetch_minutes_rest(target=TARGET_MINUTES, http_get=None, sleep=None):
+def fetch_minutes_rest(target=TARGET_MINUTES, http_get=None, sleep=None,
+                       market='KRW-BTC'):
     """Fetch >= target past 1-minute candles, ascending, via REST paging.
 
     http_get(url) -> decoded JSON payload; inject a stub in tests.
@@ -108,7 +109,7 @@ def fetch_minutes_rest(target=TARGET_MINUTES, http_get=None, sleep=None):
     to_param = None
     pages = 0
     while len(seen) < target:
-        params = {'market': 'KRW-BTC', 'count': PAGE_SIZE}
+        params = {'market': market, 'count': PAGE_SIZE}
         if to_param:
             params['to'] = to_param
         url = CANDLES_URL + '?' + urllib.parse.urlencode(params)
@@ -137,14 +138,14 @@ def fetch_minutes_rest(target=TARGET_MINUTES, http_get=None, sleep=None):
 
 
 def bootstrap_rest(engine, target=TARGET_MINUTES, http_get=None,
-                   sleep=None):
+                   sleep=None, market='KRW-BTC'):
     """Warm an engine from the REST feed. Returns the minute count.
 
     Refuses (BootstrapError) unless the engine is ready with at
     least MIN_BARS completed 4H bars afterwards.
     """
     minutes = fetch_minutes_rest(target=target, http_get=http_get,
-                                 sleep=sleep)
+                                 sleep=sleep, market=market)
     for minute in minutes:
         engine.process_minute(*minute)
     if not engine.ready or engine.bars_completed < MIN_BARS:
