@@ -18,14 +18,10 @@ import hashlib
 import json
 import logging
 import os
-import io
 import re
-import shutil
 import signal
 import subprocess
 import sys
-import tarfile
-import tempfile
 import threading
 import time
 import urllib.error
@@ -70,6 +66,7 @@ REQUIRED_CORE_MODULES: Tuple[str, ...] = (
     "plugin_updater.py",
     "main_runtime.py",
     "main.py",
+    "soxl_v6_barbell_engine.py",
 )
 
 DEPRECATED_LEGACY_FILES: Tuple[str, ...] = (
@@ -79,23 +76,6 @@ DEPRECATED_LEGACY_FILES: Tuple[str, ...] = (
     "tg_router.py",
     "state_SOXS.json",
     "soxs_stratum_ledger.json",
-)
-
-# ---------------------------------------------------------------------------
-# [Muse 수정 · 원작 직접 동기화] 원작 저장소(pipiosToss_bot)를 직접 fetch해
-# 스나이퍼 코어 모듈을 가져온다. 서버의 git 저장소는 4bot(우리 깃)이라
-# 기존 origin/main + git reset --hard 방식으로는 원작 새 버전을 찾을 수 없고,
-# reset --hard를 원작에 걸면 /home/gieokkim 전체가 원작 상태로 날아간다.
-# 그래서 'upstream' 리모트를 fetch한 뒤 14개 파일만 git archive로 가져온다.
-# ---------------------------------------------------------------------------
-UPSTREAM_REPO_URL = "https://github.com/pipios4006-boop/pipiosToss_bot.git"
-UPSTREAM_REMOTE_NAME = "upstream"
-UPSTREAM_MARKER_FILENAME = ".upstream_head"
-# 동기화 대상: 15대 코어 중 plugin_updater.py 자신을 제외한 14개.
-# 업데이터 자신을 원작본으로 덮어쓰면 이 수정이 사라져 다음부터 다시
-# 원작을 못 찾으므로 제외한다. 업데이터 자체의 원작 변경은 Muse가 별도 staging한다.
-UPSTREAM_SYNC_MODULES: Tuple[str, ...] = tuple(
-    f for f in REQUIRED_CORE_MODULES if f != "plugin_updater.py"
 )
 
 _TG_TOKEN_STRICT_RE = re.compile(r"\b(\d{7,15}:[A-Za-z0-9_-]{25,60})\b")
@@ -141,7 +121,11 @@ _KERNEL_WATCHDOG_LOCK = threading.Lock()
 def compute_core_modules_sha256_sync(base_dir: Optional[str] = None) -> str:
     target_dir = get_bot_base_dir(base_dir)
     hasher = hashlib.sha256()
-    for fname in REQUIRED_CORE_MODULES:
+    check_files = list(REQUIRED_CORE_MODULES)
+    v6_extra = os.path.join(target_dir, "soxl_v6_barbell_engine.py")
+    if os.path.isfile(v6_extra) and "soxl_v6_barbell_engine.py" not in check_files:
+        check_files.append("soxl_v6_barbell_engine.py")
+    for fname in check_files:
         fpath = os.path.join(target_dir, fname)
         if not os.path.isfile(fpath):
             return ""
@@ -1427,182 +1411,42 @@ def _run_cmd_sync(
     )
 
 
-
-def _ensure_upstream_remote_sync(target_dir: str) -> Tuple[bool, str]:
-    """'upstream' 리모트(원작 저장소)가 없으면 추가하고, 있으면 URL을 맞춘다."""
-    rc, out, _ = _run_cmd_sync(
-        ["git", "remote", "get-url", UPSTREAM_REMOTE_NAME],
-        cwd=target_dir, timeout_sec=8.0,
-    )
-    if rc == 0 and out.strip() == UPSTREAM_REPO_URL:
-        return True, "ok"
-    if rc == 0:
-        rc2, _, err2 = _run_cmd_sync(
-            ["git", "remote", "set-url", UPSTREAM_REMOTE_NAME, UPSTREAM_REPO_URL],
-            cwd=target_dir, timeout_sec=8.0,
-        )
-        return (rc2 == 0), (err2 if rc2 != 0 else "url-fixed")
-    rc3, _, err3 = _run_cmd_sync(
-        ["git", "remote", "add", UPSTREAM_REMOTE_NAME, UPSTREAM_REPO_URL],
-        cwd=target_dir, timeout_sec=8.0,
-    )
-    return (rc3 == 0), (err3 if rc3 != 0 else "added")
-
-
-def _read_upstream_marker_sync(target_dir: str) -> str:
-    try:
-        with open(os.path.join(target_dir, UPSTREAM_MARKER_FILENAME), "r", encoding="utf-8") as f:
-            return f.read().strip()
-    except Exception:
-        return ""
-
-
-def _write_upstream_marker_sync(target_dir: str, sha: str) -> None:
-    try:
-        tmp_fp = os.path.join(target_dir, UPSTREAM_MARKER_FILENAME + ".tmp")
-        with open(tmp_fp, "w", encoding="utf-8") as f:
-            f.write(sha.strip())
-        os.replace(tmp_fp, os.path.join(target_dir, UPSTREAM_MARKER_FILENAME))
-    except Exception as exc:
-        logger.warning("원작 마커 기록 실패: %s", exc)
-
-
-def _commit_synced_files_sync(target_dir: str, sha: str) -> Tuple[bool, str]:
-    """동기화한 14개 파일을 git에 기록한다.
-
-    [Muse 수정 · 동기화 뒤 커밋] 원작 파일을 작업 폴더에 덮어만 쓰면
-    git에는 미저장 변경으로 남아, 사무실 업데이터(bot_updater)의
-    dirty 검사가 다음 텔레그램 업데이트를 멈춘다. 그래서 동기화한
-    파일만(다른 미저장 변경은 건드리지 않고) add + commit 한다.
-    마커(.upstream_head)는 gitignore·미추적이라 dirty 검사 대상이
-    아니라서 커밋하지 않는다. 커밋이 안 돼도 동기화 자체는
-    성공으로 본다(기록은 부기일 뿐).
-    """
-    try:
-        rc_a, _, err_a = _run_cmd_sync(
-            ["git", "add", "--"] + list(UPSTREAM_SYNC_MODULES),
-            cwd=target_dir,
-            timeout_sec=10.0,
-        )
-        if rc_a != 0:
-            return False, f"git add 실패: {err_a}"
-        rc_s, _, _ = _run_cmd_sync(
-            ["git", "diff", "--cached", "--quiet"],
-            cwd=target_dir,
-            timeout_sec=10.0,
-        )
-        if rc_s == 0:
-            return True, "바뀐 것 없음(커밋 생략)"
-        short = sha[:7] if sha else "?"
-        rc_c, _, err_c = _run_cmd_sync(
-            [
-                "git",
-                "-c", "user.name=now4happy",
-                "-c", "user.email=gieokkim@gmail.com",
-                "commit",
-                "-m",
-                f"sniper: upstream {short} direct sync",
-            ],
-            cwd=target_dir,
-            timeout_sec=15.0,
-        )
-        if rc_c != 0:
-            return False, f"git commit 실패: {err_c}"
-        return True, f"동기화분 커밋 완료 ({short})"
-    except Exception as exc:
-        return False, f"커밋 예외: {exc}"
-
-
-def _extract_upstream_files_sync(
-    target_dir: str, ref: str, filenames: Tuple[str, ...]
-) -> Tuple[bool, str]:
-    """git archive로 원작 파일을 바이트 그대로 가져와 toss_sniper/에 덮어쓴다.
-    원작 파일은 저장소 루트에 있고 우리 파일은 toss_sniper/ 아래라,
-    archive를 임시 폴더에 풀어 복사한다. .env·원장은 건드리지 않는다."""
-    # git archive pathspec은 실행 위치 기준이다. 원작 파일은 저장소 루트에
-    # 있으므로, 저장소 최상위에서 실행해야 루트 경로가 맞는다.
-    # (toss_sniper/ 안에서 실행하면 :(top)도 '현재 디렉토리 밖'이라며 거부된다.)
-    try:
-        rc_top, toplevel, _ = _run_cmd_sync(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=target_dir, timeout_sec=8.0,
-        )
-        archive_cwd = toplevel.strip() if rc_top == 0 and toplevel.strip() else target_dir
-        proc = subprocess.run(
-            ["git", "archive", ref] + list(filenames),
-            cwd=archive_cwd, capture_output=True, timeout=30.0,
-        )
-    except Exception as exc:
-        return False, f"git archive 실행 예외: {exc}"
-    if proc.returncode != 0:
-        return False, (proc.stderr or b"").decode("utf-8", "replace").strip() or "git archive 실패"
-    tmpd = tempfile.mkdtemp(prefix="upstream_sync_")
-    try:
-        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
-            tf.extractall(path=tmpd)
-        for fn in filenames:
-            src_fp = os.path.join(tmpd, fn)
-            dst_fp = os.path.join(target_dir, fn)
-            if not os.path.isfile(src_fp):
-                return False, f"원작 archive에 없음: {fn}"
-            shutil.copyfile(src_fp, dst_fp)
-        return True, ""
-    except Exception as exc:
-        return False, f"원작 파일 풀기/복사 예외: {exc}"
-    finally:
-        shutil.rmtree(tmpd, ignore_errors=True)
-
-
-# [🔗토스 토큰 공유 HOOK · v1.2.8] 원작 동기화가 toss_api.py 를 원작본으로 덮어쓰면 공유 토큰 훅이 사라진다.
-# 동기화 직후 toss_hook_patch.py 에 저장된 패치를 다시 적용한다. 실패해도 동기화·스나이퍼 동작은 멈추지 않는다
-# (원작 파일 그대로 동작). 실패는 로그 + 텔레그램 알림 본문(HOOK_ALERT_PREFIX)으로 드러낸다.
-HOOK_ALERT_PREFIX = "⚠️ 토큰 공유 훅"
-
-
-def _load_toss_hook_patch(target_dir: str) -> Any:
-    import importlib.util
-
-    mod_fp = os.path.join(target_dir, "toss_hook_patch.py")
-    spec = importlib.util.spec_from_file_location("toss_hook_patch", mod_fp)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"불러올 수 없음: {mod_fp}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _reapply_toss_hook_sync(
-    target_dir: str, synced_files: Optional[Tuple[str, ...]] = None
-) -> Tuple[str, str]:
-    """반환 (상태, 알림용 한 줄). 상태: applied|already|skip|failed. 예외는 던지지 않는다."""
-    try:
-        thp = _load_toss_hook_patch(target_dir)
-        status, note = thp.reapply_after_sync(target_dir, synced_files)
-    except Exception as exc:
-        status, note = "failed", f"toss_hook_patch.py 불러오기/실행 실패: {exc!r} · 원작 파일 그대로 둠"
-        logger.error("🚨 [토큰 공유 훅] %s", note)
-    if status == "failed":
-        return status, f"{HOOK_ALERT_PREFIX} 재적용 실패(원작 그대로 동작 · 3곳 토큰 공유 끊김): {note}"
-    if status == "applied":
-        return status, f"🔗 {note}"
-    return status, note
-
-
 def _execute_git_pull_and_preflight_sync(
     base_dir: Optional[str] = None,
 ) -> Tuple[bool, str, bool]:
-    """원작 저장소에서 스나이퍼 코어 모듈을 직접 가져와 동기화한다.
-
-    [Muse 수정 · 직접 원작 동기화]
-    기존 origin/main + git reset --hard 방식은 서버 git 저장소가 4bot이라
-    원작 새 버전을 못 찾는다. reset --hard를 원작에 걸면 /home/gieokkim
-    전체(사무실·문서 포함)가 원작 저장소 상태로 날아가므로, 원작은
-    'upstream' 리모트로 fetch만 하고 14개 파일만 git archive로 가져온다.
-    """
     target_dir = get_bot_base_dir(base_dir)
+    # NEW [Case 114-Fix]: 로컬 보호 모드를 pipiosToss(또는 LOCK_LOCAL_GIT_PULL=1)로만 격리 및 3-튜플 반환 강제
+    folder_slug_now = get_folder_slug(target_dir)
+    is_local_git_shield = bool(
+        os.environ.get("LOCK_LOCAL_GIT_PULL", "0").strip() == "1"
+    )
+    if is_local_git_shield:
+        reaped_z, need_svc_yield = _scan_and_reap_zombies_for_preflight_sync(
+            target_dir
+        )
+        purged_list = purge_deprecated_legacy_files(target_dir)
+        ok_l, msg_l = verify_all_modules_compile(target_dir)
+        if not ok_l:
+            return (False, f"🚨 로컬 프리플라이트 검증 실패:\n{msg_l}", False)
+        cur_disk_sha = compute_core_modules_sha256_sync(target_dir)
+        code_drift = bool(
+            BOOT_CODE_SHA256
+            and cur_disk_sha
+            and cur_disk_sha != BOOT_CODE_SHA256
+        )
+        should_restart = bool(code_drift or need_svc_yield)
+        if should_restart:
+            _flush_telegram_pending_updates_sync(target_dir)
+            _write_shm_update_beacon_sync(cur_disk_sha[:12], target_dir)
+        z_note = f" · 🧹유령좀비 {len(reaped_z)}개 소각" if reaped_z else ""
+        p_note = f" · 폐기파일 {len(purged_list)}개 소각" if purged_list else ""
+        return (
+            True,
+            f"Case 114 로컬 보호모드 유지({folder_slug_now}) · {msg_l}{z_note}{p_note}",
+            should_restart,
+        )
     protected_snapshots: Dict[str, bytes] = {}
-    synced_backup: Dict[str, bytes] = {}
-    did_sync = False
+    did_git_reset = False
 
     try:
         rc_h, prev_hash, _ = _run_cmd_sync(
@@ -1611,17 +1455,16 @@ def _execute_git_pull_and_preflight_sync(
         if rc_h != 0 or not prev_hash:
             prev_hash = ""
 
-        ok_remote, remote_msg = _ensure_upstream_remote_sync(target_dir)
-        if not ok_remote:
-            ok_local, msg_local = verify_all_modules_compile(target_dir)
-            return (
-                ok_local,
-                f"원작 리모트 준비 실패({remote_msg}) · 로컬 검증: {msg_local}",
-                False,
-            )
+        rc_b, branch_name, _ = _run_cmd_sync(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=target_dir,
+            timeout_sec=10.0,
+        )
+        if rc_b != 0 or not branch_name or branch_name == "HEAD":
+            branch_name = "main"
 
         rc_f, _, err_f = _run_cmd_sync(
-            ["git", "fetch", UPSTREAM_REMOTE_NAME, "--prune"],
+            ["git", "fetch", "--all", "--prune"],
             cwd=target_dir,
             timeout_sec=25.0,
         )
@@ -1633,39 +1476,64 @@ def _execute_git_pull_and_preflight_sync(
                     remove_pycache=True,
                 )
                 rc_f, _, _ = _run_cmd_sync(
-                    ["git", "fetch", UPSTREAM_REMOTE_NAME, "--prune"],
+                    ["git", "fetch", "--all", "--prune"],
                     cwd=target_dir,
                     timeout_sec=25.0,
                 )
             if rc_f != 0:
+                reaped_fb, yield_fb = _scan_and_reap_zombies_for_preflight_sync(
+                    target_dir
+                )
                 ok_local, msg_local = verify_all_modules_compile(target_dir)
+                cur_sha_fb = compute_core_modules_sha256_sync(target_dir)
+                drift_fb = bool(
+                    ok_local
+                    and (
+                        yield_fb
+                        or (
+                            BOOT_CODE_SHA256
+                            and cur_sha_fb
+                            and cur_sha_fb != BOOT_CODE_SHA256
+                        )
+                    )
+                )
+                z_note_fb = (
+                    f" · 🧹유령좀비 {len(reaped_fb)}개 소각" if reaped_fb else ""
+                )
                 return (
                     ok_local,
-                    f"로컬 검증 완료 (원작 fetch 스킵): {msg_local}",
-                    False,
+                    f"로컬 검증 완료 (git fetch 스킵): {msg_local}{z_note_fb}",
+                    drift_fb,
                 )
 
-        rc_u, upstream_head, _ = _run_cmd_sync(
-            ["git", "rev-parse", f"{UPSTREAM_REMOTE_NAME}/main"],
+        target_ref = f"origin/{branch_name}"
+        rc_ref, _, _ = _run_cmd_sync(
+            ["git", "rev-parse", "--verify", target_ref],
             cwd=target_dir,
             timeout_sec=8.0,
         )
-        if rc_u != 0 or not upstream_head:
-            ok_local, msg_local = verify_all_modules_compile(target_dir)
-            return (
-                ok_local,
-                f"원작 HEAD 확인 실패 · 로컬 검증: {msg_local}",
-                False,
-            )
-        upstream_head = upstream_head.strip()
+        if rc_ref != 0:
+            target_ref = "origin/main"
 
-        deployed_head = _read_upstream_marker_sync(target_dir)
-        if deployed_head and deployed_head == upstream_head:
+        rc_cnt, cnt_str, _ = _run_cmd_sync(
+            ["git", "rev-list", "--count", f"HEAD..{target_ref}"],
+            cwd=target_dir,
+            timeout_sec=8.0,
+        )
+        remote_ahead = safe_int(cnt_str, 0) if rc_cnt == 0 else 0
+
+        if remote_ahead <= 0:
+            reaped_z, need_svc_yield = _scan_and_reap_zombies_for_preflight_sync(
+                target_dir
+            )
             purged_list = purge_deprecated_legacy_files(target_dir)
             ok_local, msg_local = verify_all_modules_compile(target_dir)
-            short_hash = upstream_head[:7]
+            short_hash = prev_hash[:7] if prev_hash else "local"
             purge_note = (
                 f" · 폐기파일 {len(purged_list)}개 소각" if purged_list else ""
+            )
+            zombie_note = (
+                f" · 🧹유령좀비 {len(reaped_z)}개 소각" if reaped_z else ""
             )
             if not ok_local:
                 return (
@@ -1673,56 +1541,41 @@ def _execute_git_pull_and_preflight_sync(
                     f"🚨 로컬 프리플라이트 검증 실패:\n{msg_local}",
                     False,
                 )
-            hook_chk_note = ""
-            try:  # [🔗토스 토큰 공유 HOOK] 동기화가 없어도 훅이 살아 있는지 점검 (읽기만, 파일 안 바꿈)
-                ok_hook, msg_hook = _load_toss_hook_patch(
-                    target_dir
-                ).check_hook_installed(target_dir)
-                if not ok_hook:
-                    hook_chk_note = f" · {HOOK_ALERT_PREFIX} 없음: {msg_hook}"
-                    logger.warning("[토큰 공유 훅] %s", msg_hook)
-            except Exception as exc:
-                hook_chk_note = f" · {HOOK_ALERT_PREFIX} 점검 불가: {exc!r}"
-                logger.warning("[토큰 공유 훅] 점검 불가: %r", exc)
+            cur_disk_sha = compute_core_modules_sha256_sync(target_dir)
+            code_drift = bool(
+                BOOT_CODE_SHA256
+                and cur_disk_sha
+                and cur_disk_sha != BOOT_CODE_SHA256
+            )
+            should_restart_now = bool(code_drift or need_svc_yield)
+            if should_restart_now:
+                _flush_telegram_pending_updates_sync(target_dir)
+                _write_shm_update_beacon_sync(
+                    prev_hash or cur_disk_sha[:12], target_dir
+                )
+                return (
+                    True,
+                    f"디스크 패치 동기화 감지({short_hash}) · 구버전 RAM 교체 재기동 · {msg_local}{zombie_note}{purge_note}",
+                    True,
+                )
             return (
                 True,
-                f"현재 버전({short_hash}) 유지 · 원장 100% 보존 · {msg_local}{purge_note}{hook_chk_note}",
+                f"현재 버전({short_hash}) 유지 · 원장 100% 보존 · {msg_local}{zombie_note}{purge_note}",
                 False,
             )
 
         _flush_telegram_pending_updates_sync(target_dir)
         protected_snapshots = _snapshot_protected_local_files_sync(target_dir)
-        for fname in UPSTREAM_SYNC_MODULES:
-            fpath = os.path.join(target_dir, fname)
-            try:
-                with open(fpath, "rb") as rf:
-                    synced_backup[fpath] = rf.read()
-            except Exception:
-                pass
 
-        did_sync = True
-        ok_sync, sync_err = _extract_upstream_files_sync(
-            target_dir, f"{UPSTREAM_REMOTE_NAME}/main", UPSTREAM_SYNC_MODULES
+        did_git_reset = True
+        rc_r, _, err_r = _run_cmd_sync(
+            ["git", "reset", "--hard", target_ref],
+            cwd=target_dir,
+            timeout_sec=15.0,
         )
-        if not ok_sync:
-            for fpath, raw in synced_backup.items():
-                try:
-                    with open(fpath, "wb") as wf:
-                        wf.write(raw)
-                except Exception:
-                    pass
-            _restore_protected_local_files_sync(
-                target_dir, protected_snapshots
-            )
-            return False, f"원작 파일 동기화 실패: {sync_err}", False
-
-        _restore_protected_local_files_sync(target_dir, protected_snapshots)
-
-        # [🔗토스 토큰 공유 HOOK] 원작 파일을 덮어쓴 직후 훅 재적용 (실패해도 동기화는 계속)
-        hook_status, hook_note = _reapply_toss_hook_sync(
-            target_dir, UPSTREAM_SYNC_MODULES
+        _restore_protected_local_files_sync(
+            target_dir, protected_snapshots
         )
-
         for ledger_ignore_name in (
             "soxl_stratum_ledger.json",
             "barbell_ledger.json",
@@ -1756,6 +1609,14 @@ def _execute_git_pull_and_preflight_sync(
             except Exception:
                 pass
 
+        if rc_r != 0:
+            return False, f"git reset 실패: {err_r}", False
+
+        _, new_hash, _ = _run_cmd_sync(
+            ["git", "rev-parse", "HEAD"], cwd=target_dir, timeout_sec=10.0
+        )
+        changed = bool(prev_hash and new_hash and prev_hash != new_hash)
+
         purged_list = purge_deprecated_legacy_files(target_dir)
 
         updater_script = os.path.join(target_dir, "plugin_updater.py")
@@ -1773,57 +1634,68 @@ def _execute_git_pull_and_preflight_sync(
         )
         if rc_v != 0:
             detail_err = out_v or err_v or "알 수 없는 컴파일/심볼 검증 오류"
-            for fpath, raw in synced_backup.items():
-                try:
-                    with open(fpath, "wb") as wf:
-                        wf.write(raw)
-                except Exception:
-                    pass
-            _restore_protected_local_files_sync(
-                target_dir, protected_snapshots
-            )
+            if changed and prev_hash:
+                _run_cmd_sync(
+                    ["git", "reset", "--hard", prev_hash],
+                    cwd=target_dir,
+                    timeout_sec=15.0,
+                )
+            if did_git_reset:
+                _restore_protected_local_files_sync(
+                    target_dir, protected_snapshots
+                )
             return (
                 False,
                 f"🚨 프리플라이트 컴파일 에러 감지:\n{detail_err}",
                 False,
             )
 
-        _write_upstream_marker_sync(target_dir, upstream_head)
-
-        commit_ok, commit_note = _commit_synced_files_sync(
-            target_dir, upstream_head
+        reaped_post, need_svc_yield_post = (
+            _scan_and_reap_zombies_for_preflight_sync(target_dir)
         )
-        if not commit_ok:
-            logger.warning("동기화분 커밋 실패(동기화는 성공): %s", commit_note)
+        post_disk_sha = compute_core_modules_sha256_sync(target_dir)
+        changed = bool(
+            changed
+            or need_svc_yield_post
+            or (
+                BOOT_CODE_SHA256
+                and post_disk_sha
+                and post_disk_sha != BOOT_CODE_SHA256
+            )
+        )
+        if changed:
+            _write_shm_update_beacon_sync(
+                new_hash or post_disk_sha[:12], target_dir
+            )
 
-        short_hash = upstream_head[:7]
-        status_note = f"신규 커밋({short_hash}) 적용 · 원장 100% 보존"
+        short_hash = new_hash[:7] if new_hash else "local"
+        status_note = (
+            f"신규 커밋({short_hash}) 적용 · 원장 100% 보존"
+            if changed
+            else f"현재 버전({short_hash}) 유지 · 원장 100% 보존"
+        )
         verify_note = (
             out_v
             if out_v
             else f"✅ {len(REQUIRED_CORE_MODULES)}대 코어 모듈 검증 통과 ({len(REQUIRED_CORE_MODULES)}개 파일)"
         )
+        zombie_post_note = (
+            f" · 🧹유령좀비 {len(reaped_post)}개 소각" if reaped_post else ""
+        )
         purge_note = (
             f" · 폐기파일 {len(purged_list)}개 소각" if purged_list else ""
         )
-        summary_msg = f"{status_note} · {verify_note}{purge_note} · {commit_note}"
-        if hook_status != "skip":
-            summary_msg += f" · {hook_note}"
-        return True, summary_msg, True
+        summary_msg = f"{status_note} · {verify_note}{zombie_post_note}{purge_note}"
+        return True, summary_msg, changed
 
     except Exception as exc:
-        if did_sync and synced_backup:
-            for fpath, raw in synced_backup.items():
-                try:
-                    with open(fpath, "wb") as wf:
-                        wf.write(raw)
-                except Exception:
-                    pass
-        if protected_snapshots:
+        if did_git_reset and protected_snapshots:
             _restore_protected_local_files_sync(
                 target_dir, protected_snapshots
             )
         return False, f"업데이트 실행 예외: {exc}", False
+
+
 async def execute_git_pull_and_preflight(
     base_dir: Optional[str] = None,
 ) -> Tuple[bool, str, bool]:
@@ -1970,10 +1842,6 @@ async def run_auto_update_loop(
     context: Any,
     interval_sec: float = AUTO_UPDATE_CHECK_INTERVAL_SEC,
 ) -> None:
-    # [USER 2026-11-25] 자동업뎃 OFF — 23a16d5 롤백 유지용. 다시 켜려면 이 블록을 지울 것.
-    # (바로 return하면 Case 108 워치독이 워커 사망으로 보고 os.execv 재기동 루프를 타서, 종료 신호 올 때까지 대기한다.)
-    await context.shutdown_event.wait()
-    return
     raw_iv = float(interval_sec or AUTO_UPDATE_CHECK_INTERVAL_SEC)
     if raw_iv >= 3600.0:
         raw_iv = AUTO_UPDATE_CHECK_INTERVAL_SEC
@@ -2026,50 +1894,51 @@ async def run_auto_update_loop(
         if _is_weekday_market_busy_est(now_est):
             continue
 
-        try:
-            st = context.ledger.get_state("SOXL")
-            if str(st.get("buy_order_id") or "").strip() or str(
-                st.get("sell_order_id") or ""
-            ).strip():
-                continue
-        except Exception:
-            pass
+        if _has_active_orders_or_live_assn_for_update(context):
+            continue
 
         try:
-            if hasattr(context, "barbell_ledger"):
-                bst = context.barbell_ledger.get_state()
-                if str(bst.get("sgov_buy_order_id") or "").strip() or str(
-                    bst.get("sgov_sell_order_id") or ""
-                ).strip():
+            if pending_restart_msg:
+                ok_v, msg_v = await asyncio.to_thread(
+                    verify_all_modules_compile, base_dir
+                )
+                if not ok_v:
+                    logger.error(
+                        "🚨 [Case 81 유예 재기동 취소] 로컬 코어 검증 실패: %s",
+                        msg_v,
+                    )
+                    pending_restart_msg = ""
                     continue
-        except Exception:
-            pass
+                ok, msg, changed = True, pending_restart_msg, True
+            else:
+                # MODIFIED [Case 114-Fix]: 비정규 dict 반환 시 키 언패킹("updated","status","reason") 무한 재기동 원천 차단
+                upd_raw = await execute_git_pull_and_preflight(base_dir)
+                if isinstance(upd_raw, tuple) and len(upd_raw) == 3:
+                    ok = bool(upd_raw[0])
+                    msg = str(upd_raw[1] or "")
+                    changed = bool(upd_raw[2] is True)
+                elif isinstance(upd_raw, dict):
+                    ok = bool(upd_raw.get("ok", True))
+                    msg = str(
+                        upd_raw.get("reason")
+                        or upd_raw.get("status")
+                        or "SKIPPED"
+                    )
+                    changed = bool(upd_raw.get("updated") is True)
+                else:
+                    ok, msg, changed = False, "잘못된 업데이트 응답 형식", False
+                if ok and changed:
+                    pending_restart_msg = msg
 
-        try:
-            if hasattr(context, "assassin_ledger"):
-                ast_st = context.assassin_ledger.get_state()
-                if (
-                    bool(ast_st.get("is_live_position", False))
-                    or str(ast_st.get("pending_buy_order_id") or "").strip()
-                    or str(
-                        ast_st.get("pending_exit_sell_order_id") or ""
-                    ).strip()
-                ):
-                    continue
-        except Exception:
-            pass
-
-        try:
-            ok, msg, changed = await execute_git_pull_and_preflight(base_dir)
-            if ok and changed:
-                st_chk = context.ledger.get_state("SOXL")
-                if str(st_chk.get("buy_order_id") or "").strip() or str(
-                    st_chk.get("sell_order_id") or ""
-                ).strip():
+            if ok and (changed or bool(pending_restart_msg)):
+                if _is_weekday_market_busy_est(
+                    datetime.now(EST_TZ)
+                ) or _has_active_orders_or_live_assn_for_update(context):
                     logger.info(
-                        "⏳ [Case 81 재기동 유예] 업데이트 도중 신규 SOXL 미결주문 감지 -> 정산 완료 후 차기 주기 재기동"
+                        "⏳ [Case 81 재기동 유예 래치 보존] 미결주문/장중 감지 -> 종결 후 60초 내 재기동"
                     )
                     continue
+                pending_restart_msg = ""
                 logger.warning(
                     "🚀 [Case 81 장외 무인 자동 업데이트 검증 통과] %s -> 3.5초 워치독 및 os.execv 인플레이스 자가 재기동 개시",
                     msg,
@@ -2078,11 +1947,7 @@ async def run_auto_update_loop(
                     try:
                         await asyncio.wait_for(
                             context.send_slim_alert(
-                                title=(
-                                    "⚠️ [장외 자동 업데이트 완료 · 토큰 공유 훅 확인 필요]"
-                                    if HOOK_ALERT_PREFIX in msg
-                                    else "🚀 [장외 자동 업데이트 완료]"
-                                ),
+                                title="🚀 [장외 자동 업데이트 완료]",
                                 body=f"{msg} · 최신 엔진으로 무중단 자가 재기동합니다.",
                             ),
                             timeout=5.0,

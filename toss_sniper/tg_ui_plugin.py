@@ -86,6 +86,7 @@ from quant_indicators_plugin import (
     is_extended_sell_only_window,
     is_late_regular_new_cycle_cutoff_window,
     refresh_metrics_with_live_tick,
+    resolve_case114_v6_session_info,
 )
 from sniper_exit_plugin import (
     get_sniper_l1_trail_ui_snapshot,
@@ -260,6 +261,7 @@ def _build_main_reply_keyboard() -> Dict[str, Any]:
             ],
             [
                 {"text": "⚙️ 전술 제어반"},
+                {"text": "🚀 시스템 업데이트"},
             ],
         ],
         "resize_keyboard": True,
@@ -301,8 +303,12 @@ def _build_settlement_inline_keyboard(
         else "🟢 스나이퍼 작동 ON 전환"
     )
 
-    if is_barbell:
-        mode_label = "🔄 모드: ⚖️바벨(60/30/10) ➔ 📈복리"
+    # MODIFIED [Case 114]: 바벨단리(금고분리) ⇄ 바벨복리(재투자) 2모드 토글 라벨 동기화
+    raw_pm_kb = str(portion_mode or "").upper().strip()
+    if raw_pm_kb == "BARBELL_COMPOUND":
+        mode_label = "🔄 모드: ⚖️📈바벨복리 ➔ ⚖️💵바벨단리(금고분리)"
+    elif raw_pm_kb == "BARBELL_SIMPLE" or is_barbell:
+        mode_label = "🔄 모드: ⚖️💵바벨단리 ➔ ⚖️📈바벨복리(재투자)"
     elif is_simple:
         mode_label = "🔄 모드: 💵단리 ➔ ⚖️바벨(60/30/10)"
     else:
@@ -367,6 +373,7 @@ def build_start_schedule_message(
         "🔫 <b>스나이퍼 레이더</b> : 타점 · 지층 · 바벨 · 암살자 요약",
         "🔄 <b>잔고 동기화</b> : 잔고 · 예수금 · 수익금고 해부",
         "⚙️ <b>전술 제어반</b> : 전원 · 복리/단리/바벨 · 암살자승격",
+        "🚀 <b>시스템 업데이트</b> : 최신 코드 무중단 동기화",
         "⚖️ <code>/barbell</code> : 바벨(60/30/10) &amp; 별도수익금고 상세",
         "🗡️ <code>/assassin</code> : [모의/실전] 암살자 순수 10G 상세",
     ]
@@ -388,6 +395,92 @@ def _format_multi_grid_stratum_lines(
     held_sh = safe_int(summary.get("held_shares"), 0)
     buckets = summary.get("buckets", [])
     lines: List[str] = []
+
+    # NEW [Case 114 : Ultimate v6.0 시간외(16:00 ~ 09:29) +4.0% / 정규 T-1h(14:59) +1.0% 전 지층 개별스윕 표출]
+    if bool(summary.get("is_case114_v6_mode", False)):
+        v6_is_ext = bool(summary.get("v6_is_extended_session", True))
+        if held_sh <= 0 or not buckets:
+            if live_assassin_active:
+                lines.append(
+                    "⚪ <b>[본그리드: 0주]</b> 🔥실전 암살자 단독모드 위임중"
+                )
+            elif v6_is_ext:
+                lines.append(
+                    "⚪ <b>[본그리드: 0주]</b> 🔒장외 매수잠금 · 차기 정규 T-1h 첫 진입 대기"
+                )
+            else:
+                lines.append(
+                    "⚪ <b>[본그리드: 0주]</b> ⏳정규 T-1h 단발 첫 1층 진입 대기"
+                )
+            return lines
+
+        v6_tp_pct = safe_float(
+            summary.get("v6_active_tp_pct"), 4.0 if v6_is_ext else 1.0
+        )
+        tp_tag = (
+            f"장외+{v6_tp_pct:.1f}%"
+            if v6_is_ext
+            else f"T-1h+{v6_tp_pct:.1f}%"
+        )
+        v6_targets = list(summary.get("v6_layer_targets") or [])
+        if v6_targets:
+            t1 = v6_targets[0]
+            g1 = safe_float(t1.get("gain_pct"), 0.0)
+            s1 = "+" if g1 >= 0.0 else ""
+            lc1 = safe_int(t1.get("lot_count"), 1)
+            q1_lbl = f"👑{lc1}회" if lc1 > 1 else f"{safe_int(t1.get('qty'), 0)}주"
+            lines.append(
+                f"⚡ <b>[1층: {q1_lbl}·${safe_float(t1.get('actual_cost_usd'), 0.0):,.0f}]</b> "
+                f"<b>${safe_float(t1.get('book_price'), 0.0):.2f}</b> ➔ "
+                f"<b>${safe_float(t1.get('target_price'), 0.0):.2f}</b> "
+                f"({s1}{g1:.2f}%·{tp_tag})"
+            )
+        if len(v6_targets) >= 2:
+            t2 = v6_targets[1]
+            g2 = safe_float(t2.get("gain_pct"), 0.0)
+            s2 = "+" if g2 >= 0.0 else ""
+            lc2 = safe_int(t2.get("lot_count"), 1)
+            q2_lbl = f"👑{lc2}회" if lc2 > 1 else f"{safe_int(t2.get('qty'), 0)}주"
+            lines.append(
+                f"🗡️ <b>[2층: {q2_lbl}·${safe_float(t2.get('actual_cost_usd'), 0.0):,.0f}]</b> "
+                f"<b>${safe_float(t2.get('book_price'), 0.0):.2f}</b> ➔ "
+                f"<b>${safe_float(t2.get('target_price'), 0.0):.2f}</b> "
+                f"({s2}{g2:.2f}%·{tp_tag})"
+            )
+        if len(v6_targets) >= 3:
+            up_37 = v6_targets[2:]
+            iq = sum(safe_int(x.get("qty"), 0) for x in up_37)
+            ia = sum(safe_float(x.get("actual_cost_usd"), 0.0) for x in up_37)
+            iwp = (ia / float(iq)) if iq > 0 else 0.0
+            ig = (
+                ((live_price - iwp) / iwp) * 100.0
+                if (live_price > 0.0 and iwp > 0.0)
+                else 0.0
+            )
+            igs = "+" if ig >= 0.0 else ""
+            rl = "3층" if len(up_37) == 1 else f"3~{len(up_37) + 2}층"
+            lines.append(
+                f"📦 <b>[{rl}: {iq}주·${ia:,.0f}]</b> "
+                f"평단 <b>${iwp:.2f}</b> ({igs}{ig:.2f}%·{tp_tag} 개별스윕)"
+            )
+            for x in up_37:
+                t_no = safe_int(x.get("tier_no"), 3)
+                lc = safe_int(x.get("lot_count"), 1)
+                qx = safe_int(x.get("qty"), 0)
+                cx = safe_float(x.get("actual_cost_usd"), 0.0)
+                bx = safe_float(x.get("book_price"), 0.0)
+                tx = safe_float(x.get("target_price"), 0.0)
+                gx = safe_float(x.get("gain_pct"), 0.0)
+                gs = "+" if gx >= 0.0 else ""
+                tt = (
+                    f"{t_no}층(👑{lc}회·${cx:,.0f})"
+                    if lc > 1
+                    else f"{t_no}층({qx}주·${cx:,.0f})"
+                )
+                lines.append(
+                    f"  ▫️ <b>{tt}</b>: ${bx:.2f} ➔ <b>${tx:.2f}</b> ({gs}{gx:.2f}%·{tp_tag})"
+                )
+        return lines
 
     if held_sh <= 0 or not buckets:
         if live_assassin_active:
@@ -757,6 +850,130 @@ def _format_sub_grid_stratum_lines(
     return lines
 
 
+# NEW: 수혈 원금 차감 착시를 제거한 실물 주식 평가액·실수익률·실운용 총평가 산출기
+def _compute_unmasked_eval_anatomy(
+    summary: Dict[str, Any],
+    st: Dict[str, Any],
+    context: Optional[Any] = None,
+    unalloc_dep_usd: float = 0.0,
+) -> Dict[str, float]:
+    init_seed = max(
+        100.0,
+        safe_float(summary.get("initial_seed_usd"), DEFAULT_INITIAL_SEED_USD),
+    )
+    is_barbell = bool(summary.get("is_barbell_mode", False))
+    actual_inv = max(0.0, safe_float(summary.get("actual_invested_usd"), 0.0))
+    actual_avg_p = max(0.0, safe_float(summary.get("actual_avg_price"), 0.0))
+    stock_eval_usd = max(0.0, safe_float(summary.get("market_eval_usd"), 0.0))
+    unreal_pnl = safe_float(summary.get("unrealized_pnl_usd"), 0.0)
+    unreal_rate_pct = safe_float(summary.get("unrealized_rate_pct"), 0.0)
+    free_cash = max(0.0, safe_float(summary.get("free_cash_usd"), 0.0))
+    cum_net = safe_float(summary.get("cumulative_realized_net_usd"), 0.0)
+    vault_locked = max(
+        0.0, safe_float(summary.get("vaulted_profit_locked_usd"), 0.0)
+    )
+    inj_res_usd = max(0.0, safe_float(summary.get("injected_reserve_usd"), 0.0))
+
+    raw_pm = str((st or {}).get("portion_mode") or "").upper().strip()
+    eff_b_seed = (
+        max(init_seed, safe_float((st or {}).get("active_seed_usd"), init_seed))
+        if raw_pm == "BARBELL_COMPOUND"
+        else init_seed
+    )
+
+    if is_barbell:
+        if context is not None:
+            b_initialized = False
+            try:
+                b_raw = ensure_barbell_ledger(context).get_state()
+                b_initialized = bool(b_raw.get("is_initialized", False))
+            except Exception:
+                b_initialized = False
+            b_info = summarize_barbell_status(context, st_soxl=st)
+            sgov_inv = max(
+                0.0, safe_float(b_info.get("sgov_invested_usd"), 0.0)
+            )
+            sgov_eval = max(
+                0.0, safe_float(b_info.get("sgov_eval_usd"), sgov_inv)
+            )
+            cash_b = max(0.0, safe_float(b_info.get("cash_bucket_usd"), 0.0))
+            pend_sg = max(
+                0.0,
+                safe_float(b_info.get("pending_sgov_buy_budget_usd"), 0.0),
+            )
+            vault_av = max(
+                0.0, safe_float(b_info.get("vault_available_usd"), 0.0)
+            )
+            if not b_initialized:
+                cap_liq_40 = max(
+                    0.0, round(eff_b_seed * 0.40, 4) - inj_res_usd - sgov_inv
+                )
+                liq_40 = min(cash_b + pend_sg, cap_liq_40)
+                eff_vault = max(vault_av, vault_locked)
+                non_soxl_cost = sgov_inv + liq_40 + eff_vault
+                non_soxl_eval = sgov_eval + liq_40 + eff_vault
+            else:
+                non_soxl_cost = sgov_inv + cash_b + pend_sg + vault_av
+                non_soxl_eval = sgov_eval + cash_b + pend_sg + vault_av
+        else:
+            rem_40 = max(0.0, round(eff_b_seed * 0.40, 4) - inj_res_usd)
+            non_soxl_cost = rem_40 + vault_locked
+            non_soxl_eval = rem_40 + vault_locked
+    else:
+        non_soxl_cost = vault_locked
+        non_soxl_eval = vault_locked
+
+    bot_cost_basis = round(actual_inv + free_cash + non_soxl_cost, 4)
+    actual_mark_eq = round(stock_eval_usd + free_cash + non_soxl_eval, 4)
+    eff_principal = round(max(init_seed, bot_cost_basis - cum_net), 4)
+    ext_principal = round(max(0.0, eff_principal - init_seed), 4)
+    eff_total_pnl = round(actual_mark_eq - eff_principal, 4)
+    eff_mark_roi = (
+        round((eff_total_pnl / eff_principal) * 100.0, 2)
+        if eff_principal > 0.0
+        else 0.0
+    )
+
+    proj_rth_base_eq = safe_float(
+        summary.get("projected_graduation_equity_usd"), init_seed + cum_net
+    )
+    proj_ext_base_eq = safe_float(
+        summary.get("v6_ext_projected_graduation_equity_usd"), proj_rth_base_eq
+    )
+    gross_rth_grad_eq = round(proj_rth_base_eq + ext_principal, 4)
+    gross_ext_grad_eq = round(proj_ext_base_eq + ext_principal, 4)
+    gross_rth_grad_roi = (
+        round(((gross_rth_grad_eq - eff_principal) / eff_principal) * 100.0, 2)
+        if eff_principal > 0.0
+        else 0.0
+    )
+    gross_ext_grad_roi = (
+        round(((gross_ext_grad_eq - eff_principal) / eff_principal) * 100.0, 2)
+        if eff_principal > 0.0
+        else 0.0
+    )
+    acct_total_eval = round(actual_mark_eq + max(0.0, unalloc_dep_usd), 4)
+
+    return {
+        "actual_inv_usd": round(actual_inv, 4),
+        "actual_avg_price": round(actual_avg_p, 4),
+        "stock_eval_usd": round(stock_eval_usd, 4),
+        "unreal_pnl_usd": round(unreal_pnl, 4),
+        "unreal_rate_pct": round(unreal_rate_pct, 2),
+        "bot_cost_basis_usd": bot_cost_basis,
+        "eff_principal_usd": eff_principal,
+        "ext_principal_usd": ext_principal,
+        "actual_mark_eq_usd": actual_mark_eq,
+        "acct_total_eval_usd": acct_total_eval,
+        "eff_total_pnl_usd": eff_total_pnl,
+        "eff_mark_roi_pct": eff_mark_roi,
+        "gross_rth_grad_eq_usd": gross_rth_grad_eq,
+        "gross_rth_grad_roi_pct": gross_rth_grad_roi,
+        "gross_ext_grad_eq_usd": gross_ext_grad_eq,
+        "gross_ext_grad_roi_pct": gross_ext_grad_roi,
+    }
+
+
 def build_avwap_radar_message(
     context: Any,
     st: Dict[str, Any],
@@ -825,23 +1042,45 @@ def build_avwap_radar_message(
         else False
     )
 
-    if is_barbell:
+    # MODIFIED [Case 114]: 레이더 헤더 바벨단리 / 바벨복리 명시
+    raw_pm_av = str(st.get("portion_mode") or "").upper().strip()
+    if raw_pm_av == "BARBELL_COMPOUND":
+        p_mode_short = "⚖️바벨복리(60/30/10)"
+    elif raw_pm_av == "BARBELL_SIMPLE":
+        p_mode_short = "⚖️바벨단리(60/30/10)"
+    elif is_barbell:
         p_mode_short = "⚖️바벨(60/30/10)"
     elif is_simple:
         p_mode_short = "💵인출형"
     else:
         p_mode_short = "📈복리형"
 
+    is_c114_v6 = bool(summary.get("is_case114_v6_mode", False))
+    v6_sess = resolve_case114_v6_session_info(dt_now)
+
     active_badge = (
         "🔥실전암살자단독"
         if live_assn_active
         else ("🟢 가동중" if is_active else "🔴 정지중")
     )
-    mode_badge = (
-        f"🌃장외감시·{p_mode_short}"
-        if is_ext_sell_only
-        else f"⚡실시간·{p_mode_short}"
-    )
+    if is_c114_v6:
+        if bool(v6_sess.get("is_holiday_closed")):
+            mode_badge = (
+                f"🛑휴장({escape_html(str(v6_sess.get('holiday_name_ko') or '공휴일'))})·{p_mode_short}"
+            )
+        elif bool(v6_sess.get("is_weekend_closed")):
+            mode_badge = f"🛑주말휴장·{p_mode_short}"
+        elif bool(v6_sess.get("is_rth")):
+            early_hdr = "(조기)" if bool(v6_sess.get("is_early_close")) else ""
+            mode_badge = f"⚡정규T-1h{early_hdr}·{p_mode_short}"
+        else:
+            mode_badge = f"{v6_sess['ext_icon']}장외+4%감시·{p_mode_short}"
+    else:
+        mode_badge = (
+            f"🌃장외감시·{p_mode_short}"
+            if is_ext_sell_only
+            else f"⚡실시간·{p_mode_short}"
+        )
 
     held_sh = safe_int(summary.get("held_shares"), 0)
     sub_sh = safe_int(summary.get("sub_held_shares"), 0)
@@ -903,6 +1142,46 @@ def build_avwap_radar_message(
         shield_line = (
             f"🚨 <b>[시드고갈 대기]</b> 권장입금 <b>${req_dep_usd:,.0f}</b> (잔여 {avail_res_cnt}/{max_res_cnt}회)"
         )
+    elif is_c114_v6:
+        pwr_off_note = " · 🔴전원OFF" if not is_active else ""
+        if bool(v6_sess.get("is_holiday_closed")):
+            hol_lbl = escape_html(str(v6_sess.get("holiday_name_ko") or "미국공휴일"))
+            shield_line = (
+                f"🛑 <b>[미국증시 전면휴장 ({hol_lbl})]</b> "
+                f"차기 <b>{escape_html(str(v6_sess.get('next_t1h_short') or '14:59 T-1h'))}</b> 대기{pwr_off_note}"
+            )
+        elif bool(v6_sess.get("is_weekend_closed")):
+            shield_line = (
+                "🛑 <b>[주말 휴장 · 일요일 18:00 데이장 개방]</b> "
+                f"차기 <b>{escape_html(str(v6_sess.get('next_t1h_short') or '월 14:59 T-1h'))}</b> 대기{pwr_off_note}"
+            )
+        elif not bool(v6_sess.get("is_rth")):
+            if held_sh > 0:
+                l1_ext_t = safe_float(summary.get("l1_target_price"), 0.0)
+                shield_line = (
+                    f"{v6_sess['ext_icon']} <b>[{v6_sess['ext_name']} +4.0% 전층 개별스윕]</b> "
+                    f"1층목표 <b>${l1_ext_t:.2f}</b> (매수잠금{pwr_off_note})"
+                )
+            else:
+                shield_line = (
+                    f"{v6_sess['ext_icon']} <b>[{v6_sess['ext_name']} 매수잠금]</b> "
+                    f"차기 <b>{escape_html(str(v6_sess.get('next_t1h_short') or '14:59 T-1h'))}</b> 진입 대기{pwr_off_note}"
+                )
+        elif bool(v6_sess.get("is_pre_t1h")):
+            shield_line = (
+                f"⏳ <b>[정규장 장중 무매매 관망]</b> "
+                f"<b>{v6_sess['t1h_hm_str']} EST</b> T-1h +1.0% 단발 대기{pwr_off_note}"
+            )
+        elif bool(v6_sess.get("is_t1h_bar")):
+            shield_line = (
+                f"⚡ <b>[T-1h({v6_sess['t1h_hm_str']}) 단발 판정중]</b> "
+                f"+1.0% 스윕익절 &amp; 다단 추매 검문{pwr_off_note}"
+            )
+        else:
+            aft_hm_lbl = "13:00" if bool(v6_sess.get("is_early_close")) else "16:00"
+            shield_line = (
+                f"🌇 <b>[금일 T-1h 판정완료]</b> {aft_hm_lbl} 애프터장 +4.0% 스윕 전환 대기{pwr_off_note}"
+            )
     elif is_ext_sell_only:
         c37 = safe_int(summary.get("inv_3_7_tier_count"), 0)
         t37 = safe_float(summary.get("inv_3_7_wma_target_price"), 0.0)
@@ -1002,6 +1281,29 @@ def build_avwap_radar_message(
         gate_cond_lines.append(
             "▫️ 04:07 ~ 08:14 EST 순수 10대 급락 게이트 포착 시 단발 타격"
         )
+    elif is_c114_v6:
+        if held_sh <= 0:
+            gate_header_line = (
+                f"🎯 <b>[다음 매수 타점 · 0주 첫 진입]</b> "
+                f"({escape_html(str(v6_sess.get('next_t1h_str') or '14:59 EST'))})"
+            )
+            gate_cond_lines.append(
+                f"▫️ 본그리드({p_pct_lbl}): T-1h 종가(무머리HA음봉 패스) · {quota_badge_str} (${next_bud:,.0f})"
+            )
+        else:
+            drop_req = safe_float(summary.get("drop_buy_pct"), -1.0)
+            trig_p = safe_float(summary.get("trigger_buy_price"), 0.0)
+            merge_note = "·8층시 L2+L7병합" if len(buckets_list) >= 7 else ""
+            gate_header_line = (
+                f"🎯 <b>[다음 매수 타점]</b> "
+                f"(차기 검문: {escape_html(str(v6_sess.get('next_t1h_str') or '14:59 EST'))})"
+            )
+            gate_cond_lines.append(
+                f"▫️ 추매타점({p_pct_lbl}): <b>${trig_p:.2f}</b> 이하 시 {quota_badge_str} 매수 (${next_bud:,.0f})"
+            )
+            gate_cond_lines.append(
+                f"▫️ 현재위치: 기준 ${ref_anchor:.2f} 대비 {c_sign}{chg_anchor:.2f}% (목표 {drop_req:.1f}%{merge_note})"
+            )
     elif held_sh <= 0:
         gate_header_line = "🎯 <b>[다음 매수 타점 · 0주 첫 진입]</b>"
         if is_ext_sell_only:
@@ -1161,12 +1463,33 @@ def build_avwap_radar_message(
         lines.append(
             f"💉 자동수혈: <b>{used_res_cnt}회분</b> 사용 (${inj_res_usd:,.2f} · {repay_timing_lbl})"
         )
+    # MODIFIED: 레이더 하단 평가자산 및 전량졸업예정액도 수혈 원금 무차감 실평가 기준으로 일치화
+    av_anat = _compute_unmasked_eval_anatomy(summary, st, context=context)
+    av_mark_eq = av_anat["actual_mark_eq_usd"]
+    av_mark_roi = av_anat["eff_mark_roi_pct"]
+    av_m_sign = "+" if av_mark_roi >= 0.0 else ""
+    av_g_ext_eq = av_anat["gross_ext_grad_eq_usd"]
+    av_g_ext_roi = av_anat["gross_ext_grad_roi_pct"]
+    av_g_rth_eq = av_anat["gross_rth_grad_eq_usd"]
+    av_g_rth_roi = av_anat["gross_rth_grad_roi_pct"]
+    if is_c114_v6 and total_held_sh > 0 and bool(summary.get("v6_is_extended_session", False)):
+        eg_sign = "+" if av_g_ext_roi >= 0.0 else ""
+        grad_proj_line = (
+            f"🎓 전량졸업예정: <b>${av_g_ext_eq:,.2f}</b> "
+            f"({eg_sign}{av_g_ext_roi:.2f}%·장외+4% / T-1h+1% ${av_g_rth_eq:,.0f})"
+        )
+    else:
+        rg_sign = "+" if av_g_rth_roi >= 0.0 else ""
+        grad_proj_line = (
+            f"🎓 전량졸업예정: <b>${av_g_rth_eq:,.2f}</b> "
+            f"({rg_sign}{av_g_rth_roi:.2f}% 확정예정)"
+        )
     lines.extend(
         [
             cycle_profit_line,
             f"💰 전체누적 실현익: <b>{n_sign}${abs(cum_net):,.2f}</b> (졸업 {comp_cycles}회 · {n_sign}{abs(real_roi):.1f}%)",
-            f"💵 {cash_title}: <b>${free_cash:,.2f}</b> · 현재평가: <b>${mark_eq:,.0f}</b> ({m_sign}{mark_roi:.1f}%)",
-            f"🎓 전량졸업예정: <b>${proj_grad_eq:,.2f}</b> ({pg_sign}{proj_grad_roi:.2f}% 확정예정)",
+            f"💵 {cash_title}: <b>${free_cash:,.2f}</b> · 실평가: <b>${av_mark_eq:,.0f}</b> ({av_m_sign}{av_mark_roi:.1f}%)",
+            grad_proj_line,
         ]
     )
 
@@ -1213,7 +1536,13 @@ def build_sync_instruction_message(
     summary = summarize_stratum_portfolio(st, live_price=lp, now_est=dt_now)
     is_barbell = _is_barbell_portion_mode(st)
     is_simple = _is_simple_portion_mode(st)
-    if is_barbell:
+    # MODIFIED [Case 114]: /sync 헤더 바벨단리 / 바벨복리 명시
+    raw_pm_sy = str(st.get("portion_mode") or "").upper().strip()
+    if raw_pm_sy == "BARBELL_COMPOUND":
+        mode_title = "⚖️바벨복리(60/30/10)"
+    elif raw_pm_sy == "BARBELL_SIMPLE":
+        mode_title = "⚖️바벨단리(60/30/10)"
+    elif is_barbell:
         mode_title = "⚖️바벨모드(60/30/10)"
     elif is_simple:
         mode_title = "💵인출형(단리)"
@@ -1276,9 +1605,13 @@ def build_sync_instruction_message(
         )
     elif is_barbell:
         v_lk_s = max(0.0, safe_float(st.get("vaulted_profit_locked_usd"), 0.0))
-        eff_soxl_bp_sync = max(
-            0.0, raw_bp_sync - v_lk_s - round(init_seed * 0.40, 4)
+        eff_b_s = (
+            max(init_seed, safe_float(st.get("active_seed_usd"), init_seed))
+            if raw_pm_sy == "BARBELL_COMPOUND"
+            else init_seed
         )
+        rem_40_s = max(0.0, round(eff_b_s * 0.40, 4) - inj_res_usd)
+        eff_soxl_bp_sync = max(0.0, raw_bp_sync - v_lk_s - rem_40_s)
     else:
         v_lk_s = max(0.0, safe_float(st.get("vaulted_profit_locked_usd"), 0.0))
         eff_soxl_bp_sync = max(0.0, raw_bp_sync - v_lk_s)
@@ -1301,20 +1634,107 @@ def build_sync_instruction_message(
     m_sign = "+" if mark_roi >= 0.0 else ""
     pg_sign = "+" if proj_grad_roi >= 0.0 else ""
 
-    if mark_roi < 0.0:
+    # MODIFIED: 수혈 원금 차감 착시($0.00 / -100%+) 제거 및 실제 주식 평가액·실수익률 정밀 표출
+    real_anat = _compute_unmasked_eval_anatomy(
+        summary, st, context=context, unalloc_dep_usd=unalloc_dep_usd
+    )
+    total_sh_sync = held_sh + sub_sh
+    actual_inv_u = real_anat["actual_inv_usd"]
+    avg_p_u = real_anat["actual_avg_price"]
+    stock_eval_u = real_anat["stock_eval_usd"]
+    ur_pct = real_anat["unreal_rate_pct"]
+    ur_sign = "+" if ur_pct >= 0.0 else ""
+    bot_basis_u = real_anat["bot_cost_basis_usd"]
+    eff_prin_u = real_anat["eff_principal_usd"]
+    ext_prin_u = real_anat["ext_principal_usd"]
+    actual_mark_u = real_anat["actual_mark_eq_usd"]
+    acct_tot_u = real_anat["acct_total_eval_usd"]
+    em_roi = real_anat["eff_mark_roi_pct"]
+    em_sign = "+" if em_roi >= 0.0 else ""
+    g_ext_eq = real_anat["gross_ext_grad_eq_usd"]
+    g_ext_roi = real_anat["gross_ext_grad_roi_pct"]
+    ge_sign = "+" if g_ext_roi >= 0.0 else ""
+    g_rth_eq = real_anat["gross_rth_grad_eq_usd"]
+    g_rth_roi = real_anat["gross_rth_grad_roi_pct"]
+    gr_sign = "+" if g_rth_roi >= 0.0 else ""
+
+    is_c114_sync = bool(summary.get("is_case114_v6_mode", False))
+    ext_grad_sync_eq = safe_float(
+        summary.get("v6_ext_projected_graduation_equity_usd"), proj_grad_eq
+    )
+    ext_grad_sync_roi = safe_float(
+        summary.get("v6_ext_projected_graduation_roi_pct"), proj_grad_roi
+    )
+    egs_sign = "+" if ext_grad_sync_roi >= 0.0 else ""
+    use_ext_grad_sync = bool(
+        is_c114_sync
+        and total_sh_sync > 0
+        and bool(summary.get("v6_is_extended_session", False))
+    )
+    if total_sh_sync > 0 and ur_pct < 0.0:
         anatomy_header = (
-            f"💰 <b>[왜 평가자산이 {m_sign}{mark_roi:.1f}%인가? (재고해부)]</b>"
+            f"💰 <b>[실제 주식 평가 및 자산 해부 (주식 {ur_sign}{ur_pct:.2f}%)]</b>"
         )
-        anatomy_tip_1 = "💡 현재 마이너스는 보유주식의 일시 평가감이며"
+        anatomy_tip_1 = "💡 현물 ETF라 강제청산이 없으며(일시 평가감),"
+    else:
+        anatomy_header = "💰 <b>[현재 자산 및 재고 평가 해부]</b>"
+        anatomy_tip_1 = "💡 확정 원리금에 보유주식 평가가 반영된 실자산이며"
+
+    if use_ext_grad_sync:
+        grad_sync_line = (
+            f"🎓 전량졸업 예정: <b>${g_ext_eq:,.2f}</b> "
+            f"({ge_sign}{g_ext_roi:.2f}%·장외+4% / T-1h+1% ${g_rth_eq:,.0f})"
+        )
         anatomy_tip_2 = (
-            f"   반등 졸업시 <b>${proj_grad_eq:,.0f}({pg_sign}{proj_grad_roi:.2f}%)</b>로 수익 확정!"
+            f"   장외+4% 졸업시 총 <b>${g_ext_eq:,.0f}</b>(시드기준 <b>${ext_grad_sync_eq:,.0f}</b>·{egs_sign}{ext_grad_sync_roi:.2f}%) 확정!"
+            if ext_prin_u >= 1.0
+            else f"   장외+4% 졸업시 <b>${ext_grad_sync_eq:,.0f}({egs_sign}{ext_grad_sync_roi:.2f}%)</b> / T-1h+1%시 <b>${proj_grad_eq:,.0f}</b> 확정!"
         )
     else:
-        anatomy_header = "💰 <b>[현재 자산 및 재고 평가 3단 해부]</b>"
-        anatomy_tip_1 = "💡 확정 원리금에 보유주식 수익이 더해진 상태이며"
-        anatomy_tip_2 = (
-            f"   전량 졸업시 <b>${proj_grad_eq:,.0f}({pg_sign}{proj_grad_roi:.2f}%)</b>로 수익 확정!"
+        grad_sync_line = (
+            f"🎓 전량졸업 예정: <b>${g_rth_eq:,.2f}</b> "
+            f"({gr_sign}{g_rth_roi:.2f}% 확정예정!)"
         )
+        anatomy_tip_2 = (
+            f"   전량 졸업시 총 <b>${g_rth_eq:,.0f}</b>(시드기준 <b>${proj_grad_eq:,.0f}</b>·{pg_sign}{proj_grad_roi:.2f}%) 확정!"
+            if ext_prin_u >= 1.0
+            else f"   {'반등' if em_roi < 0.0 else '전량'} 졸업시 <b>${proj_grad_eq:,.0f}({pg_sign}{proj_grad_roi:.2f}%)</b>로 수익 확정!"
+        )
+
+    if total_sh_sync > 0:
+        stock_cost_line = (
+            f"▫️ 주식 매수원금: <b>${actual_inv_u:,.2f}</b> "
+            f"(평단 ${avg_p_u:.2f} · {total_sh_sync}주)"
+        )
+        stock_eval_line = (
+            f"▫️ 실제 주식평가: <b>${stock_eval_u:,.2f}</b> "
+            f"(<b>{ur_sign}{ur_pct:.2f}%</b> · {u_sign}${abs(unreal_pnl):,.2f})"
+        )
+    else:
+        stock_cost_line = "▫️ 주식 매수원금: <b>$0.00</b> (현재 0주 관망)"
+        stock_eval_line = "▫️ 실제 주식평가: <b>$0.00</b> (0.00% · 평가손익 $0.00)"
+
+    principal_line = (
+        f"▫️ 총투입 원리금: <b>${bot_basis_u:,.2f}</b> "
+        f"(시드+수혈 ${eff_prin_u:,.0f} + 확정익)"
+        if ext_prin_u >= 1.0
+        else f"▫️ 확정 원리금계: <b>${real_eq:,.2f}</b> (시드 + 전체누적익)"
+    )
+    mark_eval_line = (
+        f"▫️ 현재 실평가액: <b>${actual_mark_u:,.2f}</b> "
+        f"(<b>{em_sign}{em_roi:.2f}%</b> · 계좌총액 ${acct_tot_u:,.2f})"
+        if unalloc_dep_usd >= 0.01
+        else f"▫️ 현재 실평가액: <b>${actual_mark_u:,.2f}</b> "
+        f"(<b>{em_sign}{em_roi:.2f}%</b> · 수혈포함 실자산)"
+    )
+
+    main_eval_u = round(float(held_sh) * lp, 4) if (held_sh > 0 and lp > 0.0) else 0.0
+    sub_eval_u = round(float(sub_sh) * lp, 4) if (sub_sh > 0 and lp > 0.0) else 0.0
+    main_grid_row = (
+        f"▫️ 🟦본그리드: 원금 <b>${inv_main:,.0f}</b> ➔ 평가 <b>${main_eval_u:,.0f}</b> ({held_tiers}개층 {held_sh}주)"
+        if held_sh > 0
+        else f"▫️ 🟦본그리드: <b>${inv_main:,.0f}</b> ({main_alloc_pct:.0f}% · {held_tiers}개층 {held_sh}주)"
+    )
 
     cash_row_label = "SOXL가용현금" if is_barbell else "가용현금"
 
@@ -1329,11 +1749,11 @@ def build_sync_instruction_message(
         "──────────────",
         "📊 <b>[시드 배분 및 층별 자산 시각화]</b>",
         f"{gauge_bar} (주식 {stock_alloc_pct:.0f}% : 현금 {cash_alloc_pct:.0f}%)",
-        f"▫️ 🟦본그리드: <b>${inv_main:,.0f}</b> ({main_alloc_pct:.0f}% · {held_tiers}개층 {held_sh}주)",
+        main_grid_row,
     ]
     if sub_sh > 0:
         lines.append(
-            f"▫️ 🟨기보유서브: <b>${inv_sub:,.0f}</b> ({sub_alloc_pct:.0f}% · {sub_tiers}개층 {sub_sh}주)"
+            f"▫️ 🟨기보유서브: 원금 <b>${inv_sub:,.0f}</b> ➔ 평가 <b>${sub_eval_u:,.0f}</b> ({sub_tiers}개층 {sub_sh}주)"
         )
     lines.extend(
         [
@@ -1368,10 +1788,11 @@ def build_sync_instruction_message(
         [
             "──────────────",
             anatomy_header,
-            f"▫️ 확정 원리금계: <b>${real_eq:,.2f}</b> (시드 + 전체누적익)",
-            f"▫️ 일시 재고평가: <b>{u_sign}${abs(unreal_pnl):,.2f}</b> (보유주식 일시평가)",
-            f"▫️ 현재 평가자산: <b>${mark_eq:,.2f}</b> ({m_sign}{mark_roi:.2f}% · 재고반영)",
-            f"🎓 전량졸업 예정: <b>${proj_grad_eq:,.2f}</b> ({pg_sign}{proj_grad_roi:.2f}% 확정예정!)",
+            stock_cost_line,
+            stock_eval_line,
+            principal_line,
+            mark_eval_line,
+            grad_sync_line,
             anatomy_tip_1,
             anatomy_tip_2,
             "──────────────",
@@ -1433,7 +1854,13 @@ def build_settlement_control_message(
 
     # MODIFIED [Case 113]: 전술 제어반 구 눌림목·1주마중물·서브그리드 잔재 전수 소각 및 T4 정량 일원화
     power_str = "🟢 가동 중 (ON)" if is_active else "🔴 일시정지 (OFF)"
-    if is_barbell:
+    # MODIFIED [Case 114]: 전술 제어반 바벨단리 / 바벨복리 표시 동기화
+    raw_pm_st = str(st.get("portion_mode") or "").upper().strip()
+    if raw_pm_st == "BARBELL_COMPOUND":
+        p_mode_str = "⚖️📈 바벨복리 (60/30/10 · 0주졸업 재투자)"
+    elif raw_pm_st == "BARBELL_SIMPLE":
+        p_mode_str = "⚖️💵 바벨단리 (60/30/10 · 수익금고 영구분리)"
+    elif is_barbell:
         p_mode_str = "⚖️ 바벨모드 (60/30/10 · 수익금고 격리)"
     elif is_simple:
         p_mode_str = "💵 스나이퍼 (단리 · 시드 10% 고정)"
@@ -1907,6 +2334,30 @@ class TelegramCommandController:
         self.context.candle_metrics_cache[TARGET_SYMBOL] = met
         if live_p <= 0.0:
             live_p = safe_float(met.get("live_price"), 0.0)
+        try:
+            if not is_live_assassin_standalone_active(self.context):
+                st_chk = self.context.ledger.get_state(TARGET_SYMBOL)
+                pm_chk = str(st_chk.get("portion_mode") or "").upper().strip()
+                v6_pend = st_chk.get("v6_pending_order")
+                if pm_chk in ("BARBELL_SIMPLE", "BARBELL_COMPOUND") and not (
+                    isinstance(v6_pend, dict)
+                    and str(v6_pend.get("order_id") or "").strip()
+                ):
+                    from soxl_v6_barbell_engine import (
+                        apply_v6_mirror_to_legacy_ledgers,
+                        ensure_v6_sma120_from_broker_1d,
+                        get_shared_pipios_v6_engine,
+                    )
+
+                    v6_e = get_shared_pipios_v6_engine(
+                        self.context, legacy_st=st_chk
+                    )
+                    await ensure_v6_sma120_from_broker_1d(self.context, v6_e)
+                    await apply_v6_mirror_to_legacy_ledgers(
+                        self.context, v6_e, save_v6_disk=False
+                    )
+        except Exception:
+            pass
         return live_p, met
 
     async def _render_and_send_avwap(
@@ -1978,6 +2429,18 @@ class TelegramCommandController:
             safety_buffer_pct=0.0
         )
         fx_rate = await self.context.api.get_usd_krw_rate()
+        # NEW [Case 114]: /sync 실행 시 레거시 화해 결과를 v6 엔진(eng.stack) 및 v6 원장에 즉시 역동기화
+        if not is_live_assassin_standalone_active(self.context):
+            try:
+                from soxl_v6_barbell_engine import sync_v6_engine_from_reconciled_ledgers
+
+                await sync_v6_engine_from_reconciled_ledgers(
+                    self.context,
+                    holdings_map=(holdings_map if fetch_ok else None),
+                    broker_bp_usd=bp_usd,
+                )
+            except Exception as v6_sync_exc:
+                logger.debug("v6 /sync 역동기화 스킵: %s", v6_sync_exc)
         st = self.context.ledger.get_state(TARGET_SYMBOL)
 
         if bool(st.get("waiting_reserve_deposit", False)):
@@ -2068,28 +2531,30 @@ class TelegramCommandController:
             reply_markup=kb,
         )
 
+    # [CASE114_TG_DUAL_BARBELL_UI]
     async def _toggle_portion_mode_command(
         self, chat_id: str, edit_msg_id: Optional[int] = None
     ) -> None:
-        """
-        3단 운용 모드 순환 실행기:
-        스나이퍼(복리 · COMP_08PCT) ➔ 스나이퍼(단리 · SIMPLE_08PCT) ➔ 바벨모드(BARBELL_60_30_10) ➔ 스나이퍼(복리)
-        """
-        st_cur = self.context.ledger.get_state(TARGET_SYMBOL)
-        next_m = next_cycled_portion_mode(st_cur.get("portion_mode"))
-        updated_st = await self.context.ledger.update_state(
-            TARGET_SYMBOL, portion_mode=next_m
+        # MODIFIED [Case 114]: 순수현금 영구 폐기 — 바벨(단리·금고분리)[기본] ⇄ 바벨(복리·재투자) 토글
+        # MODIFIED [Case 114]: 동적 폴더 격리 및 3중 원장 22개 미러링 키 일괄 동기화
+        from soxl_v6_barbell_engine import (
+            BARBELL_MODE_COMPOUND,
+            apply_v6_mirror_to_legacy_ledgers,
+            format_barbell_mode_ko,
+            get_shared_pipios_v6_engine,
         )
 
-        # 바벨 모드 진입 시 동기화 (단, 실전 암살자 단독 가동 중에는 복귀 첫 틱까지 유예)
-        if is_barbell_mode(next_m):
-            if is_live_assassin_standalone_active(self.context):
-                await ensure_barbell_ledger(self.context).update_state(
-                    is_initialized=False
-                )
-            else:
-                await initialize_or_sync_barbell_on_mode_enter(self.context)
-                updated_st = self.context.ledger.get_state(TARGET_SYMBOL)
+        st_cur = self.context.ledger.get_state(TARGET_SYMBOL)
+        bb_ledger = ensure_barbell_ledger(self.context)
+        bb_cur = bb_ledger.get_state() if hasattr(bb_ledger, 'get_state') else {}
+
+        v6_eng = get_shared_pipios_v6_engine(
+            self.context, legacy_st=st_cur, legacy_bb=bb_cur
+        )
+        next_m = v6_eng.toggle_barbell_mode(can_trade_sgov_now=False)
+        await apply_v6_mirror_to_legacy_ledgers(
+            self.context, v6_eng, save_v6_disk=True
+        )
 
         self.context.wakeup_event.set()
         if edit_msg_id is not None and edit_msg_id > 0:
@@ -2098,29 +2563,30 @@ class TelegramCommandController:
             )
             return
 
-        live_p, _ = await self._refresh_live_price_and_metrics()
-        summary = summarize_stratum_portfolio(updated_st, live_price=live_p)
-        # MODIFIED [Case 113]: /mode 순환 안내에서 1주 마중물 및 서브그리드 제거
-        if _is_barbell_portion_mode(updated_st):
-            m_lbl = "⚖️ 바벨모드 (60/30/10 · 수익금고 영구격리)"
-        elif _is_simple_portion_mode(updated_st):
-            m_lbl = "💵 스나이퍼 (단리 · 시드 10% 고정)"
+        mode_ko = format_barbell_mode_ko(next_m)
+        if next_m == BARBELL_MODE_COMPOUND:
+            mode_badge = f'⚖️📈 {mode_ko} (0주 졸업 시 60:30:10 복리 증액 · 기격리 금고 보존)'
         else:
-            m_lbl = "📈 스나이퍼 (복리 · 코어자산 8% 증액)"
+            mode_badge = f'⚖️💵 {mode_ko} [기본값] (0주 졸업 시 원금 초과수익 금고 영구 분리)'
 
-        next_bud = safe_float(summary.get("next_portion_budget"), 800.0)
-        p_mode_pct_lbl = _format_mode_portion_pct_tag(
-            updated_st.get("portion_mode"), full_barbell_note=True
+        sma_v = v6_eng.get_current_sma120()
+        sma_txt = f'${sma_v:,.2f}' if sma_v is not None else '부트스트랩 대기'
+        hold_note = (
+            f'보유 중({len(v6_eng.stack)}/7층) — 현 사이클 타격액 고정 유지 후 0주 졸업 시 발효'
+            if len(v6_eng.stack) > 0
+            else '0주 대기 중 — 즉시 발효 완료'
         )
+
         await self.send_message(
             chat_id=chat_id,
             text=(
-                "🔄 <b>[3단 운용 정량모드 순환 완료]</b>\n"
-                f"▫️ 현재 모드: <b>{m_lbl}</b>\n"
-                "▫️ 타점 방어: <b>±1.00% 데드존</b> · 공석 <b>-1.00%</b> 눌림통일 · 15시 0주차단\n"
-                f"▫️ 출구 엔진 [{escape_html(str(summary.get('rebound_spec_id') or 'T4-C08'))}]: "
-                f"<b>{escape_html(str(summary.get('rebound_policy_badge') or ''))}</b>\n"
-                f"▫️ 1회 정량({p_mode_pct_lbl}): <b>${next_bud:,.2f}</b> ({_format_case67_quota_badge(summary)})"
+                '🔄 <b>[Case 114 바벨 전용 2모드 토글 완료]</b>\n'
+                f'▫️ 현재 모드: <b>{escape_html(mode_badge)}</b>\n'
+                f'▫️ 기준 원금: <b>${v6_eng.user_seed:,.2f}</b> | 운용 시드: <b>${v6_eng.active_seed:,.2f}</b>\n'
+                f'▫️ 1회 타격액(코어 19% = 시드 11.4%): <b>${v6_eng.tranche_stock:,.2f}</b>\n'
+                f'▫️ 분리 수익금고(침범불가): <b>${v6_eng.separated_profit_cash:,.2f}</b>\n'
+                f'▫️ 전략 엔진: <b>T-1h(14:59) +1.0% · 장외 +4.0% 스윕 · SMA120({sma_txt}) 진공스위치(무매매 {v6_eng.consecutive_no_trade_days}일)</b>\n'
+                f'▫️ 적용 상태: <b>{escape_html(hold_note)}</b>'
             ),
             reply_markup=_build_main_reply_keyboard(),
         )
@@ -2211,9 +2677,18 @@ class TelegramCommandController:
         mark_reserve_deposit_check_shield(
             self.context, TARGET_SYMBOL, clear_shield=True
         )
+        # MODIFIED [Case 114]: 기준시드 변경 시 active_seed_usd 및 v6 원장 동기화
+        st_pre_seed = self.context.ledger.get_state(TARGET_SYMBOL)
+        pm_seed = str(st_pre_seed.get("portion_mode") or "").upper().strip()
+        next_active_seed = (
+            max(round(val, 4), safe_float(st_pre_seed.get("active_seed_usd"), val))
+            if pm_seed == "BARBELL_COMPOUND"
+            else round(val, 4)
+        )
         updated_st = await self.context.ledger.update_state(
             TARGET_SYMBOL,
             initial_seed_usd=round(val, 4),
+            active_seed_usd=next_active_seed,
             seed_explicitly_set_100=bool(abs(val - 100.0) < 1e-6),
             waiting_reserve_deposit=False,
             waiting_reserve_deposit_alert_sent=False,
@@ -2227,23 +2702,16 @@ class TelegramCommandController:
             pass
 
         try:
-            if _is_barbell_portion_mode(
-                updated_st
-            ) and not is_live_assassin_standalone_active(self.context):
-                await initialize_or_sync_barbell_on_mode_enter(
-                    self.context, new_seed_usd=round(val, 4)
-                )
+            if not is_live_assassin_standalone_active(self.context):
+                from soxl_v6_barbell_engine import sync_v6_on_seed_change
+
+                await sync_v6_on_seed_change(self.context, round(val, 4))
                 updated_st = self.context.ledger.get_state(TARGET_SYMBOL)
             else:
                 b_led = ensure_barbell_ledger(self.context)
-                keep_init = (
-                    False
-                    if is_live_assassin_standalone_active(self.context)
-                    else bool(b_led.get_state().get("is_initialized", False))
-                )
                 await b_led.update_state(
                     initial_seed_usd=round(val, 4),
-                    is_initialized=keep_init,
+                    is_initialized=False,
                 )
         except Exception:
             pass
@@ -2364,6 +2832,14 @@ class TelegramCommandController:
         )
         try:
             await ensure_barbell_ledger(self.context).reset_vault_profit_only()
+        except Exception:
+            pass
+        # NEW [Case 114]: /reset_profit 실행 시 v6 분리 수익금고(separated_profit_cash) 동시 0점 초기화
+        try:
+            from soxl_v6_barbell_engine import reset_v6_profit_vault
+
+            await reset_v6_profit_vault(self.context)
+            st_reset = self.context.ledger.get_state(TARGET_SYMBOL)
         except Exception:
             pass
 
@@ -2631,12 +3107,7 @@ class TelegramCommandController:
             "🚀 시스템 업데이트",
             "🚀 업데이트",
         ):
-            # [USER 2026-11-25] 시스템 업데이트 버튼 삭제 - 자동업뎃 OFF + 23a16d5 롤백 유지용. 수동 업뎃 차단.
-            await self.send_message(
-                chat_id=chat_id,
-                text="🔒 <b>[시스템 업데이트 비활성화]</b>\n🔸 자동업뎃이 꺼져 있어 수동 업데이트는 막혀 있어.",
-                reply_markup=_build_main_reply_keyboard(),
-            )
+            await self._execute_manual_update_command(chat_id=chat_id)
             return
 
     async def _handle_callback_query(self, cb: Dict[str, Any]) -> None:
@@ -2701,6 +3172,15 @@ class TelegramCommandController:
                 await relock_stratum_on_bot_resume(
                     context=self.context, now_est=datetime.now(EST_TZ)
                 )
+                try:
+                    from soxl_v6_barbell_engine import sync_v6_engine_from_reconciled_ledgers
+
+                    await sync_v6_engine_from_reconciled_ledgers(
+                        self.context,
+                        holdings_map=getattr(self.context, "latest_holdings", None),
+                    )
+                except Exception:
+                    pass
             self.context.wakeup_event.set()
             await self._render_and_send_settlement(
                 chat_id=chat_id, edit_msg_id=msg_id
@@ -2911,3 +3391,187 @@ async def telegram_polling_loop(
 TelegramBotController = TelegramCommandController
 TelegramUiController = TelegramCommandController
 SniperTelegramController = TelegramCommandController
+
+# [CASE114_TG_PCT_TAG_HELPER]
+_orig_c113_fmt_pct_tag = _format_mode_portion_pct_tag
+def _format_mode_portion_pct_tag(portion_mode: Any, full_barbell_note: bool = False) -> str:
+    m_u = str(portion_mode or '').upper().strip()
+    if m_u == 'BARBELL_COMPOUND':
+        return '바벨복리 코어19%·시드11.4%' if full_barbell_note else '코어19%·11.4%'
+    if m_u in ('BARBELL_SIMPLE', 'BARBELL_60_30_10', 'BARBELL'):
+        return '바벨단리 코어19%·시드11.4%' if full_barbell_note else '코어19%·11.4%'
+    return _orig_c113_fmt_pct_tag(portion_mode, full_barbell_note=full_barbell_note)
+
+# [C114_TGU_V2]
+import copy as _c114_cp
+
+def _c114_patch_ui(ui_self, text, rm):
+    is_c = False
+    try:
+        from soxl_v6_barbell_engine import get_shared_pipios_v6_engine
+        st_c = ui_self.context.ledger.get_state(TARGET_SYMBOL)
+        is_c = (get_shared_pipios_v6_engine(ui_self.context, legacy_st=st_c).barbell_mode == "BARBELL_COMPOUND")
+    except Exception:
+        pass
+    bdg = "⚖️📈 바벨(복리·재투자 | 11.4%)" if is_c else "⚖️💵 바벨(단리·금고분리 | 11.4%)"
+    blb = "⚖️📈 현재:바벨(복리) ➔ 단리전환" if is_c else "⚖️💵 현재:바벨(단리) ➔ 복리전환"
+    if isinstance(text, str) and text:
+        for ot in ("⚖️ 바벨모드 (60/30/10 · 수익금고 영구격리)", "⚖️ 바벨모드 (60/30/10)", "⚖️ 바벨모드", "⚖️ 바벨 모드", "📈 스나이퍼 (복리 · 코어자산 8% 증액)", "💵 스나이퍼 (단리 · 시드 10% 고정)", "BARBELL_60_30_10"):
+            if ot in text:
+                text = text.replace(ot, bdg)
+    if isinstance(rm, dict) and "inline_keyboard" in rm:
+        rm = _c114_cp.deepcopy(rm)
+        for row in rm.get("inline_keyboard", []):
+            for b in (row if isinstance(row, list) else []):
+                if isinstance(b, dict) and "callback_data" in b:
+                    cb = str(b.get("callback_data") or "").lower().strip()
+                    if cb == "toggle_portion_mode":
+                        b["text"] = blb
+    return text, rm
+
+def _c114_install_ui():
+    cls_t = next((v for v in list(globals().values()) if isinstance(v, type) and hasattr(v, "_toggle_portion_mode_command")), None)
+    if cls_t is None:
+        return
+    for mn in ("send_message", "edit_message_text", "_edit_message_text", "send_or_edit_message"):
+        if hasattr(cls_t, mn) and not getattr(getattr(cls_t, mn), "_c114_w", False):
+            def _mk_w(fn):
+                async def _w(self, *a, **kw):
+                    if "text" in kw:
+                        kw["text"], rm_n = _c114_patch_ui(self, kw.get("text"), kw.get("reply_markup"))
+                        if "reply_markup" in kw:
+                            kw["reply_markup"] = rm_n
+                    elif len(a) >= 2 and isinstance(a[1], str):
+                        al = list(a)
+                        al[1], rm_n = _c114_patch_ui(self, al[1], kw.get("reply_markup"))
+                        if "reply_markup" in kw:
+                            kw["reply_markup"] = rm_n
+                        a = tuple(al)
+                    return await fn(self, *a, **kw)
+                _w._c114_w = True
+                return _w
+            setattr(cls_t, mn, _mk_w(getattr(cls_t, mn)))
+
+    # MODIFIED [Case 114]: 동적 폴더 격리 및 apply_v6_mirror_to_legacy_ledgers 원자적 3중 동기화
+    async def _c114_toggle_v2(self, chat_id: str, edit_msg_id=None) -> None:
+        from soxl_v6_barbell_engine import (
+            BARBELL_MODE_COMPOUND,
+            apply_v6_mirror_to_legacy_ledgers,
+            format_barbell_mode_ko,
+            get_shared_pipios_v6_engine,
+        )
+        st_c = self.context.ledger.get_state(TARGET_SYMBOL)
+        bb_l = ensure_barbell_ledger(self.context)
+        bb_c = bb_l.get_state() if hasattr(bb_l, "get_state") else {}
+        eng = get_shared_pipios_v6_engine(self.context, legacy_st=st_c, legacy_bb=bb_c)
+        nxt = eng.toggle_barbell_mode(can_trade_sgov_now=False)
+        await apply_v6_mirror_to_legacy_ledgers(
+            self.context, eng, save_v6_disk=True
+        )
+        self.context.wakeup_event.set()
+        if edit_msg_id is not None and int(edit_msg_id) > 0:
+            try:
+                await self._render_and_send_settlement(chat_id=chat_id, edit_msg_id=edit_msg_id)
+            except Exception:
+                pass
+        m_ko = format_barbell_mode_ko(nxt)
+        desc = f"⚖️📈 {m_ko} (0주 졸업 시 60:30:10 복리 증액 · 기격리 금고 보존)" if nxt == BARBELL_MODE_COMPOUND else f"⚖️💵 {m_ko} [기본값] (0주 졸업 시 초과수익 금고 분리)"
+        sma_v = eng.get_current_sma120()
+        sma_t = f"${sma_v:,.2f}" if sma_v else "대기"
+        await self.send_message(
+            chat_id=chat_id,
+            text=(
+                "🔄 <b>[Case 114 바벨 전용 2모드 전환 완료]</b>\n"
+                f"▫️ 현재 모드: <b>{escape_html(desc)}</b>\n"
+                f"▫️ 원금: <b>${eng.user_seed:,.2f}</b> | 운용시드: <b>${eng.active_seed:,.2f}</b> | 1회타격(11.4%): <b>${eng.tranche_stock:,.2f}</b>\n"
+                f"▫️ 분리금고: <b>${eng.separated_profit_cash:,.2f}</b> | SMA120: <b>{sma_t}</b> (무매매 {eng.consecutive_no_trade_days}일)"
+            ),
+            reply_markup=_build_main_reply_keyboard(),
+        )
+    setattr(cls_t, "_toggle_portion_mode_command", _c114_toggle_v2)
+
+_c114_install_ui()
+
+# [C114_BIDIR_SYNC_V3]
+def next_cycled_portion_mode(m, *a, **kw):
+    u = str(m or "").upper().strip()
+    return "BARBELL_SIMPLE" if u == "BARBELL_COMPOUND" else "BARBELL_COMPOUND"
+
+_c114_old_patch_ui = globals().get("_c114_patch_ui")
+if callable(_c114_old_patch_ui):
+    def _c114_patch_ui(ui_self, text, rm):
+        try:
+            from soxl_v6_barbell_engine import get_shared_pipios_v6_engine, resolve_v6_ledger_path
+            st_c = ui_self.context.ledger.get_state(TARGET_SYMBOL)
+            eng = get_shared_pipios_v6_engine(ui_self.context, legacy_st=st_c)
+            sm = str(st_c.get("portion_mode") or "").upper().strip()
+            if sm in ("BARBELL_SIMPLE", "BARBELL_COMPOUND") and sm != eng.barbell_mode:
+                eng.set_barbell_mode(sm, can_trade_sgov_now=False)
+                eng.save_json_atomic(
+                    resolve_v6_ledger_path(ui_self.context),
+                    allowed_root=getattr(ui_self.context, "base_dir", None),
+                )
+        except Exception:
+            pass
+        return _c114_old_patch_ui(ui_self, text, rm)
+
+# [CASE114_EXACT_V4_FINAL]
+import copy as _v4_copy
+
+_c114_orig_kb = _build_settlement_inline_keyboard
+def _build_settlement_inline_keyboard(is_active: bool, *args, **kwargs):
+    kb = _c114_orig_kb(is_active, *args, **kwargs)
+    pm = kwargs.get("portion_mode") if "portion_mode" in kwargs else (args[0] if args else "")
+    is_c = (str(pm or "").upper().strip() == "BARBELL_COMPOUND")
+    lbl = "🔄 모드: ⚖️📈바벨(복리·재투자) ➔ 💵바벨(단리)" if is_c else "🔄 모드: ⚖️💵바벨(단리·금고분리) ➔ 📈바벨(복리)"
+    if isinstance(kb, dict) and "inline_keyboard" in kb:
+        kb = _v4_copy.deepcopy(kb)
+        for row in kb.get("inline_keyboard", []):
+            for b in (row if isinstance(row, list) else []):
+                if isinstance(b, dict) and b.get("callback_data") == "toggle_portion_mode":
+                    b["text"] = lbl
+    return kb
+
+_c114_orig_settle_msg = build_settlement_control_message
+def build_settlement_control_message(st, live_price: float = 0.0, now_est=None, context=None) -> str:
+    msg = _c114_orig_settle_msg(st, live_price=live_price, now_est=now_est, context=context)
+    try:
+        from soxl_v6_barbell_engine import get_shared_pipios_v6_engine
+        eng = get_shared_pipios_v6_engine(context, legacy_st=st)
+        is_c = (eng.barbell_mode == "BARBELL_COMPOUND")
+        m_str = "⚖️📈 바벨(복리 · 0주 졸업 시 60:30:10 재투자)" if is_c else "⚖️💵 바벨(단리 · 수익금고 영구분리) [기본]"
+        sma_v = eng.get_current_sma120()
+        sma_s = f"${sma_v:,.2f}" if sma_v else "대기"
+        dt_st_v6 = now_est.astimezone(EST_TZ) if now_est else datetime.now(EST_TZ)
+        v6_s_st = resolve_case114_v6_session_info(dt_st_v6)
+        t1h_lbl_st = "11:59·조기폐장" if bool(v6_s_st.get("is_early_close")) else "14:59"
+        v6_spec = (
+            f"2️⃣ 운용 정량모드: <b>{m_str}</b> (<code>/mode</code>)\n"
+            f"   ▫️ 타점/출구 [v6.0]: <b>T-1h({t1h_lbl_st}) +1.0% · 장외 +4.0% 스윕 · L2+L7 병합</b>\n"
+            f"   ▫️ 진공탈출 스위치: <b>COND_SMA120({sma_s}) · 무매매 {eng.consecutive_no_trade_days}/5일</b>\n"
+            f"   ▫️ 차기 T-1h 검문: <b>{escape_html(str(v6_s_st.get('next_t1h_str') or '14:59 EST'))}</b>"
+        )
+        out_lines = []
+        skip_sub = False
+        for ln in msg.splitlines():
+            if ln.startswith("2️⃣ 운용 정량모드:"):
+                out_lines.append(v6_spec)
+                skip_sub = True
+                continue
+            if skip_sub and (ln.strip().startswith("▫️ 타점 방어:") or ln.strip().startswith("▫️ 출구 엔진")):
+                continue
+            skip_sub = False
+            out_lines.append(ln)
+        return "\n".join(out_lines)
+    except Exception:
+        return msg
+
+if "TelegramCommandController" in globals():
+    _cls_v4 = TelegramCommandController
+    if hasattr(_cls_v4, "edit_or_send_message") and not getattr(_cls_v4.edit_or_send_message, "_c114_v4", False):
+        _orig_eos = _cls_v4.edit_or_send_message
+        async def _wrapped_eos(self, chat_id: str, message_id, text: str, reply_markup=None):
+            t_n, rm_n = _c114_patch_ui(self, text, reply_markup) if "_c114_patch_ui" in globals() else (text, reply_markup)
+            return await _orig_eos(self, chat_id=chat_id, message_id=message_id, text=t_n, reply_markup=rm_n)
+        _wrapped_eos._c114_v4 = True
+        _cls_v4.edit_or_send_message = _wrapped_eos
