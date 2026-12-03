@@ -1,5 +1,10 @@
 # 10번 빗썸 A2 켈트너 변경 기록
 
+## v1.0.6 · 2026-12-03 14:52 (KST)
+- 파일: bithumb_api.py, bot.py, order_machine.py
+- 내용: 10번 빗썸 A2 켈트너: ETH 청산 복구 v3.2 1단계 — ETH 주문 경로 v2 이동 (vNEXT)
+- 브랜치: staging
+
 ## v1.0.5 · 2026-12-03 10:04 (KST)
 - 파일: a2_panel.py, bootstrap_rest.py, bot.py, order_machine.py, reconcile.py, shared_krw.py
 - 내용: 10번 빗썸 A2 켈트너: ETH 추가 — 한 프로세스에서 BTC·ETH 두 코인 (vNEXT)
