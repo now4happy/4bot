@@ -177,7 +177,7 @@ class Recovery:
     def book(self, order):
         """Idempotent: book the executed part of one exchange order.
 
-        vNEXT: funds and fee are also booked when the executed quantity is
+        v1.0.8: funds and fee are also booked when the executed quantity is
         unchanged. An exchange can report the same fill first and the
         money figures later (a correction). The quantity never moves
         backward, and a non-finite or negative figure is ignored (the

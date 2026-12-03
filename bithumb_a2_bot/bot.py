@@ -285,7 +285,7 @@ def _order_fee_metrics(order):
         return 0.0, 0.0, True
     if order.get('state') not in TERMINAL_STATES:
         return 0.0, 0.0, True
-    # vNEXT: funds and fee must be finite. NaN or infinity, and a negative
+    # v1.0.8: funds and fee must be finite. NaN or infinity, and a negative
     # funds value, are invalid (never silently treated as a clean fill).
     try:
         funds = finite(order.get('filled_funds') or 0.0, 'filled_funds')
@@ -395,7 +395,7 @@ def check_clean_start(accounts, live_capital):
               'krw_excess': 0.0, 'krw_diff': None}
     if not accounts:
         return False, 'accounts_unavailable', detail
-    # vNEXT: the live capital itself must be a finite positive number.
+    # v1.0.8: the live capital itself must be a finite positive number.
     try:
         live_cap = finite(live_capital, 'live_capital', minimum=0.0)
     except NumericError:
@@ -1502,7 +1502,7 @@ class Bot:
                 ok, expected_cash, expected_qty = self._execute_live_fill(
                     fill, expected_cash, expected_qty)
             except Exception as exc:
-                # vNEXT (item 5): the old loop let this propagate and the
+                # v1.0.8 (item 5): the old loop let this propagate and the
                 # rest of the batch was lost (the engine had already moved
                 # on). Keep going, and flag the fill for a person: it may
                 # have reached the exchange, so it is never replayed.
@@ -1518,7 +1518,7 @@ class Bot:
             try:
                 self._resolve_pending()  # 6, 7: every poll, before new minutes
             except Exception as exc:
-                # vNEXT (item 5): an exception in the recovery step used to
+                # v1.0.8 (item 5): an exception in the recovery step used to
                 # end the whole poll, so the minute loop, the signal and the
                 # stop monitor stopped with it. The poll now goes on; the
                 # manual flag blocks new entries until a person looks.
@@ -1590,7 +1590,7 @@ class Bot:
 
 def _holding_split(accounts, coin):
     """(available, locked) of one currency; a missing entry is zero.
-    vNEXT: a bad entry raises NumericError (a ValueError), never 0."""
+    v1.0.8: a bad entry raises NumericError (a ValueError), never 0."""
     avail = locked = 0.0
     for acc in accounts or []:
         if isinstance(acc, dict) and acc.get('currency') == coin:
@@ -1858,7 +1858,7 @@ def start_btc_live(bot, cfg, args, shared):
             try:
                 balance, lock = account_amounts(acc)
             except NumericError:
-                # vNEXT: an unreadable entry must not be skipped (that
+                # v1.0.8: an unreadable entry must not be skipped (that
                 # could hide a holding). Refuse the start like a dirty one.
                 bot._alert('clean_start_blocked',
                            'clean start blocked: accounts unreadable')
@@ -2018,7 +2018,7 @@ def start_eth_live(eth, btc, http_get=None, sleep=None):
             return
 
     def gates():
-        """vNEXT (item 1): every BTC uncertainty blocks the allocation, not
+        """v1.0.8 (item 1): every BTC uncertainty blocks the allocation, not
         only confirmed holdings. Returns a snapshot of the pool and the
         account; the caller compares two snapshots taken around the
         bootstrap, so any change in between refuses the allocation."""

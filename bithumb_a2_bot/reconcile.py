@@ -43,7 +43,7 @@ def _account_total(accounts, currency):
 
     A currency with no entry means zero -- Bithumb omits zero-balance
     currencies from /v1/accounts -- so a missing entry returns 0.0.
-    vNEXT: an entry for this currency whose balance or locked value is
+    v1.0.8: an entry for this currency whose balance or locked value is
     NaN, infinite, negative or missing returns None (fail closed).
     """
     total = 0.0
@@ -72,7 +72,7 @@ def qty_tolerance_for(coin, qty):
 
 def reconcile(local_cash, local_qty, exchange_accounts,
               krw_tolerance=None, qty_tolerance=None, krw_excess=0.0, coin='BTC'):
-    """vNEXT: every input is checked as a finite number first. A NaN or
+    """v1.0.8: every input is checked as a finite number first. A NaN or
     infinite local value, tolerance, excess or exchange total makes the
     result (False, detail) with reason 'inputs_invalid' or
     'accounts_unparseable'. The old checks compared with `>`, which is

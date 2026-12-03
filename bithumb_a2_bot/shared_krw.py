@@ -47,7 +47,7 @@ class SharedKrw:
         try:
             with open(self.path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-            # vNEXT: every amount must be a finite number. NaN passes the
+            # v1.0.8: every amount must be a finite number. NaN passes the
             # `pool < amount` check (always False), so it is rejected here.
             finite(data['pool'], 'pool')
             finite(data['amount'], 'amount', minimum=0.0)

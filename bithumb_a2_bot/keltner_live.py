@@ -211,7 +211,7 @@ class KeltnerEngine:
 
     @classmethod
     def from_state(cls, s):
-        # vNEXT: money and quantity fields must be finite. A NaN cash or
+        # v1.0.8: money and quantity fields must be finite. A NaN cash or
         # krw_excess would make later comparisons pass silently, so the
         # state counts as corrupt (callers refuse or halt, never trade).
         for key in ('capital', 'cash', 'qty', 'fee_total', 'slip_total'):

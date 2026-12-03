@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Input validation for money, quantity and config numbers (vNEXT item 2).
+"""Input validation for money, quantity and config numbers (v1.0.8 item 2).
 
 Every number that decides a trade or a balance check passes through here
 before it is used. NaN, +/-infinity, negative values where the domain
