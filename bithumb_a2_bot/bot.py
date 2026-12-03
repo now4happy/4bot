@@ -357,7 +357,8 @@ class Bot:
                     os.path.abspath(state_dir)), ks_file)
             self.kill_switch = KillSwitch(ks_file)
             self.machine = OrderMachine(self.api, alert=self._alert,
-                                        coin=coin)
+                                        coin=coin,
+                                        balance_fn=self._balance_totals)
             self._load_orders()
 
     # -- live helpers --------------------------------------------------
@@ -367,8 +368,9 @@ class Bot:
         try:
             with open(self._orders_path, 'r', encoding='utf-8') as f:
                 saved = json.load(f)
-            self.machine = OrderMachine.restore(self.api, self._alert,
-                                                saved, coin=self.coin)
+            self.machine = OrderMachine.restore(
+                self.api, self._alert, saved, coin=self.coin,
+                balance_fn=self._balance_totals)
         except Exception:
             pass
 
@@ -400,6 +402,25 @@ class Bot:
             return self.api.get_accounts()
         except Exception:
             return []
+
+    def _balance_totals(self):
+        """Per-currency balance + locked, or None when unreadable.
+        Used by the order machine's absence window (design 7.2)."""
+        accounts = self._exchange_accounts()
+        if not accounts:
+            return None
+        totals = {}
+        try:
+            for acc in accounts:
+                if not isinstance(acc, dict) or 'currency' not in acc:
+                    continue
+                totals[acc['currency']] = (
+                    totals.get(acc['currency'], 0.0)
+                    + float(acc.get('balance') or 0.0)
+                    + float(acc.get('locked') or 0.0))
+        except (TypeError, ValueError):
+            return None
+        return totals
 
     def _reconcile_now(self, local_cash, local_qty):
         """One balance reconciliation. Returns (ok, detail).
@@ -855,6 +876,13 @@ class Bot:
         if order['state'] == 'FAILED':
             self._halt_live('order_failed', 'order_failed',
                             'live order failed')
+            return False, expected_cash, expected_qty
+        if order['state'] == 'NOT_FOUND':
+            # Confirmed absent (design 7.2, decision 1): no automatic
+            # rollback. Halt and leave the check to a person.
+            self._halt_live('order_not_found', 'order_unknown',
+                            'order confirmed absent at exchange; no fill; '
+                            'manual check, no auto rollback')
             return False, expected_cash, expected_qty
         if order['state'] in ('SUBMITTED', 'PARTIAL'):
             # Still open after one lookup: leave it open; the next poll

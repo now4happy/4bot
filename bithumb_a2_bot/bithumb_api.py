@@ -63,6 +63,7 @@ except ImportError:  # pragma: no cover - replay_log ships with a2_live
     RL = None
 
 API_BASE = 'https://api.bithumb.com'
+CLIENT_ORDER_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,36}$')
 
 _SECRET_PATTERNS = [
     re.compile(r'(?i)bearer\s+[A-Za-z0-9._~+/=-]+'),
@@ -239,6 +240,72 @@ class BithumbApi:
                            reason='no_response_maybe_filled')
                 except Exception:
                     pass
+            return False, _safe_text(exc)
+
+    def place_order_v2(self, coin, side, price_or_vol, ord_type, client_order_id):
+        """ETH only (design 0.2): POST /v2/orders with client_order_id.
+
+        Body fields per the official single-order reference: market,
+        side (bid/ask), order_type (limit/price/market/best), price or
+        volume (strings), client_order_id (1-36 chars, [A-Za-z0-9_-]).
+        Same contract as place_order: (ok, result); ok only on HTTP
+        200/201. A transport failure returns (False, str) -- the order
+        MAY have filled. An invalid client_order_id is refused locally
+        as an error dict, so nothing is sent (FAILED, not UNKNOWN).
+        """
+        if not CLIENT_ORDER_ID_RE.match(client_order_id or ''):
+            return False, {'error': {'name': 'invalid_client_order_id',
+                                     'message': 'local validation'}}
+        t0 = time.time()
+        try:
+            body = {'market': 'KRW-' + coin, 'side': side,
+                    'order_type': ord_type,
+                    'client_order_id': client_order_id}
+            if ord_type == 'price':
+                body['price'] = str(int(price_or_vol))
+            else:
+                body['volume'] = str(price_or_vol)
+            status, parsed = self._call('POST', '/v2/orders',
+                                        query_params=body, body=body)
+            ok = status in (200, 201)
+            if RL is not None:
+                try:
+                    bid = parsed.get('order_id') if isinstance(parsed, dict) else None
+                    RL.ev('external_call', 'order_submit',
+                          'ok' if ok else 'failed',
+                          None if ok else 'bithumb_http_%s' % status,
+                          actor='scheduler', level='INFO' if ok else 'ERROR',
+                          chain='ord2-' + client_order_id[:8], side=side,
+                          coin_ref=RL.ref(coin), broker_ref=RL.ref(bid),
+                          broker_id_found=bool(bid), api='v2',
+                          ms=int((time.time() - t0) * 1000))
+                except Exception:
+                    pass
+            return ok, parsed
+        except Exception as exc:  # no response: may have filled
+            if RL is not None:
+                try:
+                    RL.err('bithumb_order_v2', exc,
+                           reason='no_response_maybe_filled')
+                except Exception:
+                    pass
+            return False, _safe_text(exc)
+
+    def get_order_by_client_id(self, client_order_id):
+        """GET /v1/order?client_order_id=<id> (design 7.1 step a).
+
+        The official reference accepts uuid or client_order_id. Returns
+        (ok, parsed). A missing order is a 404 with error name
+        order_not_found (official error page). UNVERIFIED: whether a
+        v2-created order is found through this v1 lookup (design 12.3).
+        """
+        try:
+            params = {'client_order_id': client_order_id}
+            query = '?' + urlencode(params)
+            status, parsed = self._call('GET', '/v1/order' + query,
+                                        query_params=params)
+            return status in (200, 201), parsed
+        except Exception as exc:
             return False, _safe_text(exc)
 
     def get_accounts(self):

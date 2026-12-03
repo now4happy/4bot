@@ -6,8 +6,8 @@
 - 브랜치: staging
 
 ## vNEXT · 2026-12-03 (KST)
-- 파일: bot.py, reconcile.py, a2_panel.py, bootstrap_rest.py, order_machine.py, shared_krw.py
-- 내용: 10번 빗썸 A2 켈트너: ETH 추가 — 한 프로세스에서 BTC·ETH 두 코인, 메뉴만 코인별로 나눔, ETH 실전 스위치 기본 OFF, 수량 허용오차 ETH 상대값 max(1e-6, 0.1%)
+- 파일: bithumb_api.py, order_machine.py, bot.py
+- 내용: ETH 청산 복구 v3.2 1단계 — ETH 주문 경로를 POST /v2/orders로 이동 (client_order_id 조회, 없음 3폴링 확정, 확정 시 halt·수동 확인, 자동 롤백 없음), BTC 주문 경로는 v1 그대로, ETH 실전 스위치 기본 OFF 유지
 - 브랜치: staging
 
 ## v1.0.4 · 2026-12-02 16:51 (KST)

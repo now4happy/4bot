@@ -41,7 +41,12 @@ except ImportError:  # pragma: no cover
     RL = None
 
 OPEN_STATES = ('CREATED', 'SUBMITTED', 'PARTIAL', 'UNKNOWN')
-TERMINAL_STATES = ('FILLED', 'CANCELLED', 'FAILED')
+# NOT_FOUND: confirmed absent at the exchange (design 7.2) -- no fill.
+TERMINAL_STATES = ('FILLED', 'CANCELLED', 'FAILED', 'NOT_FOUND')
+# Design 7.2: an explicit "order not found" answer must be seen this
+# many polls in a row, with the exchange balance unchanged, before the
+# order is treated as never having reached the exchange.
+ABSENT_CONFIRM_POLLS = 3
 
 
 def _now_iso():
@@ -51,14 +56,22 @@ def _now_iso():
 class OrderMachine:
     """One open order per (kind, position_id); no automatic retries."""
 
-    def __init__(self, api, alert=None, coin='BTC'):
+    def __init__(self, api, alert=None, coin='BTC', balance_fn=None):
         # api: object with place_order(coin, side, qty_or_total, ord_type)
-        # and get_order(uuid) -> (ok, result). alert: callable(kind, detail)
-        # or None (alerts are then only recorded via RL).
+        # and get_order(uuid) -> (ok, result). ETH (design 0.2) also needs
+        # place_order_v2(...) and get_order_by_client_id(). alert:
+        # callable(kind, detail) or None. balance_fn: () -> dict of
+        # currency totals, or None when unavailable (design 7.2).
         self.api = api
         self.alert = alert
         self.coin = coin
+        self.balance_fn = balance_fn
         self.orders = {}  # local_id -> record dict
+
+    @property
+    def v2(self):
+        """ETH orders use POST /v2/orders (design 0.2). BTC stays on v1."""
+        return self.coin == 'ETH'
 
     # -- helpers -------------------------------------------------------
     def _alert(self, kind, detail):
@@ -128,12 +141,18 @@ class OrderMachine:
             'avg_price': None, 'fee_paid': 0.0,
             'created_at': _now_iso(), 'updated_at': _now_iso(),
             'attempts': 1, 'last_error': None, 'position_id': position_id,
+            'absent_polls': 0, 'absent_balance': None, 'lookup_errors': 0,
         }
         self.orders[order['local_id']] = order
         ord_type = 'price' if (side == 'bid' and kind == 'entry') else 'market'
         try:
-            ok, result = self.api.place_order(self.coin, side, qty_or_total,
-                                              ord_type)
+            if self.v2:
+                # local_id doubles as client_order_id (design 0.1).
+                ok, result = self.api.place_order_v2(
+                    self.coin, side, qty_or_total, ord_type, order['local_id'])
+            else:
+                ok, result = self.api.place_order(self.coin, side,
+                                                  qty_or_total, ord_type)
         except Exception as exc:
             order['state'] = 'UNKNOWN'
             order['last_error'] = str(exc)[:300]
@@ -153,6 +172,15 @@ class OrderMachine:
             self._alert('order_unknown',
                         'order no response, may have filled; no reorder')
             return order, 'no_response_maybe_filled'
+        if not ok and self.v2 and 'duplicate' in str(result).lower():
+            # Design 7.5/0.2: a duplicate client_order_id is not a clean
+            # rejection. Treat as UNKNOWN and resolve by lookup.
+            order['state'] = 'UNKNOWN'
+            order['last_error'] = 'duplicate_client_order_id'
+            order['updated_at'] = _now_iso()
+            self._log('order_submit', order, 'failed', 'duplicate_client_id')
+            self._alert('order_unknown', 'duplicate client order id; no reorder')
+            return order, 'duplicate_client_order_id'
         if not ok:
             order['state'] = 'FAILED'
             order['last_error'] = str(result)[:300]
@@ -160,7 +188,22 @@ class OrderMachine:
             self._log('order_submit', order, 'failed', 'order_rejected')
             self._alert('order_failed', 'order rejected by exchange')
             return order, 'order_rejected'
-        order['exchange_uuid'] = result.get('uuid') if isinstance(result, dict) else None
+        if self.v2:
+            order_id = result.get('order_id') if isinstance(result, dict) else None
+            if not order_id:
+                # Design 7.8: no id in the response -> UNKNOWN, resolve by
+                # client_order_id lookup. Never trust response fields
+                # that the docs do not show.
+                order['state'] = 'UNKNOWN'
+                order['last_error'] = 'no_order_id_in_response'
+                order['updated_at'] = _now_iso()
+                self._log('order_submit', order, 'failed', 'no_order_id')
+                self._alert('order_unknown', 'order id missing in response')
+                return order, 'no_order_id_in_response'
+            order['exchange_uuid'] = order_id
+        else:
+            order['exchange_uuid'] = (result.get('uuid')
+                                      if isinstance(result, dict) else None)
         order['state'] = 'SUBMITTED'
         order['updated_at'] = _now_iso()
         self._log('order_submit', order, 'ok', None)
@@ -175,6 +218,8 @@ class OrderMachine:
         """
         if order['state'] in TERMINAL_STATES:
             return order
+        if self.v2:
+            return self._poll_v2(order)
         exchange_uuid = order.get('exchange_uuid')
         if not exchange_uuid:
             order['state'] = 'UNKNOWN'
@@ -196,6 +241,100 @@ class OrderMachine:
             self._alert('order_unknown', 'order status lookup failed')
             return order
         self._apply_status(order, result)
+        return order
+
+    # -- v2 (ETH) lookup and absence confirmation (design 7.1, 7.2) ----
+    def _classify(self, call):
+        """Run one lookup. Returns ('found', dict) | ('absent', None) |
+        ('error', reason). Only an explicit order_not_found counts as
+        absent; a missing response is an error, never absence."""
+        try:
+            ok, result = call()
+        except Exception as exc:
+            return 'error', str(exc)[:200]
+        if ok and isinstance(result, dict):
+            return 'found', result
+        if (not ok and isinstance(result, dict)
+                and isinstance(result.get('error'), dict)
+                and str(result['error'].get('name', '')).lower()
+                == 'order_not_found'):
+            return 'absent', None
+        return 'error', str(result)[:200]
+
+    def _lookup_v2(self, order):
+        """7.1: a) client_order_id, b) order id. Found on any -> found.
+        Absent only when every lookup said absent; else error."""
+        kinds = []
+        kind, payload = self._classify(
+            lambda: self.api.get_order_by_client_id(order['local_id']))
+        if kind == 'found':
+            return kind, payload
+        kinds.append(kind)
+        if order.get('exchange_uuid'):
+            kind2, payload2 = self._classify(
+                lambda: self.api.get_order(order['exchange_uuid']))
+            if kind2 == 'found':
+                return kind2, payload2
+            kinds.append(kind2)
+        if all(k == 'absent' for k in kinds):
+            return 'absent', None
+        return 'error', 'lookup_failed'
+
+    def _balance_snapshot(self):
+        if self.balance_fn is None:
+            return None
+        try:
+            snap = self.balance_fn()
+        except Exception:
+            return None
+        return dict(snap) if isinstance(snap, dict) else None
+
+    def _poll_v2(self, order):
+        kind, payload = self._lookup_v2(order)
+        if kind == 'found':
+            order['absent_polls'] = 0
+            order['absent_balance'] = None
+            order['lookup_errors'] = 0
+            if not order.get('exchange_uuid') and payload.get('order_id'):
+                order['exchange_uuid'] = payload.get('order_id')
+            self._apply_status(order, payload)
+            return order
+        if kind == 'error':
+            order['lookup_errors'] += 1
+            order['absent_polls'] = 0
+            order['absent_balance'] = None
+            if order['state'] in ('CREATED', 'SUBMITTED', 'PARTIAL'):
+                order['state'] = 'UNKNOWN'
+            order['last_error'] = 'lookup_failed'
+            order['updated_at'] = _now_iso()
+            self._alert('order_unknown', 'order status lookup failed')
+            return order
+        # Explicit "not found": count it, with a balance window (7.2).
+        snap = self._balance_snapshot()
+        if snap is None:
+            order['absent_polls'] = 0
+            order['absent_balance'] = None
+        elif order['absent_polls'] and snap != order['absent_balance']:
+            # Balance moved during the window: a fill may be landing.
+            # Start the window over.
+            order['absent_polls'] = 0
+            order['absent_balance'] = None
+        if snap is not None:
+            if order['absent_polls'] == 0:
+                order['absent_balance'] = snap
+            order['absent_polls'] += 1
+        order['lookup_errors'] = 0
+        order['updated_at'] = _now_iso()
+        if (snap is not None
+                and order['absent_polls'] >= ABSENT_CONFIRM_POLLS):
+            order['state'] = 'NOT_FOUND'
+            order['last_error'] = 'absent_confirmed'
+            self._log('order_poll', order, 'failed', 'absent_confirmed')
+            self._alert('order_unknown',
+                        'order confirmed absent at exchange; no fill; '
+                        'manual check')
+        else:
+            order['last_error'] = 'absent_poll_%d' % order['absent_polls']
         return order
 
     def _apply_status(self, order, result):
@@ -265,8 +404,8 @@ class OrderMachine:
         return {'orders': [dict(o) for o in self.orders.values()]}
 
     @classmethod
-    def restore(cls, api, alert, saved, coin='BTC'):
-        obj = cls(api, alert, coin=coin)
+    def restore(cls, api, alert, saved, coin='BTC', balance_fn=None):
+        obj = cls(api, alert, coin=coin, balance_fn=balance_fn)
         if isinstance(saved, dict):
             for order in saved.get('orders', []):
                 if isinstance(order, dict) and order.get('local_id'):
