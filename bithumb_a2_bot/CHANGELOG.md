@@ -1,5 +1,10 @@
 # 10번 빗썸 A2 켈트너 변경 기록
 
+## v1.0.5 · 2026-12-03 10:04 (KST)
+- 파일: a2_panel.py, bootstrap_rest.py, bot.py, order_machine.py, reconcile.py, shared_krw.py
+- 내용: 10번 빗썸 A2 켈트너: ETH 추가 — 한 프로세스에서 BTC·ETH 두 코인 (vNEXT)
+- 브랜치: staging
+
 ## vNEXT · 2026-12-03 (KST)
 - 파일: bot.py, reconcile.py, a2_panel.py, bootstrap_rest.py, order_machine.py, shared_krw.py
 - 내용: 10번 빗썸 A2 켈트너: ETH 추가 — 한 프로세스에서 BTC·ETH 두 코인, 메뉴만 코인별로 나눔, ETH 실전 스위치 기본 OFF, 수량 허용오차 ETH 상대값 max(1e-6, 0.1%)
