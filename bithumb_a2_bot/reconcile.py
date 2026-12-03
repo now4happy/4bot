@@ -33,21 +33,28 @@ get_accounts() call).
 """
 
 
+import math
+
+from numeric_guard import NumericError, account_amounts, finite
+
+
 def _account_total(accounts, currency):
     """Total (balance + locked) for one currency, or None on bad data.
 
     A currency with no entry means zero -- Bithumb omits zero-balance
     currencies from /v1/accounts -- so a missing entry returns 0.0.
+    vNEXT: an entry for this currency whose balance or locked value is
+    NaN, infinite, negative or missing returns None (fail closed).
     """
     total = 0.0
     for acc in accounts or []:
         if not isinstance(acc, dict) or acc.get('currency') != currency:
             continue
         try:
-            total += float(acc.get('balance') or 0.0)
-            total += float(acc.get('locked') or 0.0)
-        except (TypeError, ValueError):
+            balance, locked = account_amounts(acc)
+        except NumericError:
             return None
+        total += balance + locked
     return total
 
 
@@ -65,25 +72,41 @@ def qty_tolerance_for(coin, qty):
 
 def reconcile(local_cash, local_qty, exchange_accounts,
               krw_tolerance=None, qty_tolerance=None, krw_excess=0.0, coin='BTC'):
-    local_cash = float(local_cash)
-    local_qty = float(local_qty)
-    krw_excess = float(krw_excess)
-    if krw_tolerance is None:
-        krw_tolerance = max(500.0, 0.005 * abs(local_cash))
-    krw_tolerance = float(krw_tolerance)
-    if qty_tolerance is None:
-        qty_tolerance = qty_tolerance_for(coin, local_qty)
-    qty_tolerance = float(qty_tolerance)
-    exchange_krw = _account_total(exchange_accounts, 'KRW')
-    exchange_qty = _account_total(exchange_accounts, coin)
+    """vNEXT: every input is checked as a finite number first. A NaN or
+    infinite local value, tolerance, excess or exchange total makes the
+    result (False, detail) with reason 'inputs_invalid' or
+    'accounts_unparseable'. The old checks compared with `>`, which is
+    always False for NaN and so passed silently."""
     detail = {
+        'local_cash': None, 'local_qty': None,
+        'exchange_krw': None, 'exchange_qty': None,
+        'krw_tolerance': None, 'qty_tolerance': None,
+        'krw_excess': None, 'expected_krw': None,
+        'krw_diff': None, 'qty_diff': None, 'reason': None,
+    }
+    try:
+        local_cash = finite(local_cash, 'local_cash')
+        local_qty = finite(local_qty, 'local_qty', minimum=0.0)
+        krw_excess = finite(krw_excess, 'krw_excess')
+        if krw_tolerance is None:
+            krw_tolerance = max(500.0, 0.005 * abs(local_cash))
+        krw_tolerance = finite(krw_tolerance, 'krw_tolerance', minimum=0.0)
+        if qty_tolerance is None:
+            qty_tolerance = qty_tolerance_for(coin, local_qty)
+        qty_tolerance = finite(qty_tolerance, 'qty_tolerance', minimum=0.0)
+    except NumericError:
+        detail['reason'] = 'inputs_invalid'
+        return False, detail
+    detail.update({
         'local_cash': local_cash, 'local_qty': local_qty,
-        'exchange_krw': exchange_krw, 'exchange_qty': exchange_qty,
         'krw_tolerance': krw_tolerance, 'qty_tolerance': qty_tolerance,
         'krw_excess': krw_excess,
         'expected_krw': local_cash + krw_excess,
-        'krw_diff': None, 'qty_diff': None, 'reason': None,
-    }
+    })
+    exchange_krw = _account_total(exchange_accounts, 'KRW')
+    exchange_qty = _account_total(exchange_accounts, coin)
+    detail['exchange_krw'] = exchange_krw
+    detail['exchange_qty'] = exchange_qty
     if exchange_krw is None or exchange_qty is None:
         detail['reason'] = 'accounts_unparseable'
         return False, detail
@@ -91,6 +114,9 @@ def reconcile(local_cash, local_qty, exchange_accounts,
     qty_diff = exchange_qty - local_qty
     detail['krw_diff'] = krw_diff
     detail['qty_diff'] = qty_diff
+    if not (math.isfinite(krw_diff) and math.isfinite(qty_diff)):
+        detail['reason'] = 'accounts_unparseable'
+        return False, detail
     if abs(qty_diff) > qty_tolerance:
         detail['reason'] = 'qty_mismatch'
         return False, detail

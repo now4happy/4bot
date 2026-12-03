@@ -25,8 +25,10 @@ at most 3 exit orders per exit (7.6 remainder orders).
 """
 
 import json
+import math
 import os
 
+from order_machine import TERMINAL_STATES
 from reconcile import qty_tolerance_for
 
 DRIFT_RATE = 0.005
@@ -36,6 +38,22 @@ LOOKUP_FAIL_LIMIT = 5       # 7.4
 MAX_EXIT_ORDERS = 3         # 7.6 remainder orders per exit, cap
 COMPLETION_KEYS = ('A', 'B', 'C', 'D', 'E', 'F', 'G')
 TERMINAL_OK = ('FILLED', 'CANCELLED')
+# Q3: explicit terminal order states eligible for realized fee/funds settlement.
+# FAILED orders may still carry partial execution details if reported, or 0.0.
+FEE_SETTLE_STATES = TERMINAL_STATES  # ('FILLED', 'CANCELLED', 'FAILED', 'NOT_FOUND')
+
+
+def _nonneg(value):
+    """A finite number >= 0, or None (missing, NaN, infinite, negative)."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0.0:
+        return None
+    return number
 
 
 def _blank():
@@ -157,16 +175,32 @@ class Recovery:
         return local_id in self.data['ledger']['orders']
 
     def book(self, order):
-        """Idempotent: book the executed part of one exchange order."""
+        """Idempotent: book the executed part of one exchange order.
+
+        vNEXT: funds and fee are also booked when the executed quantity is
+        unchanged. An exchange can report the same fill first and the
+        money figures later (a correction). The quantity never moves
+        backward, and a non-finite or negative figure is ignored (the
+        fee check flags such an order separately).
+        """
         rec = self.data['ledger']['orders'].get(order['local_id'])
         if rec is None:
             return False
-        delta = float(order.get('filled_qty') or 0.0) - rec['filled_qty']
-        if delta > 1e-12:
-            rec['filled_qty'] = float(order['filled_qty'])
-            rec['funds'] = float(order.get('filled_funds') or 0.0)
-            rec['fee'] = float(order.get('fee_paid') or 0.0)
-        terminal = order['state'] in ('FILLED', 'CANCELLED')
+        qty = _nonneg(order.get('filled_qty'))
+        if qty is not None and qty + 1e-12 >= rec['filled_qty']:
+            delta = qty - rec['filled_qty']
+            if delta > 1e-12:
+                rec['filled_qty'] = qty
+                rec['funds'] = _nonneg(order.get('filled_funds')) or 0.0
+                rec['fee'] = _nonneg(order.get('fee_paid')) or 0.0
+            else:
+                funds = _nonneg(order.get('filled_funds'))
+                fee = _nonneg(order.get('fee_paid'))
+                if funds is not None and order.get('filled_funds') is not None:
+                    rec['funds'] = funds
+                if fee is not None and order.get('fee_paid') is not None:
+                    rec['fee'] = fee
+        terminal = order['state'] in FEE_SETTLE_STATES
         if terminal and not rec['booked_terminal']:
             rec['booked_terminal'] = True
             self._book_drift(rec, order)

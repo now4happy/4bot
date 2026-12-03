@@ -211,6 +211,14 @@ class KeltnerEngine:
 
     @classmethod
     def from_state(cls, s):
+        # vNEXT: money and quantity fields must be finite. A NaN cash or
+        # krw_excess would make later comparisons pass silently, so the
+        # state counts as corrupt (callers refuse or halt, never trade).
+        for key in ('capital', 'cash', 'qty', 'fee_total', 'slip_total'):
+            if not math.isfinite(float(s[key])):
+                raise ValueError('state %s is not finite' % key)
+        if 'krw_excess' in s and not math.isfinite(float(s['krw_excess'] or 0.0)):
+            raise ValueError('state krw_excess is not finite')
         obj = cls(s['capital'], s['fee'], s['slippage'], s['min_order'], s['risk'],
                   s['ema_period'], s['atr_period'], s['multiplier'], s['stop_atr'])
         obj.cash = s['cash']

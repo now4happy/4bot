@@ -20,6 +20,8 @@ import json
 import os
 import uuid
 
+from numeric_guard import NumericError, finite
+
 FILENAME = 'krw_shared.json'
 COINS = ('BTC', 'ETH')
 MAX_PENDING = 8
@@ -45,13 +47,16 @@ class SharedKrw:
         try:
             with open(self.path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-            float(data['pool'])
-            float(data['amount'])
+            # vNEXT: every amount must be a finite number. NaN passes the
+            # `pool < amount` check (always False), so it is rejected here.
+            finite(data['pool'], 'pool')
+            finite(data['amount'], 'amount', minimum=0.0)
             for coin in COINS:
-                float(data['booked'][coin])
+                finite(data['booked'][coin], 'booked')
                 for value in data['pending'][coin].values():
-                    float(value)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    finite(value, 'pending')
+        except (OSError, ValueError, KeyError, TypeError, AttributeError,
+                NumericError) as exc:
             raise SharedLedgerError('shared ledger unreadable: '
                                     + type(exc).__name__)
         return data
@@ -68,6 +73,14 @@ class SharedKrw:
         """Move `amount` from the untouched pool to ETH. Once only."""
         if self.load() is not None:
             raise SharedLedgerError('ETH is already allocated')
+        try:
+            amount = finite(amount, 'amount', minimum=0.0)
+            pool_before = finite(pool_before, 'pool_before')
+            btc_cash = finite(btc_cash, 'btc_cash')
+        except NumericError as exc:
+            raise SharedLedgerError('allocation input invalid: ' + str(exc))
+        if amount <= 0.0:
+            raise SharedLedgerError('allocation amount must be above 0')
         if pool_before < amount:
             raise SharedLedgerError('pool below allocation amount')
         self._save({'version': 1, 'amount': float(amount),
@@ -93,7 +106,10 @@ class SharedKrw:
         if data is None:
             return None
         key = uuid.uuid4().hex
-        data['pending'][coin][key] = float(delta)
+        try:
+            data['pending'][coin][key] = finite(delta, 'delta')
+        except NumericError as exc:
+            raise SharedLedgerError('pending delta invalid: ' + str(exc))
         self._save(data)
         return key
 
@@ -104,9 +120,14 @@ class SharedKrw:
         data = self.load()
         if data is None:
             raise SharedLedgerError('shared ledger disappeared')
-        data['booked'][coin] += float(applied)
+        try:
+            applied = finite(applied, 'applied')
+            remaining = finite(remaining, 'remaining')
+        except NumericError as exc:
+            raise SharedLedgerError('settle input invalid: ' + str(exc))
+        data['booked'][coin] += applied
         if remaining:
-            data['pending'][coin][key] = float(remaining)
+            data['pending'][coin][key] = remaining
         else:
             data['pending'][coin].pop(key, None)
         self._save(data)
