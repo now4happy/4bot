@@ -1,5 +1,10 @@
 # 10번 빗썸 A2 켈트너 변경 기록
 
+## v1.0.9 · 2026-12-04 14:57 (KST)
+- 파일: bot.py, order_machine.py, shared_krw.py
+- 내용: 오르카 버그 헌트 2026-12-04: a2·dca·office 수정 (검증 통과)
+- 브랜치: staging
+
 ## v1.0.8 · 2026-12-03 21:53 (KST)
 - 파일: bot.py, keltner_live.py, live_recovery.py, numeric_guard.py, reconcile.py, shared_krw.py
 - 내용: 10번 빗썸 A2 켈트너: 수수료 게이트 v3 + 세라핀 지적 수정 (vNEXT)

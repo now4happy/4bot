@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.1.9 · 2026-12-04 14:57 (KST)
+- 파일: bot_updater.py, office_briefing.py
+- 내용: 오르카 버그 헌트 2026-12-04: a2·dca·office 수정 (검증 통과)
+- 브랜치: staging
+
 ## v2.1.8 · 2026-12-02 13:46 (KST)
 - 파일: bot_updater.py
 - 내용: 10번 빗썸 A2 켈트너 봇 신규 (bithumb_a2_bot.service): 실주문 경로 + 게이트 완화 + REST 부트스트랩
