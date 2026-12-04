@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# 사무실 vNEXT (2026-12-04): 2번 스나이퍼 필요 달러가 계산 불가일 때 need.json 에 0(충분) 대신 null(확인 불가)
 # 사무실 v1.9.5 (2026-11-20, audit-fix-v2 8-1·8-2·8-3): SGOV 필요 달러에 wait_usd 반영 · None 방어(_num) · 휴장일 표 범위 밖이면 need.json warnings
 # 사무실 v1.8.6 (2026-11-14): 봇 이름·번호 새 1~9번 목록으로 표시 문자열만 정리 (전략·종목·금액·enabled 그대로)
 # 사무실 v1.8.0 (2026-11-13): 3번 메리츠 적립 표시 및 서비스 연결 정리
@@ -1130,7 +1131,9 @@ def section_dollar_check(now=None, info=None):
     if excluded:
         lines.append("⚠️ 합산 제외(조회 불가 등): " + "; ".join(excluded) + " → 실제 필요액은 더 클 수 있음")
     if info is not None:   # v1.1.8 표시용 — 위에서 계산한 값을 그대로 넘김 (새 계산 없음)
-        info.update(usd=usd, total=total, sn_part=sn_part, dca_part="", master=False,
+        # 계산 불가(원장·현재가 못 읽음)는 0원이 아님 → need.json 에는 null 로
+        unknown = sn["state"] == "unavailable" or (sn["state"] not in ("off", "pending") and sb["state"] == "unavailable")
+        info.update(need_unknown=unknown, usd=usd, total=total, sn_part=sn_part, dca_part="", master=False,
                     krw_need=None, acct="", warn=warn, state=state, note=note,
                     excluded=list(excluded), toss=toss)
     return lines
@@ -1507,7 +1510,7 @@ def _meritz_dca_need_detail(now=None):
             q = max(1,int(pool//price)) if s.get("us_int_buy_mode","carry")=="min1" else int(pool//price)
             if q <= 0:
                 skipped.append(sym)
-            total += round(q*price*(1+float(s.get("buy_cash_buffer_pct",1))/100),2)
+            total += round(q*price*(1+float(s.get("buy_cash_buffer_pct",10))/100),2)
         return round(total,2), skipped
     except Exception:
         return None, []
@@ -1606,7 +1609,8 @@ def need_data(now=None):
     except Exception:
         krw = None
     krw_need = info["krw_need"] if info["master"] else None
-    toss_lines = [_need_line("USD", info["usd"], info["total"], "unavailable")]
+    toss_need = None if info.get("need_unknown") else info["total"]   # 계산 불가를 '필요 0 · 충분'으로 내보내지 않음
+    toss_lines = [_need_line("USD", info["usd"], toss_need, "unavailable")]
     barbell = barbell_seed_line(toss, info["usd"])
     if barbell is not None:
         toss_lines.append(barbell)

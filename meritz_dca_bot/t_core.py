@@ -40,6 +40,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from dca_engine import DcaConfigManager
 
+# (수정: 2026-12-04, dca-bugs): int_buy_qty 가 금액이 1주 값의 정확한 배수일 때 1주 적게 뜨던 부동소수점 오차 수정
 BOT_VERSION = "v1.4.5"
 BOT_TITLE = "6번 메리츠 적립"
 HUB_NAME = "6번 메리츠 적립"
@@ -266,10 +267,10 @@ def int_buy_qty(budget: float, carry: float, price: float, mode: str = "carry"):
     min1: 3번 한국주식과 같이 max(1, 금액 ÷ 가격) (금액이 1주보다 작아도 1주 — 기준금액보다 많이 쓸 수 있음)."""
     if price <= 0: return 0, float(carry or 0.0)
     if mode == "min1":
-        return max(1, int(float(budget) // price)), 0.0
+        return max(1, int((float(budget) + 1e-9) // price)), 0.0
     pool = float(budget) + max(0.0, float(carry or 0.0))
-    q = int(pool // price)
-    return q, round(pool - q * price, 4)
+    q = int((pool + 1e-9) // price)          # 1e-9: 금액이 1주 값의 정확한 배수일 때 부동소수점 오차로 1주 모자라지 않게
+    return q, max(0.0, round(pool - q * price, 4))
 
 
 def int_sell_qty(qty: float, ratio_pct: float) -> int:

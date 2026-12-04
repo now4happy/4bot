@@ -1191,10 +1191,9 @@ class Bot:
         pos_id = self._position_id()
         self.recovery.commit_entry(local_id, qty_or_total, fill['time'],
                                    pos_id, fill['qty'], fill['fill_price'])
-        pending = None
         if self.shared is not None:
             try:
-                pending = self.shared.add_pending(self.coin, expected_delta)
+                self.shared.add_pending(self.coin, expected_delta, local_id)
             except (SharedLedgerError, OSError):
                 # Nothing was sent: keep ENTRY_PENDING, needs a person.
                 self._manual('entry_not_sent', 'shared ledger write failed')
@@ -1207,18 +1206,17 @@ class Bot:
         if order['state'] == 'FAILED':
             # Explicit rejection: no automatic rollback (decision 1).
             self.recovery.book(order)
-            self._settle_shared(pending, side, None, expected_delta)
+            self._settle_shared(order)
             self._manual('entry_rejected', order.get('last_error'))
             return False, expected_cash, expected_qty
         if order['state'] == 'UNKNOWN':
-            self._settle_shared(pending, side, order, expected_delta)
             self._halt_live('order_unknown', 'order_unknown',
                             'entry status unknown; ENTRY_PENDING kept, '
                             'resolved by lookup on every poll; no reorder')
             return False, expected_cash, expected_qty
         order = self.machine.poll(order)
         self.recovery.book(order)
-        self._settle_shared(pending, side, order, expected_delta)
+        self._settle_shared(order)
         self._verify_fee_rate()
         if order['state'] == 'FILLED':
             self.recovery.clear_entry()
@@ -1298,7 +1296,7 @@ class Bot:
             return total_v / total_q
         return float(ex['paper_price'])
 
-    def _drive_exit(self):
+    def _drive_exit(self, poll=True):
         """One step of an EXIT_PENDING: resolve its orders (7.1, 7.4),
         complete it if A~G hold, otherwise send the next remainder order
         (7.6) when the exchange allows it."""
@@ -1310,15 +1308,16 @@ class Bot:
         for order in orders:
             if order is None:
                 continue
-            if order['state'] in OPEN_STATES:
+            if poll and order['state'] in OPEN_STATES:
                 self.machine.poll(order)
             rec.book(order)
+            self._settle_shared(order)
             self._verify_fee_rate()
         open_orders = [o for o in orders
                        if o is not None and o['state'] in OPEN_STATES]
         if open_orders:
             for o in open_orders:
-                if o['lookup_errors'] >= LOOKUP_FAIL_LIMIT:
+                if o.get('lookup_errors', 0) >= LOOKUP_FAIL_LIMIT:
                     self._manual('exit_lookup_limit', o['local_id'][:8])
             return
         for o in orders:
@@ -1360,6 +1359,14 @@ class Bot:
         qty = floor_qty(qty)
         local_id = uuid.uuid4().hex
         rec.add_exit_order(local_id, qty, ex['paper_price'])
+        if self.shared is not None:
+            try:
+                self.shared.add_pending(
+                    self.coin, qty * ref * (1.0 - self.cfg['fee']), local_id)
+            except (SharedLedgerError, OSError):
+                # Exits are never blocked by the ledger.
+                self._halt_live('shared_ledger', 'order_failed',
+                                'shared ledger write failed')
         order, err = self.machine.place('ask', ex['kind'], qty,
                                         position_id=ex['exit_id'],
                                         local_id=local_id)
@@ -1368,6 +1375,7 @@ class Bot:
             return
         if order['state'] == 'FAILED':
             rec.book(order)
+            self._settle_shared(order)
             self._manual('exit_order_rejected', order.get('last_error'))
             return
         # UNKNOWN or open: resolved on the next poll, never re-sent.
@@ -1445,6 +1453,7 @@ class Bot:
             if self.recovery.has_order(order['local_id']):
                 self.recovery.book(order)
                 self._verify_fee_rate()
+            self._settle_shared(order)
         ep = self.recovery.entry_pending
         if ep is not None:
             order = self.machine.get(ep['local_id'])
@@ -1464,31 +1473,29 @@ class Bot:
                 if order['filled_qty'] <= 0:
                     self._manual('entry_' + order['state'].lower(),
                                  order.get('last_error'))
-        self._drive_exit()
+        # Orders were looked up above: one lookup per order per poll, so
+        # the 7.2 / 7.4 poll counts are real polls.
+        self._drive_exit(poll=False)
         self._save_orders()
 
-    def _settle_shared(self, pending, side, order, expected_delta):
+    def _settle_shared(self, order):
         """Book the real KRW result of one order in the shared ledger.
-        order None = nothing reached the exchange. UNKNOWN, or a fill
-        without funds data, stays pending (both outcomes accepted)."""
-        if pending is None:
+        Safe to call on every poll (the ledger books only the change).
+        UNKNOWN, or a fill without funds data, stays pending (both
+        outcomes accepted)."""
+        if self.shared is None:
             return
+        if order['state'] == 'UNKNOWN' or (
+                order['filled_qty'] > 0 and order['filled_funds'] <= 0):
+            return
+        funds = order['filled_funds'] if order['filled_qty'] > 0 else 0.0
+        # No fee in the response: book the config fee, so the other
+        # coin's view does not drift a little with every order.
+        fee = order['fee_paid'] or funds * self.cfg['fee']
+        applied = -(funds + fee) if order['side'] == 'bid' else funds - fee
         try:
-            if order is None or order['state'] == 'FAILED':
-                self.shared.settle(self.coin, pending, 0.0)
-                return
-            if order['state'] == 'UNKNOWN' or (
-                    order['filled_qty'] > 0 and order['filled_funds'] <= 0):
-                return
-            funds = order['filled_funds']
-            # No fee in the response: book the config fee, so the other
-            # coin's view does not drift a little with every order.
-            fee = order['fee_paid'] or funds * self.cfg['fee']
-            applied = -(funds + fee) if side == 'bid' else funds - fee
-            remaining = 0.0
-            if order['state'] in ('SUBMITTED', 'PARTIAL'):
-                remaining = expected_delta - applied
-            self.shared.settle(self.coin, pending, applied, remaining)
+            self.shared.settle(self.coin, order['local_id'], applied,
+                               order['state'] in OPEN_STATES)
         except (SharedLedgerError, OSError):
             self._halt_live('shared_ledger', 'order_failed',
                             'shared ledger write failed')

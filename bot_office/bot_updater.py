@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# 사무실 vNEXT (2026-12-04): ① 판 24(791f8c6c) 낡은 파일 덮기로 사라진 audit-fix 9-1·9-2 되살림 — CHANGELOG 기록 실패가 커밋·태그·푸시를 막지 않음(write_changelog),
+#   main 푸시가 성공했을 때만 옛 브랜치 삭제·staging 맞춤(push_main_then_staging) ② captures/·live-board 데이터 브랜치를 STATUS.md '대기 중인 업로드'에서도 제외
 # 사무실 v2.0.2 (2026-11-24, 방 P매매 검증): captures/ 데이터 브랜치를 업데이트 대기에서 제외 — 매일 쌓이는 표·검증 데이터 커밋이 "허용되지 않은 파일" 알림으로 반복됨 (captures/p-verify v15, 무시해도 수동 확인 때 다시 뜸). scan()·live_branches()에서 건너뛰고, prune()이 남은 대기 건을 지움.
 # 사무실 v2.0.0 (2026-11-24, 방 fanding-label-privacy): 죽은 사무실 서비스 재시작 중단 — bot-office.service는 웹 사무실 제거로 server.py가 없어 시작 즉시 죽는데 업데이터가 재시작해 건강 확인이 실패해 fanding v1.6.1이 두 번 롤백됨. OFFICE_UNIT을 재시작 목록에 안 넣고, restart_service가 정지된 서비스는 시작하지 않게 함 (되돌림 때도 마찬가지). e4ab369f 의도가 791f8c6c 판 24 낡은 파일 덮기로 되살아난 것을 다시 고침.
 # 사무실 v1.9.8 (2026-11-22): meritz_laoer/ 하위 폴더(orig_sniper/)도 메리츠 단위로 분류 — 원작 복사본 7개 + ORIGIN.json 배포 (9번 브리핑 방식)
@@ -101,6 +103,11 @@ CHECK_EVERY = int(os.environ.get("U_EVERY", "300"))
 # 배포할 봇 코드도 없어서, 대기 목록에 두면 "허용되지 않은 파일" 알림이 매일 반복됨 (2026-11-24 captures/p-verify v15 건).
 # scan()·live_branches()에서 같이 건너뛰고, prune()이 이미 남은 대기 건도 지운다.
 SKIP_BRANCH_PREFIXES = ("captures/",)
+SKIP_BRANCHES = ("live-board",)   # 보드 자료 전용 브랜치 (live_board.py) — 업데이트 대기가 아님
+
+
+def skip_branch(br):
+    return br in SKIP_BRANCHES or br.startswith(SKIP_BRANCH_PREFIXES)
 KST, ET = ZoneInfo("Asia/Seoul"), ZoneInfo("America/New_York")
 NAMES = {"han4384tubot.service": "1번 한투 라오어", "toss_sniper.service": "2번 토스 스나이퍼",
          "toss_dca.service": "3번 토스 적립", "bithumb_bot.service": "4번 빗썸 적립", OFFICE_UNIT: "5번 사무실 비서",
@@ -318,8 +325,8 @@ def scan(st, force=False):
         br = ref.split("/", 1)[1] if "/" in ref else ref
         if br in ("main", "HEAD") or ref == "origin":
             continue
-        if br.startswith(SKIP_BRANCH_PREFIXES):
-            continue   # 데이터 보관 브랜치(captures/)는 업데이트 대기가 아님
+        if skip_branch(br):
+            continue   # 데이터 보관 브랜치(captures/·live-board)는 업데이트 대기가 아님
         if git("merge-base", "--is-ancestor", sha, "HEAD")[0] == 0:
             continue   # 이미 반영된 브랜치
         live[br] = sha
@@ -387,8 +394,8 @@ def live_branches():
         br = ref.split("/", 1)[1] if "/" in ref else ref
         if br in ("main", "HEAD") or ref == "origin":
             continue
-        if br.startswith(SKIP_BRANCH_PREFIXES):
-            continue   # 데이터 보관 브랜치(captures/)는 업데이트 대기가 아님
+        if skip_branch(br):
+            continue   # 데이터 보관 브랜치(captures/·live-board)는 업데이트 대기가 아님
         if git("merge-base", "--is-ancestor", sha, "HEAD")[0] == 0:
             continue
         live[br] = sha
@@ -602,7 +609,7 @@ def build_status(reason):
     for line in refs.splitlines():
         ref, sha = (line.split() + [""])[:2]
         br = ref.split("/", 1)[1] if "/" in ref else ref
-        if not sha or br in ("main", "HEAD") or ref == "origin" or git("merge-base", "--is-ancestor", sha, "HEAD")[0] == 0:
+        if not sha or br in ("main", "HEAD") or ref == "origin" or skip_branch(br) or git("merge-base", "--is-ancestor", sha, "HEAD")[0] == 0:
             continue
         _, fs = git("diff", "--name-only", f"HEAD...{sha}")
         fs = [x for x in fs.splitlines() if x.strip()]
@@ -930,6 +937,49 @@ def restart_service(unit, active=None):
     return True
 
 
+def write_changelog(root, name, ver, now, files, msgs, br):
+    """audit-fix 9-1: 봇 폴더 CHANGELOG.md 맨 위에 한 건 추가 → 성공 None, 실패 '오류 글자'. 어떤 오류도 밖으로 안 던짐 (기록 실패가 커밋·태그·푸시를 막지 않게).
+    임시 파일에 쓴 뒤 바꿔치기 → 쓰다 실패해도 기존 CHANGELOG 가 잘리지 않음"""
+    tmp = None
+    try:
+        log = os.path.join(root, "CHANGELOG.md"); head = f"# {name} 변경 기록\n\n"
+        old = ""
+        if os.path.exists(log):
+            with open(log, encoding="utf-8") as fh:
+                old = fh.read()
+        m_head = re.match(r"# [^\n]*변경 기록\n\n", old)   # 이름이 바뀐 옛 제목 줄도 한 줄만 남게
+        body = old[m_head.end():] if m_head else old
+        fl = ", ".join(os.path.basename(f) for f in files) or "문서"
+        tmp = log + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(head + f"## {ver} · {now} (KST)\n- 파일: {fl}\n- 내용: {msgs.splitlines()[0] if msgs else br}\n- 브랜치: {br}\n\n" + body)
+        os.chown(tmp, OWNER.pw_uid, OWNER.pw_gid)
+        os.replace(tmp, log); tmp = None
+        return None
+    except Exception as e:
+        print("CHANGELOG 기록 실패:", type(e).__name__, e, flush=True)
+        return f"{type(e).__name__}: {str(e)[:80]}"
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def push_main_then_staging(tags, br, local, held, git_fn=None):
+    """audit-fix 9-2: main 푸시 → 성공했을 때만 (필요하면 옛 브랜치 삭제 +) staging 을 최신 main 기준으로 맞춤. → (rc, out, staging 밀었는지)
+    main 푸시가 실패하면 올린 브랜치·staging 은 건드리지 않음 (예전엔 실패해도 강제 푸시로 staging 을 덮었음)"""
+    g = git_fn or git
+    rc, out = g("push", "-q", "origin", "HEAD:main", *tags)
+    if rc != 0:
+        return rc, out, False
+    if br != "staging" and not local and not held:
+        g("push", "-q", "origin", "--delete", br)
+    rc_s, _ = g("push", "-q", "-f", "origin", "HEAD:staging")   # 다음 수정은 항상 최신 main 기준 staging 에서
+    return rc, out, rc_s == 0
+
+
 def apply(st, key):
     o = st.get("offers", {}).get(key)
     if not o:
@@ -1024,6 +1074,7 @@ def apply(st, key):
     # 버전 기록 (봇 폴더 CHANGELOG.md) → 커밋 → 태그 → main 업로드
     _, msgs = git("log", "--format=%s", f"{old_head}..{sha}", "-n", "8")
     tags, roots, now = [], targets(), datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+    changelog_failed = []
     for u in units:
         prefix = u.replace(".service", "")
         # 2번 스나이퍼: BOT_VERSION이 없어 태그 카운터(v1.2.3식)가 붙던 것을 코드 머리말 버전(v2.5.2식)으로 기록. 머리말 없으면 기존 방식 유지.
@@ -1033,16 +1084,16 @@ def apply(st, key):
         if git("rev-parse", "-q", "--verify", f"refs/tags/{prefix}-{ver}")[0] == 0:
             ver = next_tag(prefix)
         fill_vnext(units[u], ver, u == OFFICE_UNIT)
-        log = os.path.join(roots[u], "CHANGELOG.md"); head = f"# {NAMES.get(u, u)} 변경 기록\n\n"
-        old = open(log, encoding="utf-8").read() if os.path.exists(log) else ""
-        body = old[len(head):] if old.startswith(head) else old
-        fl = ", ".join(os.path.basename(f) for f in units[u]) or "문서"
-        open(log, "w", encoding="utf-8").write(head + f"## {ver} · {now} (KST)\n- 파일: {fl}\n- 내용: {msgs.splitlines()[0] if msgs else br}\n- 브랜치: {br}\n\n" + body)
-        os.chown(log, OWNER.pw_uid, OWNER.pw_gid)
+        err_cl = write_changelog(roots[u], NAMES.get(u, u), ver, now, units[u], msgs, br)
+        if err_cl:
+            changelog_failed.append(f"{NAMES.get(u, u)}: {err_cl}")
         tags.append(f"{prefix}-{ver}")
     if units:   # 적용 전 작업 폴더가 깨끗했으므로, 바뀐 건 이번 수정·버전 올림·CHANGELOG 뿐
         git("add", "-u", "--", *{os.path.relpath(roots[u], REPO) for u in units})
-        git("add", "-f", "--", *{os.path.join(os.path.relpath(roots[u], REPO), "CHANGELOG.md") for u in units})
+        logs = {os.path.join(os.path.relpath(roots[u], REPO), "CHANGELOG.md") for u in units
+                if os.path.exists(os.path.join(roots[u], "CHANGELOG.md"))}   # 없는 파일을 넣으면 git add 전체가 실패
+        if logs:
+            git("add", "-f", "--", *logs)
     try:   # 현재 상태 파일도 같은 기록에 함께 (실패해도 업데이트는 계속)
         if write_status(f"업데이트 적용 ({br}: {msgs.splitlines()[0] if msgs else ''})"):
             git("add", "-f", "--", STATUS_FILE)
@@ -1056,15 +1107,14 @@ def apply(st, key):
         git("commit", "-qm", ("버전 기록: " + ", ".join(tags)) if tags else "상태 기록: STATUS.md")
     for t in tags:
         git("tag", t)
-    rc, out = git("push", "-q", "origin", "HEAD:main", *tags)
-    if rc == 0 and br != "staging":
-        git("push", "-q", "origin", "--delete", br)
-    git("push", "-q", "-f", "origin", "HEAD:staging")   # 다음 수정은 항상 최신 main 기준 staging 에서
+    rc, out, staging_pushed = push_main_then_staging(tags, br, False, False)   # audit-fix 9-2
     st.setdefault("seen", {}).pop(br, None)
     done = ", ".join(NAMES.get(u, u) + " " + t.rsplit("-", 1)[-1] for u, t in zip(units, tags)) or "문서만 반영"
     say(f"🎉 <b>업데이트 완료</b>\n▫️ {esc(done)}\n"
         + (f"▫️ 사무실 파일 읽기 권한 고침: {esc(', '.join(perm_fixed))}\n" if perm_fixed else "")
         + f"▫️ 재시작 정상 확인 · GitHub main {'업로드 완료' if rc == 0 else '업로드 실패(봇은 새 코드로 정상 실행 중): ' + esc(out[-150:])}"
+        + ("" if staging_pushed else "\n▫️ staging 은 최신 main 으로 맞추지 못했습니다 — 확인이 필요합니다")
+        + (("\n▫️ CHANGELOG 기록 실패 (배포는 계속했음): " + esc("; ".join(changelog_failed))) if changelog_failed else "")
         + ("\n▫️ 업데이트 비서 자신도 바뀌어 지금 새 버전으로 다시 시작합니다. (2분 안에 정상 신호가 없으면 자동으로 이전 버전 복구)" if self_update else ""))
     for unit in units:
         root = targets().get(unit)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # =====================================================================
 # FILE: meritz_dca_bot/main.py   (MERITZ_DCA v1.1.1)
+# (수정: 2026-12-04, dca-bugs): 휴장일 미진행 알람 오동작 수정 · 분배금 입력 숫자로 기록하던 것 거부
 # v1.4.4 (2026-12-02): 판 75 — 역자동환전(달러→원화, 하루 1번, settings auto_rfx 기본 꺼짐) 추가. 정방향 환전은 실행 직전 마지막 환전 시각 기록만 더함. 매매·주문·장부 변경 없음
 # v1.4.0 (2026-12-01): 판 70 — 매도 실패 즉시 알림 구멍 메움. 익절 definite 거절과 분할매도 실패(거절·불확실 전부)에도 익절 불확실과 같은 수준의 즉시 알림(패널 + hub critical, 당일 1번·동일 사유 기준). 즉시 알림이 간 종목은 10:20 ET 미진행 알람 목록에서 뺌. 매매 판단·수량·재시도 규칙 변경 없음
 # v1.3.9 (2026-11-28): 판 64 — 6번 남은 이모티콘 3곳 추가 (표시만. 요청 처리·검증·저장·주문·장부·환전 그대로)
@@ -693,7 +694,10 @@ async def check_missed_trades_alert(client):
     today_str = datetime.now(EST_TZ).strftime("%Y-%m-%d")
     alert_key = "last_fail_alert_us"
     if cfg.get(alert_key) == today_str: return
-    if _MKT["code"] and _MKT["code"] != "004": return            # 휴장일에는 미진행 알림 없음
+    now_et = datetime.now(EST_TZ)
+    if not is_trading_day(now_et.date()): return                 # 휴장일에는 미진행 알림 없음 (오늘 코드를 못 조회한 경우에도)
+    # 오늘 코드는 오늘(미국 동부) 조회한 것만 믿음 — 어제 값으로 오늘 알람을 가리지 않음
+    if _MKT["code"] and _MKT["code"] != "004" and datetime.fromtimestamp(_MKT["ts"], EST_TZ).date() == now_et.date(): return
     # 판 70: 즉시 알림이 이미 간 종목은 미진행 알람에서 뺌 (같은 실패를 두 번 알리지 않음)
     missed = [f"• {sym}: {fail_reasons.get(sym, '잔고/거래시간 확인 필요')}" for sym, s in cfg.get("stocks", {}).items() if s.get("enabled", True) and s.get("currency") != "KRW" and s.get("s_mode") not in ["decision", "pause"] and s.get("last_exec_date") != today_str and _SELL_FAIL_ALERTED.get(sym) != today_str]
     if missed:
@@ -931,11 +935,12 @@ async def sgov_menu_action(data):
 
 
 def parse_dist_amount(text):
-    """분배금 입력 (예전 handle_message 의 sgov_dist 처리 그대로): 숫자만 골라 4자리 반올림, 0 이하 거부 → 값 또는 ValueError"""
-    try:
-        val = round(float("".join(ch for ch in str(text) if ch.isdigit() or ch == ".")), 4)
-    except Exception:
-        raise ValueError("not_a_number")
+    """분배금 입력: $·쉼표·공백·뒤의 '달러'/'USD' 만 떼고 숫자 그대로로 읽어 4자리 반올림, 0 이하 거부 → 값 또는 ValueError
+    (예전처럼 숫자만 골라내면 '-12.34' 가 12.34 로, '1e3' 이 13 으로 기록됨"""
+    raw = re.sub(r"[$,\s]", "", str(text))
+    raw = re.sub(r"(?:달러|USD)$", "", raw, flags=re.I)
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]*)?|\.[0-9]+", raw): raise ValueError("not_a_number")
+    val = round(float(raw), 4)
     if val <= 0: raise ValueError("not_a_number")
     return val
 

@@ -1,5 +1,6 @@
 # =====================================================================
 # FILE: meritz_dca_bot/t_ui.py   (MERITZ_DCA v1.1.0)
+# (수정: 2026-12-04, dca-bugs): 평일 휴장 상태가 미국 휴장일에 "대기 중"으로 잘못 표시 수정
 # v1.4.4 (2026-12-02): 판 75 — 자금 화면에 역자동환전 켜짐/꺼짐 한 줄 (표시만)
 # v1.3.7 (2026-11-28): 판 60 — 알림 이모티콘 구분 추가 (표시만. 매매 판단·수량·가격·주문·장부·환전 그대로)
 # v1.3.2 (2026-11-19, audit-fix 6-4): build_panel_view 는 읽기 전용 — cycle_mode 를 buy_1 로 덮지 않고 낡은 설정을 저장하지 않음
@@ -48,6 +49,8 @@ def get_toss_schedule_status(stocks: dict) -> str:
     t0, t1 = SETTINGS.get("order_time_et", "10:05"), SETTINGS.get("order_deadline_et", "15:40")
     if now_est.weekday() >= 5:
         return f"💤 주말 휴장 (월요일 {t0} 미국 동부 시작)"
+    if not is_trading_day(now_est.date()):
+        return f"💤 미국 휴장일 (다음 거래일 {t0} 미국 동부 시작)"
     t_est, hm_est = now_est.strftime("%Y-%m-%d"), now_est.strftime("%H:%M")
     us_stocks = [s for s in stocks.values() if s.get("enabled", True) and s.get("s_mode") not in ["decision", "pause"]]
     us_done = all(s.get("last_exec_date") == t_est for s in us_stocks) if us_stocks else True

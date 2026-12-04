@@ -32,6 +32,7 @@ Order record:
      created_at, updated_at, attempts, last_error, position_id}
 """
 
+import math
 import time
 import uuid
 
@@ -51,6 +52,15 @@ ABSENT_CONFIRM_POLLS = 3
 
 def _now_iso():
     return time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())
+
+
+def _amount(value):
+    """A finite number >= 0 from an exchange field, else None."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number >= 0.0 else None
 
 
 class OrderMachine:
@@ -222,6 +232,7 @@ class OrderMachine:
             return self._poll_v2(order)
         exchange_uuid = order.get('exchange_uuid')
         if not exchange_uuid:
+            order['lookup_errors'] = order.get('lookup_errors', 0) + 1
             order['state'] = 'UNKNOWN'
             order['last_error'] = 'no_exchange_uuid'
             order['updated_at'] = _now_iso()
@@ -229,17 +240,20 @@ class OrderMachine:
         try:
             ok, result = self.api.get_order(exchange_uuid)
         except Exception as exc:
+            order['lookup_errors'] = order.get('lookup_errors', 0) + 1
             order['state'] = 'UNKNOWN'
             order['last_error'] = str(exc)[:300]
             order['updated_at'] = _now_iso()
             self._alert('order_unknown', 'order status lookup failed')
             return order
         if not ok or not isinstance(result, dict):
+            order['lookup_errors'] = order.get('lookup_errors', 0) + 1
             order['state'] = 'UNKNOWN'
             order['last_error'] = str(result)[:300]
             order['updated_at'] = _now_iso()
             self._alert('order_unknown', 'order status lookup failed')
             return order
+        order['lookup_errors'] = 0
         self._apply_status(order, result)
         return order
 
@@ -300,8 +314,8 @@ class OrderMachine:
             self._apply_status(order, payload)
             return order
         if kind == 'error':
-            first_error = order['lookup_errors'] == 0
-            order['lookup_errors'] += 1
+            first_error = order.get('lookup_errors', 0) == 0
+            order['lookup_errors'] = order.get('lookup_errors', 0) + 1
             order['absent_polls'] = 0
             order['absent_balance'] = None
             if order['state'] in ('CREATED', 'SUBMITTED', 'PARTIAL'):
@@ -373,8 +387,17 @@ class OrderMachine:
                 order['fee_paid'] = fee
         elif executed > 0:
             order['filled_qty'] = executed
+            funds = _amount(result.get('executed_funds'))
+            if funds:
+                order['filled_funds'] = funds
+                order['avg_price'] = funds / executed
             if order['avg_price'] is None and order['filled_funds'] > 0:
                 order['avg_price'] = order['filled_funds'] / executed
+        # The documented GET /v1/order reply carries the fee only in the
+        # top-level paid_fee (cumulative); trades[] entries have none.
+        paid = _amount(result.get('paid_fee'))
+        if paid is not None and order['filled_qty'] > 0:
+            order['fee_paid'] = paid
         state = result.get('state')
         if state == 'done':
             order['state'] = 'FILLED'

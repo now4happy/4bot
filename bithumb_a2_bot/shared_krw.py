@@ -99,13 +99,13 @@ class SharedKrw:
         data['pending'][coin] = {}
         self._save(data)
 
-    def add_pending(self, coin, delta):
+    def add_pending(self, coin, delta, key=None):
         """Record an order about to be sent. Returns its id, or None
         when ETH is not allocated (BTC alone: nothing to track)."""
         data = self.load()
         if data is None:
             return None
-        key = uuid.uuid4().hex
+        key = key or uuid.uuid4().hex
         try:
             data['pending'][coin][key] = finite(delta, 'delta')
         except NumericError as exc:
@@ -113,8 +113,14 @@ class SharedKrw:
         self._save(data)
         return key
 
-    def settle(self, coin, key, applied, remaining=0.0):
-        """Book `applied` KRW (real result). Keep `remaining` pending."""
+    def settle(self, coin, key, applied, remaining=None):
+        """Book the real result of one order, `applied` being its TOTAL
+        so far: only the change since the last call is added, so calling
+        again (next poll, after a restart) books nothing twice.
+
+        remaining=True (order still open) keeps the not yet filled part of the
+        original estimate pending; otherwise the pending entry is dropped.
+        A key this ledger never saw is ignored."""
         if key is None:
             return
         data = self.load()
@@ -122,14 +128,24 @@ class SharedKrw:
             raise SharedLedgerError('shared ledger disappeared')
         try:
             applied = finite(applied, 'applied')
-            remaining = finite(remaining, 'remaining')
         except NumericError as exc:
             raise SharedLedgerError('settle input invalid: ' + str(exc))
-        data['booked'][coin] += applied
-        if remaining:
-            data['pending'][coin][key] = remaining
+        done = data.setdefault('applied', {})
+        pending = data['pending'][coin]
+        if key not in pending and key not in done:
+            return
+        before = done.get(key, 0.0)
+        left = None
+        if remaining and key in pending:
+            left = pending[key] + before - applied
+        if applied == before and left == pending.get(key):
+            return
+        data['booked'][coin] += applied - before
+        done[key] = applied
+        if left:
+            pending[key] = left
         else:
-            data['pending'][coin].pop(key, None)
+            pending.pop(key, None)
         self._save(data)
 
     @staticmethod

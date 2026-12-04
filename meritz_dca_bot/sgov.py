@@ -1,5 +1,6 @@
 # =====================================================================
 # FILE: meritz_dca_bot/sgov.py   (MERITZ_DCA v1.1.0)
+# (수정: 2026-12-04, dca-bugs): buy_plan 수량이 정확한 배수(트렌치금액에서 1주)인 경우 부동소수점 오차 수정
 # v1.3.8 (2026-12-01): 판 66 — 관문 (a) 환율 자료: FRED 기본 + 야후 자동 폴백. FRED 요청의 meritz-dca User-Agent 제거(requests 기본값), 한 번에 한 출처의 전체 시계열만 사용(이어붙이지 않음),
 #   cache_newer 는 같은 출처 안에서만, 캐시에 provider·primary_ok_kst 기록, 두 출처의 (a) 판정이 다르면 source_disagree 건너뜀 (관문 식·X·회차·수량·주문·환전·장부 그대로)
 #   Muse 검증 수정 (2026-12-01): 야후 받기에 브라우저 User-Agent 추가 — 서버에서 requests 기본 UA는 야후 429, 브라우저 UA는 200 확인
@@ -461,11 +462,11 @@ def buy_plan(sg: dict, price: float, buffer_pct: float, cash_usd=None) -> dict:
     메리츠 시장가 매수는 주문가능금액을 수량×가격×(1+약 10%)로 따져서, 1% 여유만으로는 주문이 거절된다 (2026-11-16 실측: 45주·44주 거절, 42주 접수).
     수량 = min(회차금 기준 int(budget // price), 현금 기준 int(cash_usd // (price × 1.10))). cash_usd 가 None 이면 회차금 기준만 (미리보기용)."""
     budget = round(tranche_amount(sg) + max(0.0, _f(sg.get("wait_usd"))), 4)
-    q = int(budget // price) if price > 0 else 0
+    q = int((budget + 1e-9) // price) if price > 0 else 0            # 1e-9: 정확한 배수에서 1주 모자라지 않게
     if cash_usd is not None and price > 0:
-        q = min(q, int(max(0.0, float(cash_usd)) // (price * (1 + ORDER_BUFFER_PCT / 100.0))))
+        q = min(q, int((max(0.0, float(cash_usd)) + 1e-9) // (price * (1 + ORDER_BUFFER_PCT / 100.0))))
     need = round(q * price * (1 + ORDER_BUFFER_PCT / 100.0), 2)
-    return {"budget": budget, "qty": q, "need": need, "left": round(budget - q * price, 4)}
+    return {"budget": budget, "qty": q, "need": need, "left": max(0.0, round(budget - q * price, 4))}
 
 
 def apply_buy(sg: dict, plan: dict, today_str: str):
