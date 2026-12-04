@@ -1,20 +1,20 @@
 {
   "ok": true,
-  "as_of_kst": "2026-12-04 11:50:00",
+  "as_of_kst": "2026-12-04 16:30:00",
   "accounts": [
     {
       "name": "토스",
       "lines": [
         {
           "currency": "USD",
-          "holding": 7639.22,
-          "need": 797.53,
+          "holding": 7658.28,
+          "need": 769.16,
           "sufficient": true,
           "auto_fx": "unavailable"
         },
         {
           "currency": "KRW",
-          "holding": 49155.0,
+          "holding": 45285.0,
           "need": null,
           "sufficient": null,
           "auto_fx": "unavailable"
@@ -90,6 +90,6 @@
       ]
     }
   ],
-  "total_need_usd": 3575.8671,
+  "total_need_usd": 3547.4971,
   "total_need_krw": 60000.0
 }

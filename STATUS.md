@@ -3,7 +3,7 @@
 > ⚠️ 이 파일은 업데이트 비서가 자동으로 씁니다. **손으로 고치지 마세요** (고쳐도 다음 기록 때 덮어씀).
 > 규칙·설명은 START.md · docs/handoff/ · 작업 기록은 docs/log/ 에 새 파일로.
 
-- 갱신: 2026-12-04 14:57 (KST) · 계기: 업데이트 적용 (staging: 오르카 버그 헌트 2026-12-04: a2·dca·office 수정 (검증 통과))
+- 갱신: 2026-12-05 06:14 (KST) · 계기: 매일 점검
 
 ## 봇별 현재 상태
 
@@ -23,9 +23,9 @@
 - 7번 비서(브리핑·PC감시) `bot-office-secretary`: 🟢 실행 중 (12-04 14:57 KST부터)
 - 5번 팬딩 가격표 `bot-office-fanding`: 🟢 실행 중 (12-02 10:47 KST부터)
 - 사무실 터널 `bot-office-tunnel`: ⚪ 꺼짐
-- 6번 업데이트 비서 `bot-updater`: 🟢 실행 중 (12-02 13:46 KST부터)
-- 실패 상태로 남은 서비스·타이머: `bot-office-assets.service`, `live-board.service`
-- 디스크 사용: 47% (남은 10.9GB)
+- 6번 업데이트 비서 `bot-updater`: 🟢 실행 중 (12-04 14:57 KST부터)
+- 실패 상태로 남은 서비스·타이머: `bot-office-assets.service`
+- 디스크 사용: 48% (남은 10.7GB)
 
 ## 최근 적용 10건
 
@@ -42,7 +42,7 @@
 
 ## 대기 중인 업로드 (아직 승인 안 됨)
 
-- `captures/p-verify`: p-verify/05_correction_20261129.md, p-verify/14_k_pattern_analysis.md, p-verify/15_output_v16.txt, p-verify/15_verify_k_pattern.py, p-verify/16_test_k_pattern.py, p-verify/18_output.txt 외
+- 없음
 
 ## AI·사람 작업 순서 (요약)
 
