@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""팬딩 서버 직접 수집기 — fanding_fetch_server.py  (VERSION v1.7.2)
+"""팬딩 서버 직접 수집기 — fanding_fetch_server.py  (VERSION v1.8.1)
 
 하는 일 (이것만 한다)
-  서버(GCP)가 fanding.kr 작성자 페이지에서 최신 가격표 글을 찾아,
-  글 안에서 가장 큰 이미지를 받아 기존 /api/fanding/upload 로 POST 한다.
+  서버(GCP)가 fanding.kr P 시리즈(https://fanding.kr/@laofus/series/1933/)에서 최신 가격표 글을 찾아,
+  글 안에서 가장 큰 이미지를 받아 fanding_direct_upload 와 같은 검사·형식으로 서버 INBOX 에 바로 넣는다.
   그 뒤의 판독(Gemini→DeepSeek)·날짜 대조·state.json·자동주문·자동환전·텔레그램 버튼은
   기존 fanding_trade.py loop 가 그대로 한다. 이 모듈은 그 코드를 부르지도 바꾸지도 않는다.
 
@@ -14,10 +14,12 @@
   fanding_trade.bridge_state()         스캔 게이트 읽기 (값을 바꾸지 않음)
   fanding_trade.fanding_scan_paused()  게이트가 멈춤(waiting_09/retry_09/stopped)이면 접속 안 함
   fanding_trade.now_kst(), HOME, INBOX
+  fanding_direct_upload.upload()       토큰·크기·헤더·expected 검사 후 INBOX 에 .json/.img 원자 저장
 
 명령
-  run            매일 아침 타이머가 실행 (07:50 KST~). 새 글이 나올 때까지 5분 간격, 11:00 에 종료
-  check          시험 조회: 로그인 확인 + 최신 글 + 가장 큰 이미지 크기만 출력 (업로드·상태 변경 없음)
+  run            매일 아침 타이머가 실행 (07:50 KST~). 새 글이 나올 때까지 5분 간격, stop_at(11:30) 에 종료
+  test           시험 조회: 새 가격표를 찾는지 확인 + test_images 저장 (INBOX·상태 변경 없음)
+  check          시험 조회: 로그인 확인 + 최신 글 + 가장 큰 이미지 크기만 출력 (INBOX·상태 변경 없음)
   login          한 번만: 아이디·비밀번호를 SSH 창에서 직접 입력 (화면에 안 보임, 어디에도 저장 안 함)
   login-cookies  로그인 대안: 쿠키 JSON 파일을 프로필에 넣고 파일은 지움
   init           한 번만: 지금 최신 글을 '이미 처리한 글'로 기록 (어제 표를 다시 올리지 않게)
@@ -27,11 +29,14 @@
 비밀 규칙: 토큰·비밀번호를 코드·로그·상태 파일에 적지 않는다. 토큰은 fanding.json 에서 읽기만 한다.
 """
 
-VERSION = "v1.7.2"
+VERSION = "v1.8.1"
 
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows 로컬 시험 전용 (리눅스 서버에서는 항상 fcntl 사용)
+    fcntl = None
 import getpass
 import hashlib
 import json
@@ -39,22 +44,20 @@ import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 import uuid
 from datetime import datetime, timedelta
 
+import fanding_direct_upload as fdu
 import fanding_trade as ft
 
 # ── 설정 (fanding.json 의 "server_fetch": {...} 로 덮어쓸 수 있음. 비밀값은 여기 없음) ──
 DEFAULTS = {
-    "author_url": "https://fanding.kr/@laofus/",
+    "author_url": "https://fanding.kr/@laofus/series/1933/",
     "login_url": "https://fanding.kr/login",
-    # 글 주소 모양. 마지막 괄호 = 글 번호(숫자). 서버 check 결과를 보고 맞지 않으면 설정에서 고친다.
-    "post_regex": r"^https?://(?:www\.)?fanding\.kr/(?:[a-z]{2}/)?@laofus/(?:post|posts|p|feed|community/post)/(\d+)",
-    "upload_url": "http://127.0.0.1:8765/api/fanding/upload",
-    "poll_minutes": 5,            # 새 글 확인 간격 (지시문 §6-2)
+    # 글 주소 모양. 마지막 괄호 = 글 번호(숫자). 시리즈·포스트 주소 모두 지원.
+    "post_regex": r"^https?://(?:www\.)?fanding\.kr/(?:[a-z]{2}/)?@laofus/(?:post|posts|p|feed|community/post|series/\d+)/(\d+)",
+    "stop_at": "11:30",           # 매일 P 수집 종료 시각 (KST)
+    "poll_minutes": 5,            # 새 글 확인 간격 (분)
     "min_image_pixels": 200000,   # 이보다 작은 이미지(아이콘·프로필)는 표 후보에서 뺀다
     "nav_timeout_s": 45,
     # audit-fix 4-1: 최신 글·가격표 이미지 판정 강화. 기본값은 기존 동작(글 번호 최대 글, 가장 큰 이미지)을 바꾸지 않는다.
@@ -69,7 +72,9 @@ DEFAULTS = {
 STATE_F = ft.HOME / "server_fetch_state.json"
 PROFILE = ft.HOME / "server_fetch_profile"     # 서버 전용 브라우저 프로필 (PC 프로필 복사 안 함)
 LOCK_F = ft.HOME / ".server_fetch.lock"
+PROFILE_LOCK_F = ft.HOME / ".server_fetch_profile.lock"
 DEBUG_PNG = ft.HOME / "server_fetch_debug.png"
+TEST_DIR = ft.HOME / "test_images"
 
 BROWSER_ARGS = [  # 1GB 서버용: 가볍게
     "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions", "--mute-audio",
@@ -88,8 +93,19 @@ def log(msg):
 
 
 def scfg():
+    base = ft.cfg()
+    sf = base.get("server_fetch") or {}
     c = dict(DEFAULTS)
-    c.update(ft.cfg().get("server_fetch") or {})
+    c.update(sf)
+    series = sf.get("series_url") or base.get("series_url")
+    if series and "author_url" not in sf:
+        c["author_url"] = series
+    if "stop_at" not in sf and base.get("stop_at"):
+        c["stop_at"] = base["stop_at"]
+    if "poll_minutes" not in sf:
+        retry_min = sf.get("retry_min") or base.get("retry_min")
+        if retry_min:
+            c["poll_minutes"] = int(retry_min)
     return c
 
 
@@ -131,47 +147,16 @@ def write_note(text):
     log(f"note 남김: {text[:80]}")
 
 
-# ── 전달: 기존 /api/fanding/upload 로 POST (http_upload 이 그대로 inbox 에 씀) ──
-def _ascii_url(u):
-    return urllib.parse.quote(u, safe=":/?&=#@%+~.-_")
-
-
+# ── 전달: HTTP 없이 fanding_direct_upload 와 같은 검사·형식으로 INBOX 에 직접 기록 ──
 def deliver(post, data, expected, sc=None):
-    sc = sc or scfg()
-    bad = image_ok(data)
-    if bad:
-        raise FetchError(f"이미지 형식/크기 불량({bad}, {len(data)}바이트)")
     token = ft.cfg().get("upload_token") or ""
-    if len(token) < 20:
-        raise FetchError("서버 설정에 upload_token 이 없음")
-    batch = hashlib.sha256(f"{post}|{expected}".encode()).hexdigest()[:16]
-    headers = {
-        "X-Fanding-Token": token,
-        "X-Fanding-Post": _ascii_url(post)[:300],
-        "X-Fanding-Batch": batch,
-        "X-Fanding-Index": "0",
-        "X-Fanding-Count": "1",
-        "X-Fanding-Mode": "live",
-        "X-Fanding-Expected": expected,
-        "Content-Type": "application/octet-stream",
-    }
-    req = urllib.request.Request(sc["upload_url"], data=data, headers=headers, method="POST")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 127.0.0.1 → 프록시 안 탐
     try:
-        with opener.open(req, timeout=30) as r:
-            body = r.read().decode("utf-8", "replace")
-            status = r.status
-    except urllib.error.HTTPError as e:
-        raise FetchError(f"업로드 거절 HTTP {e.code}")
-    except Exception as e:
-        raise FetchError(f"업로드 연결 실패: {type(e).__name__}")
-    try:
-        ok = json.loads(body).get("ok") is True
-    except Exception:
-        ok = False
-    if status != 200 or not ok:
-        raise FetchError(f"업로드 응답 이상 HTTP {status}")
-    log(f"업로드 완료: {len(data)}바이트 expected={expected} batch={batch}")
+        names = fdu.upload("p", [(post, data)], token, post=post, expected=expected, write=True)
+    except fdu.Reject as e:
+        raise FetchError(f"INBOX 기록 거절({e})")
+    except OSError as e:
+        raise FetchError(f"INBOX 저장 실패: {type(e).__name__}")
+    log(f"INBOX 기록 완료: {len(data)}바이트 expected={expected} 파일={names[0] if names else '-'}")
 
 
 # ── 스캔 게이트 (읽기만) ──
@@ -220,6 +205,13 @@ def routine(st, *, now, sleep, fetch, send, note, paused, expected, deadline, re
         r = fetch(st["last_post_id"])
         kind = r.get("kind")
         if kind == "ok":
+            sha = hashlib.sha256(r["data"]).hexdigest()
+            seen = st.get("seen_sha256") or []
+            if sha in seen:
+                log(f"중복 이미지(sha256={sha[:12]}) → INBOX 기록 건너뜀")
+                st["last_post_id"] = r["post_id"]
+                st["last_post"] = r["post"]
+                return "already"
             try:
                 send(r["post"], r["data"], exp)
             except Exception as e:
@@ -229,7 +221,8 @@ def routine(st, *, now, sleep, fetch, send, note, paused, expected, deadline, re
                 st["done_expected"] = exp
                 st["last_post_id"] = r["post_id"]
                 st["last_post"] = r["post"]
-                st["last_sent"] = {"at": now().isoformat(), "expected": exp, "bytes": len(r["data"])}
+                st["seen_sha256"] = ([x for x in seen if x != sha] + [sha])[-60:]
+                st["last_sent"] = {"at": now().isoformat(), "expected": exp, "bytes": len(r["data"]), "sha256": sha[:16]}
                 return "sent"
         if kind == "no_new":
             log(f"새 글 없음 → {poll_s // 60}분 뒤 다시 확인")
@@ -252,8 +245,23 @@ def routine(st, *, now, sleep, fetch, send, note, paused, expected, deadline, re
              "(기존 09:40·11:00 알림 흐름은 그대로)")
         st["halted"] = {"at": now().isoformat(), "reason": detail[:200]}
         return "stopped"
-    log("11:00 까지 새 표 없음 → 종료 (기존 미도착 알림 흐름에 맡김)")
+    log(f"{deadline.strftime('%H:%M')} 까지 새 표 없음 → 종료 (기존 미도착 알림 흐름에 맡김)")
     return "deadline"
+
+
+@contextlib.contextmanager
+def profile_lock():
+    """P·VR6 서버 수집기가 같은 브라우저 프로필을 동시에 열지 않도록 잠금"""
+    ft.HOME.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
+    fd = os.open(PROFILE_LOCK_F, os.O_CREAT | os.O_RDWR, 0o660)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 # ── 브라우저 (수집할 때만 띄우고 바로 닫음) ──
@@ -263,23 +271,24 @@ def browser(sc):
         from playwright.sync_api import sync_playwright
     except ImportError:
         raise FetchError("playwright 미설치")
-    PROFILE.mkdir(parents=True, exist_ok=True)
-    os.chmod(PROFILE, 0o700)
-    with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(PROFILE), headless=True, args=BROWSER_ARGS,
-            viewport={"width": 1280, "height": 1800}, locale="ko-KR", timezone_id="Asia/Seoul")
-        try:
-            ctx.set_default_timeout(sc["nav_timeout_s"] * 1000)
+    with profile_lock():
+        PROFILE.mkdir(parents=True, exist_ok=True)
+        os.chmod(PROFILE, 0o700)
+        with sync_playwright() as p:
+            ctx = p.chromium.launch_persistent_context(
+                str(PROFILE), headless=True, args=BROWSER_ARGS,
+                viewport={"width": 1280, "height": 1800}, locale="ko-KR", timezone_id="Asia/Seoul")
+            try:
+                ctx.set_default_timeout(sc["nav_timeout_s"] * 1000)
 
-            def _route(route):
-                if route.request.resource_type in ("font", "media"):
-                    return route.abort()
-                return route.continue_()
-            ctx.route("**/*", _route)
-            yield ctx
-        finally:
-            ctx.close()
+                def _route(route):
+                    if route.request.resource_type in ("font", "media"):
+                        return route.abort()
+                    return route.continue_()
+                ctx.route("**/*", _route)
+                yield ctx
+            finally:
+                ctx.close()
 
 
 def _settle(page, ms=15000):
@@ -369,6 +378,15 @@ def find_posts(ctx, sc):
     try:
         page.goto(sc["author_url"], wait_until="domcontentloaded")
         _settle(page)
+        for label in ("최신순", "최신"):
+            try:
+                btn = page.get_by_text(label, exact=True)
+                if btn.count():
+                    btn.first.click(timeout=2000)
+                    page.wait_for_timeout(1500)
+                    break
+            except Exception:
+                pass
         posts, hrefs = {}, []
         for _ in range(6):          # JS 렌더링 대기 (최대 약 15초)
             if _looks_login(page.url):
@@ -380,6 +398,10 @@ def find_posts(ctx, sc):
                     posts[int(m.group(1))] = h.split("#")[0]
             if posts:
                 break
+            try:
+                page.mouse.wheel(0, 2000)
+            except Exception:
+                pass
             page.wait_for_timeout(2500)
         diag = {"url": page.url, "anchors": len(hrefs),
                 "author_links": sorted({h for h in hrefs if "@laofus" in h})[:15],
@@ -490,6 +512,9 @@ def fetch_once(known_id, sc=None):
 @contextlib.contextmanager
 def single_instance():
     ft.HOME.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
     fd = os.open(LOCK_F, os.O_CREAT | os.O_RDWR, 0o660)
     try:
         try:
@@ -504,7 +529,6 @@ def single_instance():
 
 def cmd_run():
     sc = scfg()
-    c = ft.cfg()
     with single_instance():
         st = load_state()
         n = ft.now_kst()
@@ -512,12 +536,46 @@ def cmd_run():
             st, now=ft.now_kst, sleep=time.sleep, fetch=lambda k: fetch_once(k, sc),
             send=lambda p, d, e: deliver(p, d, e, sc), note=write_note, paused=gate_paused,
             expected=ft.last_session_date().isoformat(),
-            deadline=kst_at(n, c.get("missing_alert_kst", "11:00")),
-            retry_at=kst_at(n, c.get("diag_send_kst", "09:00")),
+            deadline=kst_at(n, sc.get("stop_at", "11:30")),
+            retry_at=kst_at(n, ft.cfg().get("diag_send_kst", "09:00")),
             poll_s=int(sc["poll_minutes"]) * 60)
         st["last_run"]["result"] = res
         save_state(st)
         log(f"결과: {res}")
+
+
+def _img_ext(data):
+    if data[:4] == b"\x89PNG":
+        return ".png"
+    if data[:4] == b"RIFF":
+        return ".webp"
+    return ".jpg"
+
+
+def cmd_test(out_dir=None, sc=None):
+    """업로드·상태 변경 없이 새 표를 찾는지 확인하고 이미지를 로컬에 저장"""
+    sc = sc or scfg()
+    st = load_state()
+    known_id = st.get("last_post_id")
+    print(f"버전 {VERSION} / expected {ft.last_session_date().isoformat()} / 처리한 글 {known_id}")
+    print(f"시리즈 {sc['author_url']} / INBOX {ft.INBOX}")
+    res = fetch_once(0, sc)
+    kind = res.get("kind")
+    if kind != "ok":
+        print(f"결과: {kind} {res.get('detail', '')}")
+        return 1
+    pid = res["post_id"]
+    is_new = (not known_id) or (int(pid) > int(known_id))
+    folder = TEST_DIR if out_dir is None else out_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    data = res["data"]
+    out_file = folder / f"p_post_{pid}{_img_ext(data)}"
+    out_file.write_bytes(data)
+    sha = hashlib.sha256(data).hexdigest()[:12]
+    print(f"글: {res['post']} (id={pid}, 새글={is_new})")
+    print(f"저장: {out_file} ({len(data)}바이트, sha256={sha})")
+    print("결과: test_ok (업로드 안 함)")
+    return 0
 
 
 def cmd_check():
@@ -638,7 +696,7 @@ def cmd_reset():
 def main(argv=None):
     ap = argparse.ArgumentParser(description=f"팬딩 서버 직접 수집기 {VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for c in ("run", "check", "login", "init", "reset", "status"):
+    for c in ("run", "test", "check", "login", "init", "reset", "status"):
         sub.add_parser(c)
     lc = sub.add_parser("login-cookies")
     lc.add_argument("path")
@@ -646,6 +704,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == "run":
         cmd_run()
+    elif a.cmd == "test":
+        sys.exit(cmd_test())
     elif a.cmd == "check":
         cmd_check()
     elif a.cmd == "login":
