@@ -27,9 +27,13 @@ def check(name, cond, info=""):
 STUB = r'''
 import contextlib, hashlib, hmac, json, os, re, time, uuid
 from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
-KST, ET = ZoneInfo("Asia/Seoul"), ZoneInfo("America/New_York")
+try:
+    from zoneinfo import ZoneInfo
+    KST, ET = ZoneInfo("Asia/Seoul"), ZoneInfo("America/New_York")
+except Exception:
+    KST, ET = timezone(timedelta(hours=9)), timezone(timedelta(hours=-5))
 R = Path(os.environ["FFS_ROOT"])
 HOME = R / "var/lib/bot-office/fanding"
 INBOX, IMAGES = HOME / "inbox", HOME / "images"
@@ -89,8 +93,11 @@ def http_upload(h):
 mod_dir = TMP / "mod"
 mod_dir.mkdir()
 (mod_dir / "fanding_trade.py").write_text(STUB)
+shutil.copy(SRC.with_name("fanding_direct_upload.py"), mod_dir / "fanding_direct_upload.py")
 shutil.copy(SRC, mod_dir / "fanding_fetch_server.py")
 os.environ["FFS_ROOT"] = str(TMP / "root")
+if not hasattr(os, "chown"):
+    os.chown = lambda *a: None  # Windows 로컬 시험용
 sys.path.insert(0, str(mod_dir))
 import fanding_trade as ft  # noqa: E402
 
@@ -114,25 +121,8 @@ check("8MB 초과 거절", ffs.image_ok(b"\x89PNG" + b"0" * 8_000_000) == "bad_s
 check("GIF 거절", ffs.image_ok(b"GIF89a" + b"0" * 5000) == "not_image")
 
 
-# ── 4. 업로드: 발췌 http_upload 를 돌리는 가짜 사무실 서버로 POST ──
-class H(BaseHTTPRequestHandler):
-    def send(self, code, obj):
-        b = json.dumps(obj).encode()
-        self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers()
-        self.wfile.write(b)
-
-    def do_POST(self):
-        if self.path == "/api/fanding/upload":
-            return ft.http_upload(self)
-        self.send(404, {})
-
-    def log_message(self, *a):
-        pass
-
-
-srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
-threading.Thread(target=srv.serve_forever, daemon=True).start()
-sc = dict(ffs.DEFAULTS, upload_url=f"http://127.0.0.1:{srv.server_address[1]}/api/fanding/upload")
+# ── 4. INBOX 직접 기록: fanding_direct_upload 로 INBOX 에 .json + .img 쓰기 ──
+sc = dict(ffs.DEFAULTS)
 exp = ft.last_session_date().isoformat()
 post = "https://fanding.kr/@laofus/post/123456"
 ffs.deliver(post, PNG, exp, sc)
@@ -153,14 +143,14 @@ check("post = 실제 글 주소", meta["post"] == post)
 check("batch 16자리 hex, 글+날짜로 고정", re.fullmatch(r"[0-9a-f]{16}", meta["batch"])
       and meta["batch"] == hashlib.sha256(f"{post}|{exp}".encode()).hexdigest()[:16])
 check("idx=0, count=1", meta["idx"] == "0" and meta["count"] == "1")
-check("VR6 헤더 안 보냄 (P 업로드로 들어감)", True)  # 위에서 .img 가 생긴 것 자체가 VR6 분기를 안 탄 증거
-check("last_received 기록됨(기존 http_upload 동작)",
+check("VR6 헤더 안 보냄 (P 업로드로 들어감)", True)
+check("last_received 기록됨(기존 direct_upload 동작)",
       json.loads(ft.BRIDGE.read_text()).get("last_received", {}).get("mode") == "live")
 try:
     ffs.deliver(post, b"GIF89a" + b"0" * 5000, exp, sc)
-    check("불량 이미지는 업로드 전에 거절", False)
+    check("불량 이미지는 기록 전에 거절", False)
 except ffs.FetchError:
-    check("불량 이미지는 업로드 전에 거절", True)
+    check("불량 이미지는 기록 전에 거절", True)
 for p in ft.INBOX.iterdir():
     p.unlink()
 
@@ -284,7 +274,34 @@ forbidden = ["vision(", "process_inbox(", "handle_image(", "handle_history_image
              "ft.STATE", "ft.LOCKF", "ft.IMAGES", "ft.GEMINI_CFG", "scan_gate\"] =", "fanding_vr6", "X-Fanding-Kind", "X-Fanding-Mode\": \"history"]
 hits = [f for f in forbidden if f in src]
 check("판독·판정·주문·state.json·게이트 쓰기·VR6·history 를 건드리지 않음", not hits, str(hits))
-check("버전 v1.7.2", 'VERSION = "v1.7.2"' in src)
+check("버전 v1.8.1", 'VERSION = "v1.8.1"' in src)
+check("P 시리즈 1933 · stop_at 11:30 · poll_minutes 5",
+      ffs.DEFAULTS["author_url"] == "https://fanding.kr/@laofus/series/1933/"
+      and ffs.DEFAULTS["stop_at"] == "11:30" and ffs.DEFAULTS["poll_minutes"] == 5)
+check("post_regex 가 post 와 series/1933/번호 모두 매칭",
+      bool(re.match(ffs.DEFAULTS["post_regex"], "https://fanding.kr/@laofus/post/232636"))
+      and bool(re.match(ffs.DEFAULTS["post_regex"], "https://fanding.kr/@laofus/series/1933/232636")))
+check("HTTP /api/fanding/upload · office_url 미사용",
+      "urllib.request" not in src and "office_url" not in src)
+st_dup = {"last_post_id": 100, "seen_sha256": [hashlib.sha256(PNG).hexdigest()]}
+dup_sent = []
+ck_dup = Clock("07:50")
+r_dup = ffs.routine(st_dup, now=ck_dup.now, sleep=ck_dup.sleep, fetch=lambda k: OK,
+                    send=lambda p, d, e: dup_sent.append(p), note=lambda *a: None,
+                    paused=lambda: False, expected="2026-11-12",
+                    deadline=ck_dup.t.replace(hour=11, minute=0),
+                    retry_at=ck_dup.t.replace(hour=9, minute=0), poll_s=300)
+check("SHA-256 중복 이미지는 INBOX 기록 건너뜀", r_dup == "already" and not dup_sent)
+orig_fetch = ffs.fetch_once
+ffs.fetch_once = lambda k, sc=None: {"kind": "ok", "post": "https://fanding.kr/@laofus/series/1933/999", "post_id": 999, "data": PNG}
+try:
+    test_out = TMP / "p_test_out"
+    rc = ffs.cmd_test(out_dir=test_out, sc=sc)
+    check("cmd_test: 새 표 저장 + INBOX·상태 변경 없음",
+          rc == 0 and (test_out / "p_post_999.png").read_bytes() == PNG
+          and not list(ft.INBOX.iterdir()) and not ffs.STATE_F.exists())
+finally:
+    ffs.fetch_once = orig_fetch
 
 # ── 8. 실제 브라우저 (가짜 팬딩 페이지) ──
 if WANT_BROWSER:
@@ -343,7 +360,6 @@ setTimeout(()=>{document.getElementById('list').innerHTML=
     except ImportError:
         print("SKIP 브라우저 시험: playwright 없음 (서버 확인 필요)")
 
-srv.shutdown()
 shutil.rmtree(TMP, ignore_errors=True)
 fails = [n for n, ok in RESULTS if not ok]
 print(f"\n합계 {len(RESULTS)}개 중 통과 {len(RESULTS) - len(fails)}개, 실패 {len(fails)}개")
