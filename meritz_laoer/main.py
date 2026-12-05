@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
 # FILE: meritz_laoer/main.py   (MERITZ_LAOER v2.7.0 · 판 62 v2.21.0)
+# v2.29.0 (2026-12-05): 판 77 — 마감 일일결산을 토스 16:00형으로 바꿈. 16:00 잠정(기록 안 닫음, 하루 1회, 스냅샷 파일로 표시) + 20:00 확정(16:00 이후 바뀐 게 있을 때만, 없으면 안 보냄). 이번사이클 실현·졸업횟수·원화환산·가용현금 추가. 동기화 20:00·매매 로직·BOT_VERSION 그대로.
 # v2.28.0 (2026-12-01): 판 73 — 동기화는 F 를 자동으로 다시 나누지 않음 — F 완성 기준 금액이 바뀌면 미리보기 + [F 재편 적용]/[기존 F 유지] 버튼 (apply_seed_choice). 승인 때 미체결 주문 기록의 F·버킷 번호를 새 번호로 옮김.
 #   재편 실패·합병 보류·늦은 체결 보류 알림을 텔레그램으로 보냄. 매매 신호·목표가·비율·BOT_VERSION 은 안 바꿈
 # v2.27.0 (2026-12-01): 판 72 — 역환전 확정 거절(3099)은 5분 뒤 재시도 (하루 최대 3회). 확정 거절은 환전이 안 나간 게 확실해서 재시도해도 중복 없음. EGW·네트워크·시간 초과(불확실)는 예전대로 당일 중단. 2026-12-01 3099 거절 기록도 재시도 대상으로 봄
@@ -2804,25 +2805,148 @@ def run_fx_tasks(s, note, live):
     return api
 
 
+# ---------------------------------------------------------------- 판77: 16:00 잠정 + 20:00 확정 결산
+CLOSING_PREVIEW_HM = (1600, 1659)   # 판77: 잠정 결산 발송 창 (EST). 토스 16:00~16:59 와 같은 창
+
+
+def _closing_preview_path(s, d):
+    """판77: 잠정 결산 스냅샷 파일 (state_dir 기준). 보냈다는 표시 + 20:00 비교 기준."""
+    return os.path.join(s["state_dir"], "data", "closing_preview_%s.json" % d)
+
+
+def _read_fx_rate(api):
+    """판77: 메리츠 적용환율 읽기 (조회만). market_inputs 와 같은 경로 api.fx_applied_rate().
+    못 읽으면 None → 원화 환산 미확인으로 표시 (결산 발송은 안 막음)."""
+    try:
+        fx = float(api.fx_applied_rate())
+        return fx if fx > 0 else None
+    except Exception:
+        return None
+
+
+def _free_cash_usd(s):
+    """판77: 가용현금(장부) 읽기 전용. free_cash.py 장부 data/free_cash.json 의 free_cash_usd.
+    근거: free_cash.py 머리말 — '봇 장부상 쓸 수 있는 달러 (원작 free_cash_usd)'.
+    FC.load 는 읽기만 함 (ensure_init 을 안 불러 시작값을 안 만듦). 장부가 아직 시작 안 됐으면 None → 미확인."""
+    try:
+        st = FC.load(s["state_dir"])
+    except Exception:
+        return None
+    if not st.get("free_init"):
+        return None
+    try:
+        return float(st.get("free_cash_usd") or 0.0)
+    except (TypeError, ValueError):
+        return None
+
+
+def cycle_realized(cfg):
+    """판77: 이번 사이클 실현수익. 장부 position.json 의 cycle_start 이후 매도 주문 (체결금액 − 원가) 합계.
+    근거: config.py apply_fill 이 cycle_start 를 보유 0주(사이클 종료) 때만 새로 세팅하고,
+    record_realized 가 매도 주문별로 (amt − cost) 를 realized_daily.json 에 쌓음 (판46).
+    cycle_start 가 realized 기록 시작일(since)보다 이르면 그 이전 매도는 기록에 없어 합계에 안 들어감 → (값, True).
+    장부가 없으면 (None, False) → 줄을 안 넣음."""
+    try:
+        pos = cfg.get_position() or {}
+        start = str(pos.get("cycle_start") or "")
+        if not start:
+            return None, False
+        r = realized_load(cfg)
+        since = str(r.get("since") or "")
+        total = 0.0
+        for v in (r.get("orders") or {}).values():
+            if v.get("side") == "SELL" and str(v.get("date") or "") >= start:
+                total += float(v.get("amt") or 0.0) - float(v.get("cost") or 0.0)
+        return round(total, 2), bool(since and start < since)
+    except Exception:
+        return None, False
+
+
+def closing_snapshot_fields(cfg, d):
+    """판77: 결산 비교용 스냅샷 값. 16:00 잠정 때와 20:00 확정 때 같은 방식으로 계산.
+    · exec_ids: 그날 realized 주문들의 체결 id 집합 (record_realized 가 exec_id 중복 방지 — 장부와 같은 규칙)
+    · pnl/total/buys/sells/wins: realized_summary 와 같은 값
+    · qty/principal: 장부 position.json (보유주·원금)"""
+    rs = realized_summary(cfg, d)
+    r = realized_load(cfg, d)
+    ids = set()
+    for v in (r.get("orders") or {}).values():
+        if str(v.get("date")) == str(d):
+            ids.update(str(x) for x in (v.get("ids") or []))
+    pos = cfg.get_position() or {}
+    try:
+        qty = int(pos.get("qty") or 0)
+    except (TypeError, ValueError):
+        qty = 0
+    try:
+        principal = round(float(pos.get("principal") or 0.0), 2)
+    except (TypeError, ValueError):
+        principal = 0.0
+    return {"date": str(d), "exec_ids": sorted(ids), "pnl": rs["pnl"], "total": rs["total"],
+            "buys": rs["buys"], "sells": rs["sells"], "wins": rs["wins"],
+            "qty": qty, "principal": principal}
+
+
+def closing_changed(prev, cur):
+    """판77: 20:00 확정을 보낼지. 16:00 이후 새 체결(exec_id 집합이 달라짐) 또는
+    당일 실현 합계·보유주·장부 원금이 달라졌으면 True. 스냅샷이 없거나 깨졌으면 True (비교 없이 풀로 보냄)."""
+    if not isinstance(prev, dict) or not isinstance(cur, dict):
+        return True
+    if set(prev.get("exec_ids") or []) != set(cur.get("exec_ids") or []):
+        return True
+    for k in ("pnl", "total", "qty", "principal"):
+        if prev.get(k) != cur.get(k):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------- 체결 반영
-def daily_close_text(s, d, items, tst, cfg=None):
-    """v2.15.0 판 41 할 일 4 + v2.19.0 판 46: 마감 일일결산 메시지 글자 (텔레그램 1개). items = 그날 기록의 체결 있는 주문(fill_items), tst = 체결 반영·잔고 맞춤을 마친 F 상태.
+def daily_close_text(s, d, items, tst, cfg=None, mode="확정", fx_rate=None):
+    """판77: 토스 2번 16:00형 마감 일일결산 (판41+판46 형식을 바꿈). mode = '잠정' (16:00) | '확정' (20:00).
+    · 제목에 날짜 + 잠정/확정 표시. 잠정에는 '16:00 기준 잠정 — 16:00~20:00 체결은 확정 쪽에 들어갑니다' 한 줄을 넣음
     · 매매 횟수 = 체결이 1주라도 있는 주문 수 (매수+매도) · 매수/매도 주식수 = 그 주문들의 누적 체결 수량 · 변경 = 매수 − 매도 (순증감)
     · 보유 F = 수량이 있는 F 개수 · 진행중 F = 그중 미완성 F, 진행률 = F 원가 ÷ 그 F 목표(F 완성 기준 금액, 기본 $15,000)
-    · 판 46: 당일 실현수익·매수/익절·누적실현은 realized_summary (봇 장부 기준 · 수수료·세금 미반영 · 기준은 그 함수 설명). cfg 가 없으면 이 세 줄은 '확인 불가'
-    · 이모티콘: 📊 제목 · 💰 당일 실현수익 · 🛒 매수/익절 · 📈 누적실현 · 📦 보유 F · 🔨 진행중 F (매매·매수/매도 줄은 그대로)"""
+    · 당일 실현수익·매수/익절·누적실현은 realized_summary (봇 장부 기준 · 수수료·세금 미반영 · 기준은 그 함수 설명). cfg 가 없으면 이 세 줄은 '확인 불가'
+    · 당일 실현수익 원화 환산: fx_rate(메리츠 적용환율, market_inputs 와 같은 경로)가 있으면 약 N원, 없으면 '원화 환산 미확인'
+    · 이번사이클 실현: cycle_realized (장부 cycle_start 이후 매도 주문 합계 — 그 함수 설명 참조). 장부가 없으면 줄을 안 넣음
+    · 누적실현 졸업 횟수: manual_history.json 의 사이클 종료 기록 수 (config.py _close_cycle 이 보유 0주 때 쌓음)
+    · 오버나이트 이월: 장부 보유주 + 보유 F 층수 · 가용현금(장부) = free_cash.py 장부의 free_cash_usd (시작 전이면 미확인)
+    · 애프터/데이장 감시 안내: 매도 창 근거는 sniper_adapter.py sell_window_open (평일 04:00~04:06 제외 전 구간 · 금요일 20:00 뒤 닫힘)
+    · 넣지 않는 것 (메리츠에 대응 정의 없음): 바벨 금고, SGOV, 예비수혈, 시멘트추가, 시드패스, 자투리절약, 서브그리드, 해금 횟수, ROI% (누적실현을 나눌 시드 정의가 코드에 없음), 회차(층·매수 묶음 수 정의가 없음)
+    · '세후'라는 말은 쓰지 않음 (실현수익은 장부 기준 · 수수료·세금 미반영)
+    · 이모티콘: 🌙 제목 · 💰 당일 실현수익 · 🛒 매수/익절 · 📈 누적실현 · 🔄 이번사이클 · 📦 보유 F · 🔨 진행중 F · 🛏 오버나이트 이월 · 🌇 애프터/데이장 감시 (매매·매수/매도 줄은 그대로)"""
     bq = sum(int(i["q"]) for i in items if i["side"] == "BUY")
     sq = sum(int(i["q"]) for i in items if i["side"] == "SELL")
     act = SN.active_floors(tst if isinstance(tst, dict) else {})
     base = TW.params(s)[0]
-    lines = [f"📊 {d} 마감 일일결산"]
+    mode = "잠정" if str(mode) == "잠정" else "확정"
+    lines = [f"🌙 [16:00 EST 정규장 마감 일일 결산 · {mode}] ({d})"]
+    if mode == "잠정":
+        lines.append("16:00 기준 잠정 — 16:00~20:00 체결은 확정 쪽에 들어갑니다")
     try:
         if cfg is None:
             raise ValueError("cfg 없음")
         rs = realized_summary(cfg, d)
-        lines.append(f"💰 당일 실현수익 {_usd_signed(rs['pnl'])} (봇 장부 기준 · 수수료·세금 미반영)")
+        try:
+            fx = float(fx_rate) if fx_rate is not None else None
+        except (TypeError, ValueError):
+            fx = None
+        if fx is not None and fx > 0:
+            krw = int(round(float(rs["pnl"]) * fx))
+            krw_txt = "0원" if krw == 0 else f"{krw:+,.0f}원"
+            lines.append(f"💰 당일 실현수익 {_usd_signed(rs['pnl'])} (약 {krw_txt} · 봇 장부 기준 · 수수료·세금 미반영)")
+        else:
+            lines.append(f"💰 당일 실현수익 {_usd_signed(rs['pnl'])} (원화 환산 미확인 · 봇 장부 기준 · 수수료·세금 미반영)")
         lines.append(f"🛒 당일 매수 {rs['buys']}회 · 익절 {rs['wins']}회 (이익 매도 주문 수)")
-        lines.append(f"📈 누적실현 {_usd_signed(rs['total'])} ({str(rs['since'])[5:]}부터 기록)")
+        try:
+            hist = cfg._load_json(cfg.FILES["HISTORY"], [])
+            grad = len(hist) if isinstance(hist, list) else 0
+        except Exception:
+            grad = 0
+        lines.append(f"📈 누적실현 {_usd_signed(rs['total'])} ({str(rs['since'])[5:]}부터 기록 · 졸업 {grad}회)")
+        cyc, partial = cycle_realized(cfg)
+        if cyc is not None:
+            lines.append(f"🔄 이번사이클 실현 {_usd_signed(cyc)}" + (" (기록 시작 이후분만)" if partial else ""))
     except Exception as e:
         logging.warning(f"결산 실현수익 계산 실패 {type(e).__name__}: {str(e)[:100]}")
         lines.append("💰 당일 실현수익 확인 불가 (기록을 못 읽음)")
@@ -2835,8 +2959,85 @@ def daily_close_text(s, d, items, tst, cfg=None):
             lines.append(f"🔨 진행중 {lbl.get(int(f['id']), 'F')}: ${float(f.get('cost') or 0):,.0f} / ${tgt:,.0f} ({float(f.get('cost') or 0) / tgt * 100:.1f}%)")
     else:
         lines.append("🔨 진행중 F 없음 (보유 F 모두 완성)")
+    if cfg is not None:
+        try:
+            pos = cfg.get_position() or {}
+            qty = int(pos.get("qty") or 0)
+        except (TypeError, ValueError):
+            qty = 0
+        fc = _free_cash_usd(s)
+        fc_txt = f"${fc:,.2f}" if fc is not None else "미확인"
+        lines.append(f"🛏 오버나이트 이월: 본 {qty}주({len(act)}개층) · 가용현금(장부) {fc_txt}")
+    lines.append("🌇 애프터·🌃 데이장 매도 감시 계속 (04:00~04:06 제외 · 금요일 20:00 뒤 닫힘)")
     lines.append("봇 장부 기준이라 메리츠 앱 실현손익과 다를 수 있어")
     return "\n".join(lines)
+
+
+def run_closing_preview(s, api, note, n):
+    """판77: 16:00~16:59 EST 잠정 결산 (하루 1회). daily_close_text 를 그대로 쓰되 기록을 닫지 않는다.
+    · run_sync 호출 금지 · synced 표시 금지 · 장부·F·주문 변경 금지 (읽는 것만: 체결 내역 조회 + realized/장부 읽기 + 스냅샷 파일 쓰기)
+    · 보냈다는 표시는 state_dir data/closing_preview_<날짜>.json (스냅샷) 으로 남김 — 메모리만 쓰면 재시작 때 중복 발송됨
+    · 16:00 창에 봇이 꺼져 있었으면 건너뜀 (20:00 확정이 비교 없이 풀로 보냄)
+    · 조건은 run_sync 트리거와 같다: live일 때만 (dry_run 이면 건너뜀), 암살자 실전(BB.assassin_blocks)이면 멈춤
+    · api 가 없으면 창 안에서만 MeritzApi 를 만듦 (창 밖이면 API 를 안 건드림)
+    → 반환: '보냄' | '이미 보냄' | '기록 없음' | '모의' | '암살자' | '시간 아님' | '조회 실패' | '발송 실패' (로그·시험용)"""
+    if s.get("dry_run", True):
+        return "모의"
+    if BB.assassin_blocks(s["state_dir"]):
+        return "암살자"
+    hm = n.hour * 100 + n.minute
+    if not (CLOSING_PREVIEW_HM[0] <= hm <= CLOSING_PREVIEW_HM[1]):
+        return "시간 아님"
+    d = n.strftime("%Y-%m-%d")
+    cfg = ConfigManager(s)
+    snap_path = _closing_preview_path(s, d)
+    if os.path.isfile(snap_path):
+        return "이미 보냄"
+    mark_path = os.path.join(s["state_dir"], "data", "orders_%s.json" % d)
+    m = cfg._load_json(mark_path, {})
+    if not isinstance(m, dict) or m.get("synced"):
+        return "기록 없음"
+    if not (m.get("orders") or m.get("attempts")):
+        return "기록 없음"
+    if api is None:
+        try:
+            api = MeritzApi(s["key_file"], os.path.join(s["state_dir"], "data", "meritz_token.json"))
+        except Exception as e:
+            logging.warning(f"16:00 잠정 결산 API 준비 실패 {type(e).__name__}")
+            return "조회 실패"
+    try:
+        rows = fill_rows_for(api, s, d)
+    except Exception as e:
+        logging.warning(f"16:00 잠정 결산 체결 조회 실패 {type(e).__name__}")
+        return "조회 실패"
+    items = fill_items(m, rows)
+    _p0 = cfg.get_position() or {"qty": 0, "principal": 0.0}
+    tst = tower_state_for(cfg, int(_p0["qty"]), float(_p0["principal"]), s)[0]
+    fx = _read_fx_rate(api)
+    text = daily_close_text(s, d, items, tst, cfg, mode="잠정", fx_rate=fx)
+    if not note.send(text):
+        return "발송 실패"
+    try:
+        cfg._save_json(snap_path, closing_snapshot_fields(cfg, d))
+    except Exception as e:
+        logging.warning(f"16:00 잠정 결산 스냅샷 저장 실패 {type(e).__name__} (20:00 확정이 풀로 나감)")
+    return "보냄"
+
+
+def maybe_send_closing_final(s, api, note, cfg, d, items, tst):
+    """판77: 20:00 확정 결산 발송 여부 (run_sync 가 부름). 16:00 잠정 스냅샷과 비교해 바뀐 게 있을 때만 보낸다.
+    · 잠정을 못 보냈으면(스냅샷 없음) 비교 없이 풀로 보낸다 · 바뀐 게 없으면 안 보낸다 (한 줄 알림도 안 보냄)
+    · 바뀐 것의 정의는 closing_changed 참조 (새 체결 exec_id 집합 또는 당일 실현 합계·보유주·장부 원금)
+    → True(보냄) | False(건너뜀). 발송 실패(예외)는 부른 쪽(run_sync)이 잡음."""
+    realized_init(cfg, d)                      # 판 46: 기록 파일이 없으면 오늘을 누적 시작일로 만들어 둠
+    snap_path = _closing_preview_path(s, d)
+    prev = cfg._load_json(snap_path, None)
+    cur = closing_snapshot_fields(cfg, d)
+    if prev is None or closing_changed(prev, cur):
+        fx = _read_fx_rate(api)
+        return bool(note.send(daily_close_text(s, d, items, tst, cfg, mode="확정", fx_rate=fx)))
+    logging.info("20:00 확정 결산 건너뜀 (16:00 잠정 이후 변경 없음)")
+    return False
 
 
 SEED_CHUNK = 3500           # 텔레그램 한 메시지에 담는 글자 수 (Notifier 가 3900 에서 자름)
@@ -3061,9 +3262,8 @@ def run_sync(s, api, note, mark_path):
         alert.append(f"정지: 잔고 {hold}주 ≠ 장부 {pos['qty']}주 (확인한 뒤 정지 해제)")
     if alert:
         note.send(f"{d} 체결 반영 확인 필요\n" + "\n".join(alert))
-    try:                                            # v2.15.0 판 41 할 일 4: 마감 일일결산 (체결 반영 알림 바로 뒤, 별도 메시지 1개) — 실패해도 동기화는 이미 끝남
-        realized_init(cfg, d)                      # 판 46: 기록 파일이 없으면 오늘을 누적 시작일로 만들어 둠
-        note.send(daily_close_text(s, d, items, tst, cfg))
+    try:                                            # 판77: 20:00 확정 결산 — 16:00 잠정 스냅샷과 비교해 바뀐 게 있을 때만 보낸다 (maybe_send_closing_final 참조). 실패해도 동기화는 이미 끝남
+        maybe_send_closing_final(s, api, note, cfg, d, items, tst)
     except Exception as e:
         logging.warning(f"마감 일일결산 메시지 실패 {type(e).__name__}")
     return "완료"
@@ -3220,6 +3420,11 @@ def loop():
                         if (m.get("orders") or m.get("attempts")) and not m.get("synced", True):
                             api = api or MeritzApi(s["key_file"], os.path.join(state, "data", "meritz_token.json"))
                             run_sync(s, api, note, mp)
+                # 판77: 16:00 잠정 결산 (하루 1회 · 기록 안 닫음). 16:00 창에 봇이 꺼져 있었으면 건너뜀 (20:00 확정이 커버)
+                try:
+                    run_closing_preview(s, api, note, n)
+                except Exception as e:
+                    logging.warning(f"16:00 잠정 결산 실패 {type(e).__name__}")
         except Exception as e:
             logging.exception(f"반복 중 오류: {type(e).__name__}")
             try:
