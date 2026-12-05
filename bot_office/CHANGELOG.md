@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.2.1 · 2026-12-05 13:49 (KST)
+- 파일: fanding_fetch_server.py, fanding_vr6_server.py, test_fanding_fetch_server.py, test_fanding_vr6_server.py
+- 내용: 팬딩 P·VR6 서버 직접 수집기 이식 (INBOX 직접 기록, fanding_fetch_server v1.8.1 · fanding_vr6_server v1.1.0)
+- 브랜치: fanding-server-fetch-antigravity
+
 ## v2.2.0 · 2026-12-05 13:49 (KST)
 - 파일: fanding_fetch_server.py, fanding_vr6_server.py, test_fanding_fetch_server.py, test_fanding_vr6_server.py
 - 내용: 팬딩 P·VR6 서버 직접 수집기 이식 (INBOX 직접 기록, fanding_fetch_server v1.8.1 · fanding_vr6_server v1.1.0)
