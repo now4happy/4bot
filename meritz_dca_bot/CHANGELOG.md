@@ -1,5 +1,10 @@
 # 메리츠 적립 변경 기록
 
+## v1.4.7 · 2026-12-05 09:03 (KST)
+- 파일: main.py, sgov.py, t_core.py
+- 내용: 판 76: SGOV 매수·체결 알림 6번 방에서 bridge(5번 방)로 이동 + 알림 파일 주기 정리 (meritz_dca v1.4.7)
+- 브랜치: staging
+
 ## v1.4.6 · 2026-12-04 14:57 (KST)
 - 파일: main.py, sgov.py, t_core.py, t_ui.py
 - 내용: 오르카 버그 헌트 2026-12-04: a2·dca·office 수정 (검증 통과)
