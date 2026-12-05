@@ -2,6 +2,7 @@
 # =====================================================================
 # FILE: meritz_dca_bot/main.py   (MERITZ_DCA v1.1.1)
 # (수정: 2026-12-04, dca-bugs): 휴장일 미진행 알람 오동작 수정 · 분배금 입력 숫자로 기록하던 것 거부
+# v1.4.7 (2026-12-05): 판 76 — SGOV 매수·체결 알림을 6번 방에서 bridge(→ 5번 방)로 이동 + 알림 파일 주기 정리(오래된 알림 재발송 방지). 매매·주문·장부·환전 판단 변경 없음
 # v1.4.4 (2026-12-02): 판 75 — 역자동환전(달러→원화, 하루 1번, settings auto_rfx 기본 꺼짐) 추가. 정방향 환전은 실행 직전 마지막 환전 시각 기록만 더함. 매매·주문·장부 변경 없음
 # v1.4.0 (2026-12-01): 판 70 — 매도 실패 즉시 알림 구멍 메움. 익절 definite 거절과 분할매도 실패(거절·불확실 전부)에도 익절 불확실과 같은 수준의 즉시 알림(패널 + hub critical, 당일 1번·동일 사유 기준). 즉시 알림이 간 종목은 10:20 ET 미진행 알람 목록에서 뺌. 매매 판단·수량·재시도 규칙 변경 없음
 # v1.3.9 (2026-11-28): 판 64 — 6번 남은 이모티콘 3곳 추가 (표시만. 요청 처리·검증·저장·주문·장부·환전 그대로)
@@ -387,8 +388,11 @@ async def sync_fills(client):
         try: fills = await client.fills(d0, d1)
         except Exception as e:
             RL.err("fill_sync", e, event_type="external_call"); return 0
-    lines, keep, changed, steps_done = [], [], False, []
+    lines, sgov_lines, keep, changed, steps_done = [], [], [], False, []
     for p in pend:
+        # 판 76: 실전 SGOV 체결은 6번 방이 아니라 bridge 알림(→ 5번 방). 모의·DRY-는 6번 그대로.
+        to_bridge = (p.get("kind") == "sgov" and not RUN.get("dry", True)
+                     and not str(p.get("no", "")).startswith("DRY-"))
         if str(p.get("no", "")).startswith("DRY-"):
             fq, famt = (p.get("dry_fill") or [0.0, 0.0])
             side = p["side"]
@@ -401,7 +405,7 @@ async def sync_fills(client):
             if p["side"] == "BUY" and ledger_of(s)[0] > 0 and p.get("kind") != "sgov": s["has_held"] = True
             p["applied_q"], p["applied_amt"] = round(float(fq), 6), round(float(famt), 4); changed = True
             px = damt / dq if dq else 0.0
-            lines.append(f"• {p['sym']} {'매수' if p['side'] == 'BUY' else '매도'} {dq:g}주 @ ${px:.2f} → 장부 {ledger_of(s)[0]:g}주 · 평단 ${ledger_avg(s):.4f}")
+            (sgov_lines if to_bridge else lines).append(f"• {p['sym']} {'매수' if p['side'] == 'BUY' else '매도'} {dq:g}주 @ ${px:.2f} → 장부 {ledger_of(s)[0]:g}주 · 평단 ${ledger_avg(s):.4f}")
             RL.ev("state_change", "ledger_fill", "ok", None, actor="scheduler", sym_ref=RL.ref(p["sym"]), side=p["side"],
                   audit_ref=RL.audit("ledger_fill", sym=p["sym"], side=p["side"], fill_qty=dq, fill_amt=round(damt, 4), ledger=s.get("ledger")))
         done = float(p.get("applied_q", 0)) >= float(p["qty"]) - 1e-9
@@ -410,7 +414,7 @@ async def sync_fills(client):
             changed = True
             if done and isinstance(p.get("step"), dict): steps_done.append(p)      # audit-fix 6-9: 전량 체결 확인 → 일차·이월 올림
             if not done:
-                lines.append(f"⚠️ {p['sym']} {'매수' if p['side'] == 'BUY' else '매도'} 주문 {p['qty']:g}주 중 {float(p.get('applied_q', 0)):g}주만 체결 확인 — 앱에서 확인해 주세요")
+                (sgov_lines if to_bridge else lines).append(f"⚠️ {p['sym']} {'매수' if p['side'] == 'BUY' else '매도'} 주문 {p['qty']:g}주 중 {float(p.get('applied_q', 0)):g}주만 체결 확인 — 앱에서 확인해 주세요")
                 if isinstance(p.get("step"), dict): lines.append(f"  ↳ {p['sym']} 일차·이월은 올리지 않았습니다 (체결 미완료). 체결분은 장부에 반영됨 — 관제탑에서 일차 확인·보정해 주세요")
             continue
         keep.append(p)
@@ -447,7 +451,10 @@ async def sync_fills(client):
             except Exception as e: RL.err("step_complete_panel", e)
     if lines:
         send_panel("🧾 [체결 반영 · 봇 장부]\n" + "\n".join(lines), [[{"text": "보유종목 확인", "callback_data": "stock_list"}, {"text": "관제탑", "callback_data": "panel"}]])
-    return len(lines)
+    if sgov_lines:
+        try: BR.write_alert(BR.bridge_dir(SETTINGS), "fill", today, "🧾 [체결 반영 · SGOV 장부]\n" + "\n".join(sgov_lines))
+        except Exception as e: RL.err("sgov_fill_alert", e, event_type="external_call")
+    return len(lines) + len(sgov_lines)
 
 
 async def us_market_open(client) -> bool:
@@ -1601,6 +1608,8 @@ async def bridge_loop(client):
                 if n or time.time() - last_snap >= float(SETTINGS.get("bridge_snapshot_sec") or BRIDGE_SNAPSHOT_SEC):
                     BR.write_snapshot(BR.bridge_dir(SETTINGS), await build_bridge_snapshot(client)); last_snap = time.time()
                     BR.cleanup_results(BR.bridge_dir(SETTINGS))
+                    # 판 76: 알림 파일 정리(3일)는 새 알림 쓸 때만 돌면 새 알림이 없는 날은 파일이 남아, 표시 파일(4일)이 먼저 지워진 뒤 오래된 알림으로 다시 뜬다.
+                    #   스냅샷 주기(≤300초)마다 정리해 3일 넘은 알림 파일은 표시보다 먼저 지운다 (bridge.py 주석의 설계 의도대로).
         except Exception as e:
             RL.err("bridge_loop", e, event_type="decision")
         await asyncio.sleep(5)

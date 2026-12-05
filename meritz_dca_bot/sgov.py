@@ -1,6 +1,7 @@
 # =====================================================================
 # FILE: meritz_dca_bot/sgov.py   (MERITZ_DCA v1.1.0)
 # (수정: 2026-12-04, dca-bugs): buy_plan 수량이 정확한 배수(트렌치금액에서 1주)인 경우 부동소수점 오차 수정
+# v1.4.7 (2026-12-05): 판 76 — SGOV 매수·이월 로그를 6번 방 대신 bridge 알림 파일로 (비서봇이 5번 방으로 보냄, 문구 그대로). 실전(live)만 bridge로, 모의는 6번 보고 그대로.
 # v1.3.8 (2026-12-01): 판 66 — 관문 (a) 환율 자료: FRED 기본 + 야후 자동 폴백. FRED 요청의 meritz-dca User-Agent 제거(requests 기본값), 한 번에 한 출처의 전체 시계열만 사용(이어붙이지 않음),
 #   cache_newer 는 같은 출처 안에서만, 캐시에 provider·primary_ok_kst 기록, 두 출처의 (a) 판정이 다르면 source_disagree 건너뜀 (관문 식·X·회차·수량·주문·환전·장부 그대로)
 #   Muse 검증 수정 (2026-12-01): 야후 받기에 브라우저 User-Agent 추가 — 서버에서 requests 기본 UA는 야후 429, 브라우저 UA는 200 확인
@@ -590,7 +591,9 @@ async def sgov_step(client, order_fn, today_str: str, live: bool) -> dict:
             # 회차금 자체가 1주 값보다 적을 때만 주문 없이 회차 완료 (v1.2.9: 여유 때문에 수량 0이 된 경우는 아래 달러 부족 미룸으로)
             apply_buy(sg, plan, today_str); await save_sgov_progress(sg)
             RL.ev("decision", "sgov_tranche", "ok", "carry_no_order", actor="scheduler", audit_ref=aref)
-            out["logs"].append(f"↪SGOV {n_now}회차: 1주(${price:.2f})보다 적어 주문 없이 대기 달러 ${sg['wait_usd']:.2f} 로 넘김")
+            _carry_txt = f"↪SGOV {n_now}회차: 1주(${price:.2f})보다 적어 주문 없이 대기 달러 ${sg['wait_usd']:.2f} 로 넘김"
+            if live: _alert("buy", today_str, _carry_txt)
+            else: out["logs"].append(_carry_txt)
             out["reserve"] = round(_f(sg["wait_usd"]), 2)
             return out
         if plan["qty"] <= 0 or usd_before < plan["need"]:
@@ -621,8 +624,10 @@ async def sgov_step(client, order_fn, today_str: str, live: bool) -> dict:
         except Exception: usd_after = usd_before
         already = min(spent, max(0.0, usd_before - usd_after))     # 증권사가 이미 뺀 만큼은 예약에서 뺌 (두 번 막지 않게)
         out["reserve"] = round(max(0.0, spent - already) + _f(sg["wait_usd"]), 2)
-        out["logs"].append(f"🛒 SGOV {n_now}/{sg['tranches_total']}회차: {plan['qty']}주 시장가 매수 (회차 예산 ${plan['budget']:.2f}"
-                           f"{' · 7일 상승 기준 무시(3회째 진행)' if dec['override_b'] else ''}) · 다음 {sg['next_due_date']}")
+        _buy_txt = (f"🛒 SGOV {n_now}/{sg['tranches_total']}회차: {plan['qty']}주 시장가 매수 (회차 예산 ${plan['budget']:.2f}"
+                    f"{' · 7일 상승 기준 무시(3회째 진행)' if dec['override_b'] else ''}) · 다음 {sg['next_due_date']}")
+        if live: _alert("buy", today_str, _buy_txt)
+        else: out["logs"].append(_buy_txt)
     except Exception as e:
         RL.err("sgov_step", e, event_type="decision")
     return out
