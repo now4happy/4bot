@@ -3,7 +3,7 @@
 > ⚠️ 이 파일은 업데이트 비서가 자동으로 씁니다. **손으로 고치지 마세요** (고쳐도 다음 기록 때 덮어씀).
 > 규칙·설명은 START.md · docs/handoff/ · 작업 기록은 docs/log/ 에 새 파일로.
 
-- 갱신: 2026-12-07 13:41 (KST) · 계기: 업데이트 적용 (staging: 판 78: 7번 자동환전 8433 고침 (meritz_laoer v2.30.0))
+- 갱신: 2026-12-08 06:10 (KST) · 계기: 매일 점검
 
 ## 봇별 현재 상태
 
@@ -24,8 +24,8 @@
 - 5번 팬딩 가격표 `bot-office-fanding`: 🟢 실행 중 (12-02 10:47 KST부터)
 - 사무실 터널 `bot-office-tunnel`: ⚪ 꺼짐
 - 6번 업데이트 비서 `bot-updater`: 🟢 실행 중 (12-04 14:57 KST부터)
-- 실패 상태로 남은 서비스·타이머: `bot-office-assets.service`, `live-board.service`
-- 디스크 사용: 48% (남은 10.7GB)
+- 실패 상태로 남은 서비스·타이머: `bot-office-assets.service`
+- 디스크 사용: 48% (남은 10.6GB)
 
 ## 최근 적용 10건
 
