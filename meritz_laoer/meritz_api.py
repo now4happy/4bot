@@ -1,5 +1,6 @@
 # ==========================================================
-# FILE: meritz_laoer/meritz_api.py   (MERITZ_LAOER v2.2.6 · 판 39 v2.12.0 1분봉)
+# FILE: meritz_laoer/meritz_api.py   (MERITZ_LAOER v2.27.0 · 판 78 적용환율 원문)
+# v2.27.0 (2026-12-07): 판 78 — fx_applied_raw()·fx_applied_sell_raw() 추가 (tltr_aply_byrt·tltr_aply_slrt 원문 문자열 + exrt_stnd_time 반환). 기존 fx_applied()·fx_applied_sell() float 반환은 유지.
 # v2.26.0 (2026-12-02): 판 74 — 7번 스나이퍼 시세 조회 EGW00121 틱 사망 고침 (2026-12-01 21:44:10 UTC 사건). 근본 원인: 만료 직전 갈아 끼운 새 토큰이 메리츠 쪽에서 60초를 넘어 유효해지지 않았는데(관측 ≥122초),
 #   GET 재시도는 같은 토큰으로 20초·40초(합 60초)만 기다리고 재발급은 120초 간격에 막혀 있어서 그 사이에 틱이 죽음 (판 66이 남긴 구멍). 고침: ① 20초·40초 재시도가 모두 실패하면 새 토큰 나이가 120초(TOKEN_FRESH_MIN_INTERVAL)가 될 때까지만 더 기다렸다가 딱 1번 재발급하고 같은 20초·40초로 다시 재시도 (GET만)
 #   ② 첫 EGW 시각·토큰 지문·발급 시각·나이·재시도 회차·재발급을 로그에 남김 (토큰 값은 안 남김 — sha256 앞 12자 지문만). POST는 그대로 재전송 없음 (판 68). 재발급 최소 간격 120초·매매 로직·수량·가격·60초 규칙은 안 건드림
@@ -346,28 +347,39 @@ class MeritzApi:
             raise MeritzError("USD 예수금 행 없음 또는 중복")
         return _num(usd[0]["estm_frcr_amt"])
 
+    def _fx_applied_raw(self, mnec_clcd, rate_key, err_msg, need_tm=False):
+        """적용환율 원문 문자열 조회 공통 → (원문 문자열, 기준시각 exrt_stnd_time). 읽기 전용. 못 읽으면 MeritzError"""
+        d = self._call("GET", "/forex/v1/rates/applied", {"crcd": "USD", "mnec_clcd": mnec_clcd})
+        data = d.get("data") or {}
+        raw = data.get(rate_key)
+        tm = data.get("exrt_stnd_time")
+        rate_str = str(raw).strip() if raw is not None else ""
+        tm_clean = str(tm).strip() if tm not in (None, "") else ""
+        if not rate_str or _num(rate_str) <= 0 or (need_tm and not tm_clean):
+            raise MeritzError(err_msg)
+        return rate_str, (tm_clean if tm is not None else None)
+
+    def fx_applied_raw(self):
+        """메리츠 환전 적용환율 원문 (원화→달러 매수 기준) → (tltr_aply_byrt 원문 문자열, exrt_stnd_time). 읽기 전용. 못 읽으면 MeritzError"""
+        return self._fx_applied_raw("1", "tltr_aply_byrt", "적용환율 없음 또는 0 이하", need_tm=False)
+
     def fx_applied(self):
         """메리츠 환전 적용환율 (원화→달러 매수 기준) → (원/달러, 기준시각 exrt_stnd_time). 읽기 전용. 못 읽으면 MeritzError"""
-        d = self._call("GET", "/forex/v1/rates/applied", {"crcd": "USD", "mnec_clcd": "1"})
-        data = d.get("data") or {}
-        rate = _num(data.get("tltr_aply_byrt"))
-        if rate <= 0:
-            raise MeritzError("적용환율 없음 또는 0 이하")
-        return rate, data.get("exrt_stnd_time")
+        rate_str, tm = self.fx_applied_raw()
+        return _num(rate_str), tm
 
     def fx_applied_rate(self):
         return self.fx_applied()[0]
 
+    def fx_applied_sell_raw(self):
+        """역환전(달러→원화) 매도 기준 적용환율 원문 → (tltr_aply_slrt 원문 문자열, exrt_stnd_time). 읽기 전용. 못 읽으면 MeritzError."""
+        return self._fx_applied_raw("2", "tltr_aply_slrt", "매도 적용환율 또는 기준시각 없음", need_tm=True)
+
     def fx_applied_sell(self):
         """역환전(달러→원화) 매도 기준 적용환율 → (원/달러, 기준시각 exrt_stnd_time). 읽기 전용. 못 읽으면 MeritzError.
         공식 openapi.json(2026-11-26판) GET /forex/v1/rates/applied: 외화 매도 = mnec_clcd '2', 환율 = tltr_aply_slrt"""
-        d = self._call("GET", "/forex/v1/rates/applied", {"crcd": "USD", "mnec_clcd": "2"})
-        data = d.get("data") or {}
-        rate = _num(data.get("tltr_aply_slrt"))
-        tm = data.get("exrt_stnd_time")
-        if rate <= 0 or not tm:
-            raise MeritzError("매도 적용환율 또는 기준시각 없음")
-        return rate, tm
+        rate_str, tm = self.fx_applied_sell_raw()
+        return _num(rate_str), tm
 
     def krw_cash(self):
         """원화 예수금 (GET /accounts/v1/me/deposit 의 tfam) — 환전 가능 여부 확인용. 읽기 전용. meritz_dca_bot 과 같은 호출"""

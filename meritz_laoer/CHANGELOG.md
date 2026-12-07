@@ -1,5 +1,10 @@
 # 메리츠 SOXL 하이브리드모드 변경 기록
 
+## v1.6.5 · 2026-12-07 (KST)
+- 파일: meritz_laoer/main.py, meritz_laoer/meritz_api.py, meritz_laoer/README.md
+- 내용: 판 78 (main.py v2.30.0, meritz_api.py v2.27.0, BOT_VERSION v2.7.0 그대로): 7번 아침 자동환전 8433 고침 (2026-12-07 09:00·12:47 KST 사건). ① `meritz_api.py`에 `fx_applied_raw()`·`fx_applied_sell_raw()` 추가 — 적용환율 원문 문자열(`tltr_aply_byrt`·`tltr_aply_slrt`)·`exrt_stnd_time` 반환 (기존 `fx_applied()`·`fx_applied_sell()` float 반환 유지) ② `auto_fx()`·`run_fx_reverse_morning()`이 원화/창 확인 뒤 신청 직전에 환율을 다시 조회해 두 번째 조회의 원문 환율 문자열·`exrt_stnd_time`·소수점 둘째 자리 금액(`"1405.00"` 모양)으로 `fx_exchange` 호출. 1% 이상 움직였으면 신청 안 하고 실패 마커도 안 써서 5분 뒤 재시도 경로를 탐 ③ 정방향 환전(`auto_fx`·`run_fx_morning`)에도 판 72 방식 확정 거절 재시도 적용 (`MeritzError definite=True`, EGW 제외 — 5분 뒤 재시도, 하루 최대 3회, `_fx_marker_state`로 옛 8433 기록도 재시도 대상 포함). 네트워크·시간 초과·EGW는 당일 중단(판 68 유지). 매매 로직·주문 시간·상한·여유%·신청 전 마커 그대로. 시험 파일은 검토용만으로 staging에 안 올림
+- 브랜치: 미반영 (push 안 함)
+
 ## v1.6.4 · 2026-12-05 09:30 (KST)
 - 파일: main.py
 - 내용: 판 77: 메리츠 일일결산을 토스 16:00형으로 바꿈 — 16:00 잠정 + 20:00 확정 (바뀐 게 없으면 안 보냄) (meritz_laoer v2.29.0)
