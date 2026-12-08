@@ -4,6 +4,7 @@
 # [모의 ⇄ 0주전환예약 ⇄ 실전] 암살자 분리 승격 스위치 · /barbell 및 /assassin_mode 관제 탑재 ·
 # 스나이퍼 레이더[/avwap] 바벨 SGOV/현금버킷/별도수익금고 및 암살자 슬림 블록 결합 · Case 81 ~ 93)
 인피니트 스노우볼 (Infinite Snowball) v3.0 — 텔레그램 관제탑 모바일 가로폭(36자) 칼맞춤 초슬림 UI 렌더러 및 불사조 폴링 컨트롤러
+- 2026-12-07 연결 추가: /collect (1분봉 백데이터 수집기)
 """
 
 from __future__ import annotations
@@ -3063,6 +3064,21 @@ class TelegramCommandController:
 
         if first_token in ("/assassin_mode", "/assassin_live"):
             await self._toggle_assassin_live_command(chat_id=chat_id)
+            return
+
+        # NEW [2026-12-07]: 1분봉 백데이터 수집기 켜기/끄기/상태
+        if first_token == "/collect":
+            from backdata_collector import handle_command
+
+            await self.send_message(
+                chat_id=chat_id,
+                text=handle_command(
+                    self.context.base_dir,
+                    text,
+                    getattr(self.context, "backdata_progress", None),
+                ),
+                reply_markup=_build_main_reply_keyboard(),
+            )
             return
 
         if first_token == "/reset_assassin":

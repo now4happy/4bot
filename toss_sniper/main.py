@@ -5,6 +5,7 @@
 # 🗡️ [모의 ⇄ 0주전환예약 ⇄ 실전] 암살자 분리 승격 및 실전 암살자 단독 모드 시 스나이퍼/바벨 간섭 100% 차단[SGOV 수동매도 위임] ·
 # 부팅 시 3대 TDD[QuantEngine · Barbell · Assassin] 전수 검증 · Case 01 ~ Case 93 락온)
 인피니트 스노우볼 (Infinite Snowball) v3.0 — 메인 오케스트레이터 코어 모듈
+- 2026-12-07 연결 추가: 1분봉 백데이터 수집기(backdata_collector.py)
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ from assassin_plugin import (
     is_live_assassin_standalone_active,
     run_assassin_plugin_tdd,
 )
+# NEW [2026-12-07]: 백데이터 수집기 연결
+from backdata_collector import backdata_collector_loop
 from barbell_plugin import (
     BARBELL_SAFE_SYMBOL,
     ensure_barbell_ledger,
@@ -944,6 +947,11 @@ async def async_main() -> int:
         ),
     ]
 
+    # NEW [2026-12-07]: 수집기는 감시 대상 tasks 에 넣지 않음(수집기 문제로 매매 봇이 재시작되지 않게)
+    backdata_task = asyncio.create_task(
+        backdata_collector_loop(context), name="backdata_collector_loop"
+    )
+
     touch_bot_heartbeat()
     shutdown_wait_task = asyncio.create_task(
         context.shutdown_event.wait(), name="shutdown_event_wait"
@@ -978,13 +986,13 @@ async def async_main() -> int:
                 reason=str(context.restart_reason or "RESTART_REQUESTED"),
             )
 
-        for t in tasks:
+        for t in [*tasks, backdata_task]:
             if not t.done():
                 t.cancel()
         try:
             await asyncio.wait_for(
                 asyncio.gather(
-                    *tasks, shutdown_wait_task, return_exceptions=True
+                    *tasks, backdata_task, shutdown_wait_task, return_exceptions=True
                 ),
                 timeout=2.0,
             )
