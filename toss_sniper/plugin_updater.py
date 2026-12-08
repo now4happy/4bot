@@ -2031,5 +2031,16 @@ def _cli_main() -> int:
     return 0 if ok_local else 1
 
 
+# [🔗토스 토큰 공유 HOOK] 동기화 뒤 재적용
+try:
+    import toss_hook_patch as _THP
+
+    _execute_git_pull_and_preflight_sync = _THP.wrap_sync(
+        _execute_git_pull_and_preflight_sync, get_bot_base_dir
+    )
+except Exception as _thp_exc:
+    logger.error("🚨 [토큰 공유 훅] 재적용 연결 실패: %r", _thp_exc)
+
+
 if __name__ == "__main__":
     sys.exit(_cli_main())

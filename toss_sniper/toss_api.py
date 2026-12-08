@@ -47,6 +47,11 @@ except Exception:
     httpx = None  # type: ignore
     _HTTPX_KEEPALIVE_OK = False
 
+try:  # [🔗토스 토큰 공유 HOOK] 브리핑과 토큰 1개를 같이 씀 (없으면 원작대로 직접 발급)
+    import toss_token_share as _TTS
+except Exception:
+    _TTS = None
+
 from toss_api_core import (
     ALLOWED_SYMBOLS,
     AssassinLedger,
@@ -591,7 +596,11 @@ class TossApiClient:
                 err_payload = {}
             return status_code, err_payload
 
-    async def _ensure_access_token(self, force_refresh: bool = False) -> str:
+    async def _ensure_access_token(
+        self, force_refresh: bool = False, bad_token: str = ""
+    ) -> str:
+        # [🔗토스 토큰 공유 HOOK] 락을 기다리는 동안 다른 요청이 갱신해도 '거절된 토큰'은 바뀌지 않게
+        rejected = bad_token or (self._access_token if force_refresh else "")
         if (
             not force_refresh
             and self._access_token
@@ -637,18 +646,47 @@ class TossApiClient:
                 "Accept": "application/json",
             }
 
-            status_code, payload = await asyncio.wait_for(
-                asyncio.to_thread(
-                    self._execute_http_sync,
-                    "POST",
-                    url,
-                    headers,
-                    form_data,
-                    "AUTH",
-                    10.0,
-                ),
-                timeout=12.0,
-            )
+            # [🔗토스 토큰 공유 HOOK] 직접 발급하면 브리핑 토큰이 취소(401)되므로 공유 토큰이 먼저.
+            # 거절된 토큰을 알 때만 force. 직접 POST 는 공유 불가(None)일 때만.
+            shared = None
+            if _TTS is not None:
+                try:
+                    shared = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            _TTS.try_acquire,
+                            self.base_url,
+                            self.client_id,
+                            self.client_secret,
+                            force=bool(rejected),
+                            bad_token=rejected,
+                            who="2번 스나이퍼",
+                        ),
+                        timeout=25.0,
+                    )
+                except asyncio.TimeoutError:
+                    raise  # 스레드가 아직 발급 중일 수 있어 직접 발급하지 않음
+                except Exception as exc:
+                    logger.warning("[토큰 공유] 사용 불가: %s", type(exc).__name__)
+            if shared and shared[0] == "ok":
+                self._access_token = shared[1]
+                self._token_expires_mono = time.monotonic() + float(shared[2])
+                return self._access_token
+
+            if shared:  # ("fail", HTTP상태, 응답)
+                status_code, payload = shared[1], shared[2]
+            else:
+                status_code, payload = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._execute_http_sync,
+                        "POST",
+                        url,
+                        headers,
+                        form_data,
+                        "AUTH",
+                        10.0,
+                    ),
+                    timeout=12.0,
+                )
             if status_code != 200 or not isinstance(payload, dict):
                 err_code = str(payload.get("error") or f"http-{status_code}")
                 err_desc = str(
@@ -806,12 +844,15 @@ class TossApiClient:
 
         last_exc: Optional[Exception] = None
         force_token_refresh: bool = False
+        rejected_token: str = ""  # [🔗토스 토큰 공유 HOOK]
         for attempt in range(max_retries + 1):
             try:
                 token = await self._ensure_access_token(
-                    force_refresh=force_token_refresh
+                    force_refresh=force_token_refresh,
+                    bad_token=rejected_token,
                 )
                 force_token_refresh = False
+                rejected_token = ""
                 headers: Dict[str, str] = {
                     "Authorization": f"Bearer {token}",
                     "Accept": "application/json",
@@ -869,7 +910,9 @@ class TossApiClient:
                 )
 
                 if status_code == 401 and attempt < max_retries:
-                    self._access_token = ""
+                    rejected_token = token  # [🔗토스 토큰 공유 HOOK]
+                    if self._access_token == token:  # 이미 교체된 새 토큰은 지우지 않음
+                        self._access_token = ""
                     force_token_refresh = True
                     last_exc = None
                     continue
