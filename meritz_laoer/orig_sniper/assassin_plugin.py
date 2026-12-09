@@ -3707,6 +3707,10 @@ async def _send_5_exit_settlement_alert(
 ) -> None:
     if context is None or not hasattr(context, "send_slim_alert"):
         return
+    # 판79: 모의([모의]) 결산은 보내지 않는다. 실전([실전])만 예전대로 보낸다.
+    # 출구 처리·장부 갱신(update_state)은 이 함수를 부르기 전에 이미 끝났으므로, 여기 조기 반환은 발송만 막는다.
+    if not was_live_pos:
+        return
     m_tag = "[실전]" if was_live_pos else "[모의]"
     ep = safe_float(st.get("entry_price"), 0.0)
     xp = safe_float(st.get("today_exit_price"), 0.0)
