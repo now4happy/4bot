@@ -1,5 +1,10 @@
 # 메리츠 SOXL 하이브리드모드 변경 기록
 
+## v1.6.6 · 2026-12-09 15:48 (KST)
+- 파일: assassin_plugin.py
+- 내용: 판79: 암살자 모의 결산 발송 막음 (orig_sniper/assassin_plugin.py, CHANGELOG v1.6.6)
+- 브랜치: staging
+
 ## v1.6.6 · 2026-12-09 (KST)
 - 파일: orig_sniper/assassin_plugin.py
 - 내용: 판 79: 암살자 모의 결산 발송 막음 ([모의] 암살자 당일 매매 종료 및 퇴근 결산 + 누적 성적표 안 보냄). 실전([실전])이면 예전대로 보냄. 출구 처리·장부 갱신·모의/실전 모드 전환 그대로 (BOT_VERSION v2.7.0 그대로)

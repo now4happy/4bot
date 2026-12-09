@@ -1,5 +1,10 @@
 # 2번 토스 스나이퍼 변경 기록
 
+## v1.3.1 · 2026-12-09 15:48 (KST)
+- 파일: plugin_updater.py, toss_api.py, toss_hook_patch.py, toss_token_share.py
+- 내용: 판79: 암살자 모의 결산 발송 막음 (orig_sniper/assassin_plugin.py, CHANGELOG v1.6.6)
+- 브랜치: staging
+
 ## v1.3.0 · 2026-12-08 10:03 (KST)
 - 파일: backdata_collector.py, main.py, tg_ui_plugin.py
 - 내용: 1분봉 백데이터 수집기 추가 (토스 스나이퍼 내장, 재사용 가능, 기본 꺼짐)
