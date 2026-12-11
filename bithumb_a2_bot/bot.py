@@ -836,9 +836,18 @@ class Bot:
                 price = eng.forming['close']
             elif eng.last_bar is not None:
                 price = eng.last_bar['close']
-            if eng.ready and eng.last_bar is not None:
-                mid = eng.last_bar['mid']
-                atr = eng.last_bar['atr']
+            if eng.ready:
+                # last_bar is not persisted: after a restart it is None
+                # until the next 4H bar closes, but the EMA/ATR objects
+                # are restored from state and hold the same values.
+                mid = atr = None
+                if eng.last_bar is not None:
+                    mid = eng.last_bar['mid']
+                    atr = eng.last_bar['atr']
+                if mid is None and eng.ema.count >= eng.ema.n:
+                    mid = eng.ema.value
+                if atr is None and eng.atr.count >= eng.atr.n:
+                    atr = eng.atr.value
                 if mid is not None and atr is not None:
                     exit_level = mid
                     entry_level = mid + eng.multiplier * atr
