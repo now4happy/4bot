@@ -99,6 +99,8 @@ except ImportError:  # pragma: no cover
     A2Panel = MultiCoinPanel = None
 
 
+MIN_SEED = 10000.0  # smallest seed (capital) the panel may set
+
 COIN_STATE_OK = 'ok'
 COIN_STATE_ENTRY_BLOCKED = 'entry_blocked'
 COIN_STATE_MONITOR_RECOVERY = 'monitor_recovery'
@@ -479,6 +481,7 @@ class Bot:
         self.kill_switch = None
         self.failsafe = None
         self.panel = None
+        self._seed_request = None  # panel-queued seed, applied at poll
         self._orders_path = os.path.join(state_dir, 'orders.json')
         if self.live:
             live_cfg = cfg.get('live', {})
@@ -779,10 +782,12 @@ class Bot:
                 return False, {'reason': 'not_allocated'}
             return reconcile(local_cash, local_qty, accounts,
                              krw_excess=excess)
-        # Two coins on one KRW balance (see shared_krw.py). BTC's
-        # recorded krw_excess is the untouched pool.
-        if self.coin != 'BTC' or self.engine is None:
-            excess = float(data['pool'])
+        # Two coins on one KRW balance (see shared_krw.py). The ledger
+        # pool is the single source of truth for both coins: a panel
+        # seed change moves pool money without touching the other
+        # coin's recorded krw_excess, so that copy must not be read
+        # here. (Start paths still keep krw_excess == pool.)
+        excess = float(data['pool'])
         first = None
         for held in SharedKrw.candidates(data, other_coin(self.coin)):
             ok, detail = reconcile(local_cash, local_qty, accounts,
@@ -806,45 +811,94 @@ class Bot:
         return check_clean_start(
             accounts, self.cfg.get('live', {}).get('capital', 0))
 
+    def _pool_available(self):
+        """KRW a seed increase may draw from, or None when unknown."""
+        if self.shared is not None:
+            try:
+                data = self.shared.load()
+            except SharedLedgerError:
+                return None
+            if data is not None:
+                return float(data['pool'])
+        if self.engine is not None:
+            return float(getattr(self.engine, 'krw_excess', 0.0) or 0.0)
+        return None
+
     def _panel_snapshot(self):
+        eng = self.engine
         pos = None
-        if self.engine is not None and self.engine.position is not None:
-            p = self.engine.position
-            pos = {'entry': p['entry'], 'stop': p['stop'], 'qty': p['qty']}
+        price = None
+        entry_level = exit_level = atr = None
+        next_notional = next_risk = None
+        unrealized_pct = None
+        if eng is not None:
+            if eng.forming is not None:
+                price = eng.forming['close']
+            elif eng.last_bar is not None:
+                price = eng.last_bar['close']
+            if eng.ready and eng.last_bar is not None:
+                mid = eng.last_bar['mid']
+                atr = eng.last_bar['atr']
+                if mid is not None and atr is not None:
+                    exit_level = mid
+                    entry_level = mid + eng.multiplier * atr
+            if eng.position is not None:
+                p = eng.position
+                pos = {'entry': p['entry'], 'stop': p['stop'],
+                       'qty': p['qty']}
+                if price and p['entry']:
+                    unrealized_pct = (float(price) / float(p['entry'])
+                                      - 1.0) * 100.0
+            elif atr and price:
+                equity = eng.cash + eng.qty * price
+                dist = eng.stop_atr * atr
+                if dist > 0 and equity > 0:
+                    qty = eng.risk * equity / dist
+                    qty = min(qty, eng.cash
+                              / (price * (1.0 + eng.fee_rate)))
+                    if qty > 0:
+                        next_notional = qty * price
+                        next_risk = qty * dist
         return {
             'coin': self.coin,
-            'version': self.cfg.get('version', ''),
-            'mode': 'live' if self.live else 'paper',
-            'status': self.coin_status,
-            'ready': bool(self.engine and self.engine.ready),
-            'bars_completed': self.engine.bars_completed if self.engine else 0,
+            'live': self.live,
+            'ready': bool(eng and eng.ready),
+            'price': price,
+            'entry_level': entry_level,
+            'exit_level': exit_level,
+            'atr': atr,
             'position': pos,
-            'cash': self.engine.cash if self.engine else None,
-            'qty': self.engine.qty if self.engine else None,
-            'fills': len(self.engine.fills) if self.engine else 0,
-            'power': self.power,
-            'kill_switch': bool(self.kill_switch and self.kill_switch.active()),
-            'ws_enabled': bool(self.ws_feed is not None),
+            'unrealized_pct': unrealized_pct,
+            'capital': eng.capital if eng else None,
+            'cash': eng.cash if eng else None,
+            'qty': eng.qty if eng else None,
+            'equity': (eng.cash + eng.qty * price
+                       if eng and price else
+                       (eng.cash if eng else None)),
+            'next_buy_notional': next_notional,
+            'next_buy_risk': next_risk,
+            'risk': eng.risk if eng else None,
+            'stop_atr': eng.stop_atr if eng else None,
+            'fee_rate': eng.fee_rate if eng else None,
+            'pool': self._pool_available(),
+            'min_seed': MIN_SEED,
+            'seed_pending': self._seed_request is not None,
+            'paused': bool(self.kill_switch
+                           and self.kill_switch.active()),
+            'halted': bool(self.live_halted or self._fee_halted
+                           or self.coin_status != COIN_STATE_OK),
         }
 
     def _panel_history(self):
-        lines = []
+        fills = []
         if self.engine is not None:
             for fill in self.engine.fills[-15:]:
-                lines.append('%s %s %s %s @ %s (%s)' % (
-                    fill['time'], fill['side'], fill['qty'], self.coin,
-                    fill['fill_price'], fill['reason']))
-        return lines
-
-    def _panel_accounts(self):
-        if self.live and self.api is not None:
-            return self.api.get_accounts()
-        if self.engine is not None:
-            return [{'currency': 'KRW', 'balance': self.engine.cash,
-                     'locked': 0, 'avg_buy_price': 0},
-                    {'currency': self.coin, 'balance': self.engine.qty,
-                     'locked': 0, 'avg_buy_price': 0}]
-        return []
+                fills.append({'time': fill['time'],
+                              'side': fill['side'],
+                              'qty': fill['qty'],
+                              'price': fill['fill_price'],
+                              'reason': fill['reason']})
+        return fills
 
     def _toggle_power(self):
         self.power = not self.power
@@ -855,30 +909,103 @@ class Bot:
             pass
         return self.power
 
+    # -- seed (capital) change from the panel ---------------------------
+    def _seed_check(self, amount):
+        """(ok, message) for a seed change to `amount`, checked
+        against the current pool/cash. Pure check, nothing moves."""
+        if not self.live:
+            return False, '실전 모드에서만 시드를 바꿀 수 있어.'
+        if self.engine is None:
+            return False, '봇이 아직 시작되지 않았어.'
+        if amount is None or amount != amount or amount in (
+                float('inf'), float('-inf')):
+            return False, '금액을 알아듣지 못했어.'
+        amount = float(round(amount))
+        if amount < MIN_SEED:
+            return False, ('최소 %s부터 가능해.'
+                           % format(int(MIN_SEED), ','))
+        delta = amount - self.engine.capital
+        if delta == 0:
+            return False, '지금 시드와 같아.'
+        if delta > 0:
+            pool = self._pool_available()
+            if pool is None:
+                return False, '계좌 여유분을 확인하지 못했어.'
+            if pool < delta:
+                return False, ('계좌 여유분이 %s뿐이라 그만큼 늘릴 수 없어.'
+                               % format(int(round(pool)), ','))
+        elif self.engine.cash < -delta:
+            return False, ('현금이 %s뿐이라 그만큼 줄일 수 없어. '
+                           '보유분을 팔면 현금이 늘어나.'
+                           % format(int(round(self.engine.cash)), ','))
+        return True, ''
+
+    def _request_seed(self, amount):
+        """Panel action: validate and queue; applied at the next poll
+        so the ledger, engine and reconciliation move together."""
+        ok, message = self._seed_check(amount)
+        if not ok:
+            return False, message
+        self._seed_request = float(round(amount))
+        return True, '시드 변경 접수했어. 다음 점검 때 적용하고 알려줄게.'
+
+    def _apply_seed_request(self):
+        if self._seed_request is None:
+            return
+        amount = self._seed_request
+        self._seed_request = None
+        ok, message = self._seed_check(amount)
+        if not ok:
+            self._alert('seed_change_failed', message)
+            return
+        eng = self.engine
+        old = eng.capital
+        delta = amount - old
+        try:
+            if self.shared is not None and self.shared.load() is not None:
+                new_pool = self.shared.adjust_seed(self.coin, delta)
+                if self.coin == 'BTC':
+                    eng.krw_excess = new_pool
+            else:
+                eng.krw_excess = float(eng.krw_excess or 0.0) - delta
+        except SharedLedgerError as exc:
+            self._alert('seed_change_failed',
+                        '장부를 고치지 못했어 (' + str(exc) + ')')
+            return
+        eng.cash += delta
+        eng.capital = amount
+        self._persist()
+        try:
+            RL.ev('state_change', 'seed_change', 'ok', None,
+                  actor='user', coin=self.coin, before=old, after=amount)
+        except Exception:
+            pass
+        self._alert('seed_changed',
+                    '시드 %s원 → %s원으로 바꿨어. 현금도 같이 조정했어.'
+                    % (format(int(round(old)), ','),
+                       format(int(round(amount)), ',')))
+
     def panel_hooks(self):
         return {
             'snapshot': self._panel_snapshot,
             'actions': {
-                'toggle_power': self._toggle_power,
-                'kill_on': (lambda: self.kill_switch.activate()
-                            if self.kill_switch else None),
-                'kill_off': (lambda: self.kill_switch.deactivate()
-                             if self.kill_switch else None),
-                'ws_on': lambda: self.start_ws(),
-                'ws_off': lambda: self.stop_ws(),
+                'pause': (lambda: self.kill_switch.activate()
+                          if self.kill_switch else None),
+                'resume': (lambda: self.kill_switch.deactivate()
+                           if self.kill_switch else None),
+                'request_seed': self._request_seed,
             },
-            'get_accounts': self._panel_accounts,
             'get_history': self._panel_history,
         }
 
     def start_panel(self):
         """Start the Telegram panel thread if configured. Never raises."""
-        if A2Panel is None or self.panel is not None:
+        if MultiCoinPanel is None or self.panel is not None:
             return False
         try:
-            panel = A2Panel(
-                env_file=self.cfg.get('alerts', {}).get('env_file'),
-                **self.panel_hooks())
+            panel = MultiCoinPanel(
+                {self.coin: self.panel_hooks()},
+                env_file=self.cfg.get('alerts', {}).get('env_file'))
             if not panel.start():
                 return False
             self.panel = panel
@@ -898,7 +1025,7 @@ class Bot:
     def _alert(self, kind, detail):
         """Send (or log, when Telegram is unconfigured) one fault alert."""
         detail = self.tag + str(detail)
-        ok, reason = self.alerts.send(kind, detail)
+        ok, reason = self.alerts.send(kind, detail, coin=self.coin)
         if not ok:
             print('alert [' + kind + '] not sent (' + reason + '): '
                   + str(detail)[:200])
@@ -1521,6 +1648,16 @@ class Bot:
         self._save_orders()
 
     def poll_once(self):
+        # A panel seed change applies here, before recovery and
+        # reconciliation, so ledger/engine/balance move together.
+        if self._seed_request is not None:
+            try:
+                self._apply_seed_request()
+            except Exception as exc:
+                print('seed change failed: ' + type(exc).__name__)
+                self._alert('seed_change_failed',
+                            '적용 중 오류가 났어 (' + type(exc).__name__
+                            + ')')
         if self.live:
             try:
                 self._resolve_pending()  # 6, 7: every poll, before new minutes

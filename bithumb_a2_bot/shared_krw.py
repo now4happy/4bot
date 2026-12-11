@@ -99,6 +99,29 @@ class SharedKrw:
         data['pending'][coin] = {}
         self._save(data)
 
+    def adjust_seed(self, coin, delta):
+        """Move `delta` KRW between the pool and one coin's seed.
+
+        Positive delta grows the coin's seed out of the pool; negative
+        returns seed money to the pool. Booked KRW moves with it, so
+        the reconciliation identity (exchange KRW = own cash + pool +
+        other booked) is preserved. Returns the new pool. Raises
+        SharedLedgerError when ETH was never allocated or the pool
+        cannot cover a positive delta; nothing is written then."""
+        data = self.load()
+        if data is None:
+            raise SharedLedgerError('ETH is not allocated')
+        try:
+            delta = finite(delta, 'seed delta')
+        except NumericError as exc:
+            raise SharedLedgerError('seed delta invalid: ' + str(exc))
+        if delta > 0.0 and float(data['pool']) < delta:
+            raise SharedLedgerError('pool below seed increase')
+        data['pool'] = float(data['pool']) - delta
+        data['booked'][coin] = float(data['booked'][coin]) + delta
+        self._save(data)
+        return data['pool']
+
     def add_pending(self, coin, delta, key=None):
         """Record an order about to be sent. Returns its id, or None
         when ETH is not allocated (BTC alone: nothing to track)."""

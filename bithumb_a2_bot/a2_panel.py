@@ -1,34 +1,40 @@
 #!/usr/bin/env python3
 """Telegram control panel for the A2 Keltner live bot.
 
-Reuses the 4bot structure (b_core.tg_api / send_panel and
-main.telegram_polling_loop / handle_callback / handle_message) with
-A2-only screens. No DCA screens or buttons exist here (no method_*,
-prof_*, ask_buy, ask_day, ask_custom, sma_* views).
+Three screens, no intermediate coin picker:
 
-Screens:
-- main: mode, ready, position/stop, cash, recent fills.
-- control: power toggle, kill switch on/off, websocket on/off.
-- balance: get_accounts() result.
-- history: recent fills/trades from state.
+- board (상황판): both coins at a glance, with the price levels that
+  trigger buys and sells.
+- coin (BTC / ETH): one coin's status, seed change, history,
+  pause/resume.
+- history (거래내역): recent fills in plain Korean.
 
-Buttons (callback_data): main, control, balance, history,
-toggle_power, kill_on, kill_off, ws_on, ws_off.
+The bottom reply keyboard is [상황판] [BTC] [ETH]. Legacy labels from
+the old DCA bot keyboard (BTC 설정 / ETH 설정 / 전체 상황판 / 도움말)
+are understood too and go straight to the matching screen, so a stale
+keyboard never forces a second coin selection. Buttons on old panel
+messages (control/balance/kill_on/...) land on the matching new
+screen instead of doing nothing.
+
+Seed (capital) change: [시드 변경] asks for a number (20만 also
+works), shows a confirmation with where the money comes from/goes,
+and only then queues the change on the coin bot, which applies it at
+its next poll and reports back by alert. The panel itself never
+touches money or the ledger.
 
 Credentials come from the same source as alerts.py: explicit
 arguments, environment A2_TELEGRAM_BOT_TOKEN / A2_TELEGRAM_CHAT_ID,
-or the telegram.env file named by config alerts.env_file. The
-b_core hard-coded CHAT_ID default is NOT used. The chat id is
-checked in handle_callback exactly as in main.py (any other chat
-is ignored).
+or the telegram.env file named by config alerts.env_file. The chat id
+is checked on every update; any other chat is ignored.
 
 The panel runs in its own daemon thread; a polling failure never
-stops the bot. Power off blocks new entries (the 4bot power
-pattern); it never blocks exits.
+stops the bot. Pause is the persistent kill switch: it blocks new
+entries across restarts and never blocks exits.
 """
 
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -40,6 +46,14 @@ except ImportError:  # pragma: no cover
     RL = None
 
 from alerts import _read_env_file  # noqa: E402
+
+BOARD_LABELS = ('상황판', '전체 상황판', '잔고', '도움말', '/balance',
+                '/help', '/start')
+COIN_LABELS = {
+    'BTC': ('BTC', 'BTC 설정', '비트코인'),
+    'ETH': ('ETH', 'ETH 설정', '이더리움'),
+}
+SEED_INPUT_TIMEOUT = 300  # seconds to answer the seed prompt
 
 
 def resolve_panel_credentials(token=None, chat_id=None, env_file=None):
@@ -69,109 +83,248 @@ def _default_tg_caller(token):
     return call
 
 
-def build_main_view(snap):
-    """Main screen. snap: dict from the bot (see A2Panel.snapshot)."""
+# -- formatting -------------------------------------------------------
+
+def fmt_won(value):
+    if value is None:
+        return '-'
+    return format(int(round(float(value))), ',') + '원'
+
+
+def fmt_pct(value):
+    if value is None:
+        return ''
+    return '%+.1f%%' % value
+
+
+def fmt_qty(value):
+    if value is None:
+        return '-'
+    text = '%.8f' % float(value)
+    return text.rstrip('0').rstrip('.') or '0'
+
+
+def parse_seed_amount(text):
+    """'200000' / '200,000' / '20만' / '20만원' -> 200000.0, else None."""
+    m = re.match(r'^\s*([\d,]+(?:\.\d+)?)\s*(만)?\s*원?\s*$',
+                 str(text or ''))
+    if not m:
+        return None
+    try:
+        amount = float(m.group(1).replace(',', ''))
+    except ValueError:
+        return None
+    if m.group(2):
+        amount *= 10000.0
+    return amount
+
+
+def _status_word(snap):
+    if snap.get('paused'):
+        return '일시정지'
+    if snap.get('halted'):
+        return '진입 중단'
+    if not snap.get('ready'):
+        return '지표 준비 중'
+    return '가동 중'
+
+
+def _coin_block(snap):
+    """Board lines for one coin."""
+    coin = snap.get('coin', '?')
+    price = snap.get('price')
     pos = snap.get('position')
+    head = coin + ' ' + fmt_won(price)
     if pos:
-        pos_line = ('포지션: 보유 중 (진입 %s원, 손절 %s원, 수량 %s %s)'
-                    % (pos.get('entry'), pos.get('stop'), pos.get('qty'),
-                       snap.get('coin', 'BTC')))
+        head += ' · 보유 중'
+        pct = snap.get('unrealized_pct')
+        if pct is not None:
+            head += ' ' + fmt_pct(pct)
     else:
-        pos_line = '포지션: 없음'
-    text = ('[A2 켈트너 %s]\n\n'
-            '모드: %s\n'
-            'ready: %s (4시간 봉 %s개)\n'
-            '%s\n'
-            '현금: %s원 / %s: %s\n'
-            '체결: %s건\n'
-            '전원: %s | 킬 스위치: %s | 웹소켓: %s'
-            % (snap.get('version', ''), snap.get('mode', 'paper'),
-               snap.get('ready'), snap.get('bars_completed'),
-               pos_line, snap.get('cash'), snap.get('coin', 'BTC'),
-               snap.get('qty'),
-               snap.get('fills', 0),
-               'ON' if snap.get('power', True) else 'OFF',
-               '발동' if snap.get('kill_switch') else '해제',
-               'ON' if snap.get('ws_enabled') else 'OFF'))
-    kb = [[{'text': '자산 상황판', 'callback_data': 'balance'}],
-          [{'text': '제어반', 'callback_data': 'control'}],
-          [{'text': '거래내역', 'callback_data': 'history'}]]
-    return text, kb
+        head += ' · 보유 없음'
+    status = _status_word(snap)
+    if status != '가동 중':
+        head += ' · ' + status
+    lines = [head]
+    if pos:
+        lines.append('  진입 %s · 손절 %s · %s %s'
+                     % (fmt_won(pos.get('entry')),
+                        fmt_won(pos.get('stop')),
+                        fmt_qty(pos.get('qty')), coin))
+    if snap.get('ready'):
+        if not pos and snap.get('entry_level'):
+            dist = None
+            if price:
+                dist = (float(price) / float(snap['entry_level'])
+                        - 1.0) * 100.0
+            lines.append('  매수 기준 %s 위로 마감하면 매수 (지금 %s)'
+                         % (fmt_won(snap['entry_level']),
+                            fmt_pct(dist) if dist is not None else '-'))
+        if snap.get('exit_level'):
+            lines.append('  매도 기준 %s 아래로 마감하면 매도'
+                         % fmt_won(snap['exit_level']))
+    seed_line = '  시드 %s · 현금 %s' % (fmt_won(snap.get('capital')),
+                                          fmt_won(snap.get('cash')))
+    if pos:
+        seed_line += ' · 평가 %s' % fmt_won(snap.get('equity'))
+    lines.append(seed_line)
+    return lines
 
 
-def build_control_view(snap):
-    power = snap.get('power', True)
-    kill = bool(snap.get('kill_switch'))
-    ws_on = bool(snap.get('ws_enabled'))
-    text = ('[A2 켈트너 제어반]\n\n'
-            '전체 전원: %s\n'
-            '킬 스위치: %s (켜면 신규 진입 중단, 청산은 계속)\n'
-            '웹소켓 감시: %s\n\n'
-            '전원을 끄면 신규 진입이 중단됩니다. 청산 주문은 막지 않습니다.'
-            % ('ON' if power else 'OFF',
-               '발동 중' if kill else '해제',
-               'ON' if ws_on else 'OFF'))
-    kb = [[{'text': '전원 끄기' if power else '전원 켜기',
-            'callback_data': 'toggle_power'}],
-          [{'text': '킬 스위치 켜기' if not kill else '킬 스위치 끄기',
-            'callback_data': 'kill_off' if kill else 'kill_on'}],
-          [{'text': '웹소켓 끄기' if ws_on else '웹소켓 켜기',
-            'callback_data': 'ws_off' if ws_on else 'ws_on'}],
-          [{'text': '메인', 'callback_data': 'main'}]]
-    return text, kb
+def build_board_view(entries):
+    """entries: [(coin, snap dict or reason string), ...] in order."""
+    lines = ['[A2 켈트너 상황판]']
+    row = []
+    for coin, snap in entries:
+        lines.append('')
+        if isinstance(snap, dict):
+            lines.extend(_coin_block(snap))
+            row.append({'text': coin,
+                        'callback_data': coin.lower() + ':main'})
+        else:
+            lines.append('%s 실행 안 함 (%s)' % (coin, snap))
+    row.append({'text': '새로고침', 'callback_data': 'board'})
+    return '\n'.join(lines), [row]
 
 
-def build_balance_view(accounts, snap=None):
-    """Balance screen from get_accounts() output (may be [])."""
-    lines = ['[A2 켈트너 자산 상황판]']
-    if not accounts:
-        lines.append('잔고 조회 실패 (거래소 응답 없음)')
-    else:
-        for acc in accounts:
-            if not isinstance(acc, dict):
-                continue
-            lines.append('%s: 보유 %s (잠김 %s, 평단 %s)'
-                         % (acc.get('currency'),
-                            acc.get('balance'), acc.get('locked'),
-                            acc.get('avg_buy_price')))
-    kb = [[{'text': '새로고침', 'callback_data': 'balance'},
-           {'text': '제어반', 'callback_data': 'control'}],
-          [{'text': '메인', 'callback_data': 'main'}]]
+def build_coin_view(snap):
+    coin = snap.get('coin', '?')
+    pos = snap.get('position')
+    lines = ['[%s] %s · %s'
+             % (coin, _status_word(snap),
+                '보유 중' if pos else '보유 없음'),
+             '현재가 ' + fmt_won(snap.get('price'))]
+    if pos:
+        pct = snap.get('unrealized_pct')
+        lines.append('진입 %s · 손절 %s · %s %s%s'
+                     % (fmt_won(pos.get('entry')),
+                        fmt_won(pos.get('stop')),
+                        fmt_qty(pos.get('qty')), coin,
+                        (' (' + fmt_pct(pct) + ')') if pct is not None
+                        else ''))
+    if snap.get('ready'):
+        lines.append('매수 기준 %s · 매도 기준 %s'
+                     % (fmt_won(snap.get('entry_level')),
+                        fmt_won(snap.get('exit_level'))))
+        if not pos and snap.get('next_buy_notional'):
+            lines.append('다음 매수 예상 약 %s (손절하면 -%s)'
+                         % (fmt_won(snap['next_buy_notional']),
+                            fmt_won(snap.get('next_buy_risk'))))
+    seed_line = '시드 %s · 현금 %s' % (fmt_won(snap.get('capital')),
+                                        fmt_won(snap.get('cash')))
+    if pos:
+        seed_line += ' · 평가 %s' % fmt_won(snap.get('equity'))
+    lines.append(seed_line)
+    if snap.get('seed_pending'):
+        lines.append('시드 변경 적용 대기 중이야.')
+    prefix = coin.lower() + ':'
+    kb = [[{'text': '시드 변경', 'callback_data': prefix + 'seed'},
+           {'text': '거래내역', 'callback_data': prefix + 'history'}],
+          [{'text': '매매 재개' if snap.get('paused') else '매매 일시정지',
+            'callback_data': prefix + ('resume' if snap.get('paused')
+                                       else 'pause')}]]
     return '\n'.join(lines), kb
 
 
-def build_history_view(history_lines):
-    """History screen. history_lines: recent fill/trade strings."""
-    text = '[A2 켈트너 최근 거래내역]\n\n' + (
-        '\n'.join(history_lines[-15:]) if history_lines else '내역 없음')
-    kb = [[{'text': '자산 상황판', 'callback_data': 'balance'},
-           {'text': '메인', 'callback_data': 'main'}]]
-    return text, kb
+_REASON_KO = {'entry': '', 'stop': ' (손절)', 'signal': ' (신호)'}
+
+
+def build_history_view(coin, fills):
+    """fills: [{time, side, qty, price, reason}, ...] oldest first."""
+    lines = ['[%s 거래내역]' % coin, '']
+    if not fills:
+        lines.append('아직 거래가 없어.')
+    for fill in fills[-15:]:
+        when = str(fill.get('time', ''))[5:16].replace('T', ' ')
+        side = '매수' if fill.get('side') == 'buy' else '매도'
+        lines.append('%s %s %s %s @ %s%s'
+                     % (when, side, fmt_qty(fill.get('qty')), coin,
+                        fmt_won(fill.get('price')),
+                        _REASON_KO.get(fill.get('reason'), '')))
+    kb = [[{'text': coin + ' 화면',
+            'callback_data': coin.lower() + ':main'},
+           {'text': '상황판', 'callback_data': 'board'}]]
+    return '\n'.join(lines), kb
+
+
+def build_seed_prompt_view(snap):
+    coin = snap.get('coin', '?')
+    lines = ['[%s 시드 변경]' % coin, '',
+             '지금 시드 %s' % fmt_won(snap.get('capital'))]
+    if snap.get('pool') is not None:
+        lines.append('계좌 여유분 %s까지 늘릴 수 있어.'
+                     % fmt_won(snap['pool']))
+    lines.append('새 시드를 숫자로 보내줘. 예: 200000 또는 20만')
+    if snap.get('min_seed'):
+        lines.append('최소 %s부터 가능해.' % fmt_won(snap['min_seed']))
+    kb = [[{'text': '취소',
+            'callback_data': coin.lower() + ':seed_cancel'}]]
+    return '\n'.join(lines), kb
+
+
+def _seed_quote(snap, amount):
+    """Estimated first-buy notional at the new seed (flat only)."""
+    atr = snap.get('atr')
+    price = snap.get('price')
+    if not atr or not price or snap.get('position'):
+        return None
+    delta = amount - float(snap.get('capital') or 0.0)
+    equity = float(snap.get('equity') or 0.0) + delta
+    cash = float(snap.get('cash') or 0.0) + delta
+    dist = float(snap.get('stop_atr') or 2) * float(atr)
+    if dist <= 0 or equity <= 0 or cash <= 0:
+        return None
+    qty = float(snap.get('risk') or 0.01) * equity / dist
+    qty = min(qty, cash / (float(price)
+                           * (1.0 + float(snap.get('fee_rate') or 0.0))))
+    return qty * float(price)
+
+
+def build_seed_confirm_view(snap, amount):
+    coin = snap.get('coin', '?')
+    capital = float(snap.get('capital') or 0.0)
+    delta = amount - capital
+    lines = ['[%s 시드 변경 확인]' % coin, '',
+             '시드 %s → %s' % (fmt_won(capital), fmt_won(amount))]
+    if delta > 0:
+        lines.append('늘리는 %s은 계좌 여유분에서 가져와.'
+                     % fmt_won(delta))
+    elif delta < 0:
+        lines.append('줄이는 %s은 계좌 여유분으로 돌려놔.'
+                     % fmt_won(-delta))
+    quote = _seed_quote(snap, amount)
+    if quote:
+        lines.append('다음 매수 예상 약 %s' % fmt_won(quote))
+    lines.append('확인하면 다음 점검 때 적용하고 알려줄게.')
+    prefix = coin.lower() + ':'
+    kb = [[{'text': '확인',
+            'callback_data': prefix + 'seed_confirm:'
+            + str(int(round(amount)))},
+           {'text': '취소', 'callback_data': prefix + 'seed_cancel'}]]
+    return '\n'.join(lines), kb
 
 
 class A2Panel:
     """Telegram panel: polling loop + callback/message dispatch.
 
-    snapshot: callable() -> dict for the views. actions: dict of
-    callables toggle_power/kill_on/kill_off/ws_on/ws_off.
-    get_accounts: callable() -> list (or None). get_history:
-    callable() -> list of strings (or None).
+    coins: {coin: hooks dict or reason string}. Hooks:
+      snapshot() -> dict (see build_coin_view fields)
+      actions: {'pause': fn, 'resume': fn,
+                'request_seed': fn(amount) -> (ok, message)}
+      get_history() -> [{time, side, qty, price, reason}, ...]
     """
 
-    def __init__(self, token=None, chat_id=None, env_file=None,
-                 snapshot=None, actions=None, get_accounts=None,
-                 get_history=None, tg_caller=None):
+    def __init__(self, coins, token=None, chat_id=None, env_file=None,
+                 tg_caller=None):
         self.token, self.chat_id = resolve_panel_credentials(
             token, chat_id, env_file)
-        self.snapshot = snapshot or (lambda: {})
-        self.actions = actions or {}
-        self.get_accounts = get_accounts
-        self.get_history = get_history
+        self.coins = dict(coins)
         self.tg_caller = tg_caller or (
             _default_tg_caller(self.token) if self.token else None)
         self._stop = threading.Event()
         self._thread = None
         self._offset = None
+        self._seed_wait = None  # (coin, deadline epoch)
 
     @property
     def configured(self):
@@ -195,29 +348,84 @@ class A2Panel:
             if res and (res.get('ok')
                         or 'not modified' in str(res.get('description', ''))):
                 return
+        payload.pop('message_id', None)
         self.tg_api('sendMessage', payload)
 
-    # -- dispatch ------------------------------------------------------
-    def _snap(self):
-        try:
-            return self.snapshot() or {}
-        except Exception:
-            return {}
+    def send_keyboard(self):
+        """Replace the bottom reply keyboard and show the board."""
+        buttons = [{'text': '상황판'}]
+        for coin, hooks in self.coins.items():
+            if isinstance(hooks, dict):
+                buttons.append({'text': coin})
+        text, _kb = build_board_view(self._entries())
+        self.tg_api('sendMessage', {
+            'chat_id': self.chat_id, 'text': text,
+            'reply_markup': {'keyboard': [buttons],
+                             'resize_keyboard': True}})
 
-    def _run_action(self, name):
-        fn = self.actions.get(name)
+    # -- snapshots -------------------------------------------------------
+    def _snap(self, coin):
+        hooks = self.coins.get(coin)
+        if not isinstance(hooks, dict):
+            return None
+        try:
+            snap = hooks['snapshot']() or {}
+        except Exception:
+            snap = {}
+        snap.setdefault('coin', coin)
+        return snap
+
+    def _entries(self):
+        entries = []
+        for coin, hooks in self.coins.items():
+            if isinstance(hooks, dict):
+                entries.append((coin, self._snap(coin)))
+            else:
+                entries.append((coin, hooks))
+        return entries
+
+    def _action(self, coin, name, *args):
+        hooks = self.coins.get(coin)
+        if not isinstance(hooks, dict):
+            return None
+        fn = (hooks.get('actions') or {}).get(name)
         if fn is None:
             return None
         try:
-            return fn()
+            return fn(*args)
         except Exception:
             return None
 
+    # -- screens ---------------------------------------------------------
+    def show_board(self, msg_id=None):
+        self.send_panel(*build_board_view(self._entries()), msg_id)
+
+    def show_coin(self, coin, msg_id=None):
+        snap = self._snap(coin)
+        if snap is None:
+            self.show_board(msg_id)
+            return
+        self.send_panel(*build_coin_view(snap), msg_id)
+
+    def show_history(self, coin, msg_id=None):
+        hooks = self.coins.get(coin)
+        fills = []
+        if isinstance(hooks, dict) and hooks.get('get_history'):
+            try:
+                fills = hooks['get_history']() or []
+            except Exception:
+                fills = []
+        self.send_panel(*build_history_view(coin, fills), msg_id)
+
+    # -- dispatch --------------------------------------------------------
+    def _chat_ok(self, chat_id):
+        return str(chat_id) == str(self.chat_id)
+
     def handle_callback(self, cb):
         """One callback_query. Returns True if handled."""
-        if str(cb.get('message', {}).get('chat', {}).get('id', '')) != str(self.chat_id):
+        if not self._chat_ok(cb.get('message', {}).get('chat', {})
+                             .get('id', '')):
             return False
-        cb_id = cb.get('id')
         data = cb.get('data', '')
         msg_id = cb.get('message', {}).get('message_id')
         if RL is not None:
@@ -226,55 +434,90 @@ class A2Panel:
                       button=RL.button(data), seen_message_id=msg_id)
             except Exception:
                 pass
-        self.tg_api('answerCallbackQuery', {'callback_query_id': cb_id})
-        snap = self._snap()
-        if data == 'balance':
-            accounts = self.get_accounts() if self.get_accounts else []
-            self.send_panel(*build_balance_view(accounts, snap), msg_id)
-        elif data == 'control':
-            self.send_panel(*build_control_view(snap), msg_id)
-        elif data == 'main':
-            self.send_panel(*build_main_view(snap), msg_id)
-        elif data == 'history':
-            history = self.get_history() if self.get_history else []
-            self.send_panel(*build_history_view(history), msg_id)
-        elif data == 'toggle_power':
-            self._run_action('toggle_power')
-            self.send_panel(*build_control_view(self._snap()), msg_id)
-        elif data == 'kill_on':
-            self._run_action('kill_on')
-            self.send_panel(*build_control_view(self._snap()), msg_id)
-        elif data == 'kill_off':
-            self._run_action('kill_off')
-            self.send_panel(*build_control_view(self._snap()), msg_id)
-        elif data == 'ws_on':
-            self._run_action('ws_on')
-            self.send_panel(*build_control_view(self._snap()), msg_id)
-        elif data == 'ws_off':
-            self._run_action('ws_off')
-            self.send_panel(*build_control_view(self._snap()), msg_id)
+        self.tg_api('answerCallbackQuery',
+                    {'callback_query_id': cb.get('id')})
+        coin, sep, action = data.partition(':')
+        coin = coin.upper()
+        if not sep or coin not in self.coins:
+            # 'board', 'home', or an unprefixed button from an old
+            # message: the board is always a safe landing screen.
+            self._seed_wait = None
+            self.show_board(msg_id)
+            return True
+        if action in ('main', 'control', 'toggle_power', 'ws_on',
+                      'ws_off', 'seed_cancel'):
+            self._seed_wait = None
+            self.show_coin(coin, msg_id)
+        elif action in ('history',):
+            self._seed_wait = None
+            self.show_history(coin, msg_id)
+        elif action in ('balance',):
+            self._seed_wait = None
+            self.show_board(msg_id)
+        elif action in ('pause', 'kill_on'):
+            self._seed_wait = None
+            self._action(coin, 'pause')
+            self.show_coin(coin, msg_id)
+        elif action in ('resume', 'kill_off'):
+            self._seed_wait = None
+            self._action(coin, 'resume')
+            self.show_coin(coin, msg_id)
+        elif action == 'seed':
+            snap = self._snap(coin)
+            if snap is None:
+                self.show_board(msg_id)
+            else:
+                self._seed_wait = (coin, time.time()
+                                   + SEED_INPUT_TIMEOUT)
+                self.send_panel(*build_seed_prompt_view(snap), msg_id)
+        elif action.startswith('seed_confirm:'):
+            self._seed_wait = None
+            amount = parse_seed_amount(action.split(':', 1)[1])
+            result = (self._action(coin, 'request_seed', amount)
+                      if amount is not None else None)
+            if isinstance(result, tuple) and len(result) == 2:
+                _ok, message = result
+            else:
+                message = '시드 변경을 접수하지 못했어.'
+            snap = self._snap(coin)
+            if snap is None:
+                self.send_panel(message, [], msg_id)
+            else:
+                text, kb = build_coin_view(snap)
+                self.send_panel(message + '\n\n' + text, kb, msg_id)
         else:
-            return False
+            self.show_coin(coin, msg_id)
         return True
 
     def handle_message(self, msg):
         """One message. Returns True if handled."""
-        if str(msg.get('chat', {}).get('id', '')) != str(self.chat_id):
+        if not self._chat_ok(msg.get('chat', {}).get('id', '')):
             return False
-        text = msg.get('text', '').strip()
+        text = (msg.get('text') or '').strip()
         if not text:
             return False
-        snap = self._snap()
-        if text in ('/balance', '상황판', '잔고'):
-            accounts = self.get_accounts() if self.get_accounts else []
-            self.send_panel(*build_balance_view(accounts, snap))
-        elif text in ('/control', '제어반'):
-            self.send_panel(*build_control_view(snap))
-        else:
-            self.send_panel(*build_main_view(snap))
+        if self._seed_wait is not None:
+            coin, deadline = self._seed_wait
+            amount = parse_seed_amount(text)
+            if amount is not None and time.time() <= deadline:
+                self._seed_wait = None
+                snap = self._snap(coin)
+                if snap is not None:
+                    self.send_panel(
+                        *build_seed_confirm_view(snap, amount))
+                    return True
+            self._seed_wait = None
+        if text in BOARD_LABELS:
+            self.show_board()
+            return True
+        for coin, labels in COIN_LABELS.items():
+            if text in labels:
+                self.show_coin(coin)
+                return True
+        self.show_board()
         return True
 
-    # -- polling loop --------------------------------------------------
+    # -- polling loop ----------------------------------------------------
     def _fetch_updates(self):
         params = {'timeout': 20}
         if self._offset:
@@ -321,6 +564,12 @@ class A2Panel:
         self._thread = threading.Thread(target=self.polling_loop,
                                         daemon=True, name='a2-panel')
         self._thread.start()
+        # Replace any stale reply keyboard (e.g. the old DCA bot's)
+        # and show the board once, so the user sees the bot is up.
+        try:
+            self.send_keyboard()
+        except Exception:
+            pass
         return True
 
     def stop(self):
@@ -331,67 +580,6 @@ class A2Panel:
         return False
 
 
-class _CoinPanel(A2Panel):
-    """One coin's screens inside the two-coin panel. Same screens and
-    actions as A2Panel; every button gets the coin prefix."""
-
-    def __init__(self, coin, parent, **hooks):
-        super().__init__(token=parent.token, chat_id=parent.chat_id,
-                         tg_caller=parent.tg_caller, **hooks)
-        self.coin = coin
-
-    def send_panel(self, text, inline_kb, msg_id=None):
-        prefix = self.coin.lower() + ':'
-        kb = [[{'text': b['text'], 'callback_data': prefix + b['callback_data']}
-               for b in row] for row in inline_kb]
-        kb.append([{'text': '코인 선택', 'callback_data': 'home'}])
-        super().send_panel('[' + self.coin + '] ' + text, kb, msg_id)
-
-
-class MultiCoinPanel(A2Panel):
-    """First screen picks BTC or ETH. ONE polling thread for both.
-
-    coins: {coin: hooks dict (snapshot/actions/get_accounts/get_history)
-    or a string saying why that coin is not running}.
-    """
-
-    def __init__(self, coins, token=None, chat_id=None, env_file=None,
-                 tg_caller=None):
-        super().__init__(token=token, chat_id=chat_id, env_file=env_file,
-                         tg_caller=tg_caller)
-        self.coins = dict(coins)
-        self.subs = {c: _CoinPanel(c, self, **h) for c, h in coins.items()
-                     if isinstance(h, dict)}
-
-    def send_home(self, msg_id=None):
-        lines = ['[A2 켈트너] 코인 선택']
-        row = []
-        for coin, hooks in self.coins.items():
-            if isinstance(hooks, dict):
-                row.append({'text': coin, 'callback_data':
-                            coin.lower() + ':main'})
-            else:
-                lines.append('%s: 실행 안 함 (%s)' % (coin, hooks))
-        self.send_panel('\n'.join(lines), [row] if row else [], msg_id)
-
-    def handle_callback(self, cb):
-        if str(cb.get('message', {}).get('chat', {}).get('id', '')) != str(self.chat_id):
-            return False
-        data = cb.get('data', '')
-        coin, sep, action = data.partition(':')
-        sub = self.subs.get(coin.upper()) if sep else None
-        if sub is not None:
-            return sub.handle_callback(dict(cb, data=action))
-        # 'home', or an unprefixed button from an old message: no action,
-        # only the coin picker.
-        self.tg_api('answerCallbackQuery', {'callback_query_id': cb.get('id')})
-        self.send_home(cb.get('message', {}).get('message_id'))
-        return True
-
-    def handle_message(self, msg):
-        if str(msg.get('chat', {}).get('id', '')) != str(self.chat_id):
-            return False
-        if not msg.get('text', '').strip():
-            return False
-        self.send_home()
-        return True
+# The two-coin panel is the same class: coins maps each coin to its
+# hooks, or to a reason string when that coin is not running.
+MultiCoinPanel = A2Panel

@@ -38,28 +38,72 @@ from datetime import datetime
 API_URL = 'https://api.telegram.org/bot{token}/sendMessage'
 
 LABELS = {
-    'feed_disconnect': '피드 끊김',
-    'feed_reconnect': '피드 재연결',
-    'feed_stale': '피드 정체',
-    'data_gap': '데이터 공백',
+    'feed_disconnect': '시세 끊김',
+    'feed_reconnect': '시세 복구',
+    'feed_stale': '시세 정체',
+    'data_gap': '시세 공백',
     'state_corrupt': '상태 파일 손상',
-    'dust_held': '먼지 포지션 보유 중',
-    'stop_triggered': '손절 감지 (웹소켓 틱)',
+    'dust_held': '잔량 매도 미뤄짐',
+    'stop_triggered': '손절 가격 도달',
     'order_failed': '주문 실패',
-    'order_unknown': '주문 상태 미확인',
+    'order_unknown': '주문 결과 확인 중',
     'reconcile_mismatch': '잔고 불일치',
-    'kill_switch': '킬 스위치 발동',
-    'failsafe_halt': '페일세이프 중단',
-    'live_fee_mismatch': '실수수료 불일치',
-    'clean_start_blocked': '깨끗한 시작 차단',
+    'kill_switch': '일시정지 중',
+    'failsafe_halt': '안전 중단',
+    'live_fee_mismatch': '수수료 불일치',
+    'clean_start_blocked': '시작 차단',
+    'seed_changed': '시드 변경',
+    'seed_change_failed': '시드 변경 실패',
+}
+
+# One plain line under the headline: what it means / what happens next.
+# Kinds missing here (seed_changed) carry the whole message in detail.
+CONSEQUENCES = {
+    'feed_disconnect': '시세를 못 받고 있어. 복구되면 알려줄게.',
+    'feed_reconnect': '시세 다시 받고 있어.',
+    'feed_stale': '시세가 한동안 안 들어오고 있어.',
+    'data_gap': '시세 데이터에 공백이 있었어.',
+    'state_corrupt': '상태 파일을 못 읽어 시작을 못 했어. 확인이 필요해.',
+    'dust_held': '남은 수량이 적어 매도가 미뤄지고 있어.',
+    'stop_triggered': '손절 가격에 닿았어.',
+    'order_failed': '주문이 나가지 않았어.',
+    'order_unknown': '주문 결과를 확인 중이야. 확정되면 알려줄게.',
+    'reconcile_mismatch': '장부와 계좌 잔고가 달라 신규 진입을 중단했어. '
+                          '확인이 필요해.',
+    'kill_switch': '일시정지 중이라 신규 진입을 안 했어.',
+    'failsafe_halt': '안전을 위해 신규 진입을 중단했어.',
+    'live_fee_mismatch': '실제 수수료가 설정과 달라 진입을 중단했어. '
+                         '최저 수수료 연장을 확인해줘.',
+    'clean_start_blocked': '계좌에 코인이 남아 있어 시작을 막았어.',
+    'seed_change_failed': '시드를 바꾸지 못했어.',
 }
 
 
-def format_alert(kind, detail, when=None):
-    """Build the alert text. Pure function, no network, no credentials."""
+def format_alert(kind, detail, when=None, coin=None):
+    """Build the alert text. Pure function, no network, no credentials.
+
+    Headline first (what happened), then one plain line (what it
+    means), then the technical detail in parentheses for diagnosis.
+    `when` is accepted for compatibility; Telegram shows the time."""
     label = LABELS.get(kind, kind)
-    stamp = (when or datetime.now()).strftime('%Y-%m-%d %H:%M:%S')
-    return '[A2 켈트너 paper] ' + label + ' | ' + stamp + ' | ' + str(detail)
+    text = str(detail)
+    for prefix in ('[BTC] ', '[ETH] '):
+        if text.startswith(prefix):
+            if coin is None:
+                coin = prefix[1:4]
+            text = text[len(prefix):]
+            break
+    head = '[A2 켈트너] ' + ((coin + ' ') if coin else '') + label
+    lines = [head]
+    consequence = CONSEQUENCES.get(kind)
+    if consequence:
+        lines.append(consequence)
+    if text:
+        if kind in ('seed_changed', 'seed_change_failed'):
+            lines.append(text)
+        else:
+            lines.append('(' + text + ')')
+    return '\n'.join(lines)
 
 
 def _read_env_file(path):
@@ -99,9 +143,9 @@ class AlertSender:
     def configured(self):
         return bool(self.token and self.chat_id)
 
-    def send(self, kind, detail, when=None):
+    def send(self, kind, detail, when=None, coin=None):
         """Send one alert. Returns (ok, reason). Never raises."""
-        text = format_alert(kind, detail, when)
+        text = format_alert(kind, detail, when, coin=coin)
         stamp = when or datetime.now()
         stamp_iso = stamp.isoformat()
         if not self.configured:
