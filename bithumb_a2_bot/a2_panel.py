@@ -129,6 +129,33 @@ def _status_word(snap):
     return '가동 중'
 
 
+def _dist_text(level, price):
+    """' (지금보다 +5,287,581원, +8.4%)' — how far the level is from
+    the current price, signed (positive = level above price)."""
+    if not level or not price:
+        return ''
+    diff = float(level) - float(price)
+    pct = diff / float(price) * 100.0
+    sign = '+' if diff >= 0 else '-'
+    return ' (지금보다 %s%s원, %s)' % (
+        sign, format(abs(int(round(diff))), ','), fmt_pct(pct))
+
+
+def _level_lines(snap, indent):
+    """Buy/sell threshold lines with distance from the current price."""
+    price = snap.get('price')
+    lines = []
+    if not snap.get('position') and snap.get('entry_level'):
+        lines.append(indent + '매수 기준 %s 위로 마감하면 매수%s'
+                     % (fmt_won(snap['entry_level']),
+                        _dist_text(snap['entry_level'], price)))
+    if snap.get('exit_level'):
+        lines.append(indent + '매도 기준 %s 아래로 마감하면 매도%s'
+                     % (fmt_won(snap['exit_level']),
+                        _dist_text(snap['exit_level'], price)))
+    return lines
+
+
 def _coin_block(snap):
     """Board lines for one coin."""
     coin = snap.get('coin', '?')
@@ -152,17 +179,7 @@ def _coin_block(snap):
                         fmt_won(pos.get('stop')),
                         fmt_qty(pos.get('qty')), coin))
     if snap.get('ready'):
-        if not pos and snap.get('entry_level'):
-            dist = None
-            if price:
-                dist = (float(price) / float(snap['entry_level'])
-                        - 1.0) * 100.0
-            lines.append('  매수 기준 %s 위로 마감하면 매수 (지금 %s)'
-                         % (fmt_won(snap['entry_level']),
-                            fmt_pct(dist) if dist is not None else '-'))
-        if snap.get('exit_level'):
-            lines.append('  매도 기준 %s 아래로 마감하면 매도'
-                         % fmt_won(snap['exit_level']))
+        lines.extend(_level_lines(snap, '  '))
     seed_line = '  시드 %s · 현금 %s' % (fmt_won(snap.get('capital')),
                                           fmt_won(snap.get('cash')))
     if pos:
@@ -203,9 +220,7 @@ def build_coin_view(snap):
                         (' (' + fmt_pct(pct) + ')') if pct is not None
                         else ''))
     if snap.get('ready'):
-        lines.append('매수 기준 %s · 매도 기준 %s'
-                     % (fmt_won(snap.get('entry_level')),
-                        fmt_won(snap.get('exit_level'))))
+        lines.extend(_level_lines(snap, ''))
         if not pos and snap.get('next_buy_notional'):
             lines.append('다음 매수 예상 약 %s (손절하면 -%s)'
                          % (fmt_won(snap['next_buy_notional']),
