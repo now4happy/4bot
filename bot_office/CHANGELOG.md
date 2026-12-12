@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.2.3 · 2026-12-13 08:32 (KST)
+- 파일: office_sgov.py, test_sgov_alert_prune.py
+- 내용: 사무실 SGOV 알림: 표시 정리가 알림 파일보다 먼저 지우지 않게 (vNEXT)
+- 브랜치: staging
+
 ## v2.2.2 · 2026-12-12 21:11 (KST)
 - 파일: office_briefing.py, test_tsla_need.py
 - 내용: 사무실 브리핑: 메리츠 2번(VR6) 필요 달러에 TSLA v29 전략 현금 포함 (vNEXT)
