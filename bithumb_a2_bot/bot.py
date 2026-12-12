@@ -141,24 +141,53 @@ def should_bootstrap(engine):
     return engine.last_minute is None
 
 
+def _booked_capital(owner, coin):
+    """Amount booked for coin in the shared ledger, or None. owner is
+    a Bot or the SharedKrw itself."""
+    shared = getattr(owner, 'shared', owner)
+    if shared is None or not coin:
+        return None
+    try:
+        data = shared.load()
+    except Exception:
+        return None
+    if not data:
+        return None
+    booked = (data.get('booked') or {}).get(coin)
+    return float(booked) if booked is not None else None
+
+
+def is_live_state(raw, engine, cfg, booked=None):
+    """True when a state file was written by a live run.
+
+    A paper state must never resume as live (wrong cash, no excess
+    recorded). Capital alone proved that only while the seed could
+    not change: a panel seed change sets capital to the new seed and
+    books the same amount in the shared ledger. Accept the explicit
+    live marker (written on every live persist), the config capital
+    (states from before the marker), or the booked amount
+    (seed-changed states from before the marker).
+    """
+    if isinstance(raw, dict) and raw.get('live'):
+        return True
+    if engine.capital == cfg['live']['capital']:
+        return True
+    return booked is not None and engine.capital == booked
+
+
 def load_live_engine(bot, cfg, start_excess):
     """Load the engine for a live start: resume a live state file, or
-    start fresh with live capital and the clean-start excess.
-
-    A state file from a paper run is NOT a live resume: its capital is
-    the paper capital, not the live capital. Resuming it would trade
-    the paper ledger (wrong cash, no excess recorded) and fail
-    reconciliation. Detect it by capital -- a live state always has
-    capital == live.capital -- and start fresh instead.
-    """
+    start fresh with live capital and the clean-start excess."""
     if bot.store.exists():
         try:
-            engine = KeltnerEngine.from_state(bot.store.load())
+            raw = bot.store.load()
+            engine = KeltnerEngine.from_state(raw)
         except Exception as exc:
             bot._alert('state_corrupt', 'state.json load failed: '
                        + type(exc).__name__ + ' ' + str(exc)[:200])
             raise
-        if engine.capital != cfg['live']['capital']:
+        if not is_live_state(raw, engine, cfg,
+                             _booked_capital(bot, bot.coin)):
             engine = make_engine(cfg, live=True)
             engine.krw_excess = start_excess
         return engine
@@ -172,10 +201,12 @@ def is_live_resume(bot, cfg):
     if not bot.store.exists():
         return False
     try:
-        engine = KeltnerEngine.from_state(bot.store.load())
+        raw = bot.store.load()
+        engine = KeltnerEngine.from_state(raw)
     except Exception:
         return False  # load_live_engine reports the corruption
-    return (engine.capital == cfg['live']['capital']
+    return (is_live_state(raw, engine, cfg,
+                          _booked_capital(bot, bot.coin))
             and engine.last_minute is not None)
 
 
@@ -606,7 +637,6 @@ class Bot:
           uncertain: bool
           mismatch: bool
         """
-        live_cap = float(self.cfg.get('live', {}).get('capital', 0.0))
         state_readable = False
         state_is_live = False
         state_qty = 0.0
@@ -615,7 +645,9 @@ class Bot:
                 raw_state = self.store.load()
                 eng = KeltnerEngine.from_state(raw_state)
                 state_readable = True
-                if float(eng.capital) == live_cap and eng.last_minute is not None:
+                if (is_live_state(raw_state, eng, self.cfg,
+                                  _booked_capital(self, self.coin))
+                        and eng.last_minute is not None):
                     state_is_live = True
                     state_qty = float(eng.qty or 0.0)
             except Exception:
@@ -1189,7 +1221,12 @@ class Bot:
         return 'bootstrapped'
 
     def _persist(self):
-        self.store.save(self.engine.state())
+        state = self.engine.state()
+        # Explicit live marker: after a panel seed change the capital
+        # no longer equals config live.capital, and capital alone
+        # must not make a live state look like a paper state.
+        state['live'] = bool(self.live)
+        self.store.save(state)
         self.store.append_fills(self.engine.fills[self.logged_fills:])
         self.store.append_trades(self.engine.trades[self.logged_trades:])
         self.store.append_events(self.engine.log[self.logged_events:])
@@ -1829,8 +1866,9 @@ def _build_degraded_monitor_bot(cfg, state_dir, live, api, coin, shared, tag,
     loaded = False
     if b.store.exists():
         try:
-            eng = KeltnerEngine.from_state(b.store.load())
-            if float(eng.capital) == float(cfg['live']['capital']):
+            raw = b.store.load()
+            eng = KeltnerEngine.from_state(raw)
+            if is_live_state(raw, eng, cfg, _booked_capital(b, coin)):
                 b.engine = eng
                 loaded = True
         except Exception:
@@ -2122,8 +2160,10 @@ def start_eth_live(eth, btc, http_get=None, sleep=None):
             if eth.engine is None:
                 if eth.store.exists():
                     try:
-                        eng = KeltnerEngine.from_state(eth.store.load())
-                        if float(eng.capital) == float(cfg['live']['capital']):
+                        raw = eth.store.load()
+                        eng = KeltnerEngine.from_state(raw)
+                        if is_live_state(raw, eng, cfg,
+                                         _booked_capital(eth, 'ETH')):
                             eth.engine = eng
                     except Exception:
                         pass
@@ -2171,13 +2211,16 @@ def start_eth_live(eth, btc, http_get=None, sleep=None):
                                           alert_kind='state_corrupt'):
                 return
         try:
-            eth.engine = KeltnerEngine.from_state(eth.store.load())
+            raw = eth.store.load()
+            eth.engine = KeltnerEngine.from_state(raw)
         except Exception as exc:
             if _keep_monitoring_or_refuse('state_corrupt: ' + type(exc).__name__,
                                           alert_kind='state_corrupt'):
                 return
             raise
-        if eth.engine.capital != amount or eth.engine.last_minute is None:
+        if (not is_live_state(raw, eth.engine, cfg,
+                              _booked_capital(eth, 'ETH'))
+                or eth.engine.last_minute is None):
             if _keep_monitoring_or_refuse('allocated but state is not a live state',
                                           alert_kind='clean_start_blocked'):
                 return
