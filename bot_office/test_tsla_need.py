@@ -1,4 +1,4 @@
-# 메리츠 2번(VR6) 필요 달러에 TSLA v29(meritz_tsla) 필요분 포함 — 시험 (vNEXT 2026-12-12)
+# 메리츠 2번(VR6) 필요 달러에 TSLA v29(meritz_tsla) 필요분 포함 — 시험 (v2.2.2 2026-12-12)
 # 실서버·네트워크·텔레그램 없이 가짜 폴더(OFFICE_ROOT 대신 R 바꿔치기)와 가짜 함수로만 돈다. 숫자는 전부 자리표시자.
 # 실행: cd bot_office && python3 -I -m unittest test_tsla_need -v
 import json
