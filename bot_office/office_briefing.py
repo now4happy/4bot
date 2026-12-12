@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# 사무실 vNEXT (2026-12-12): 메리츠 2번(VR6) 필요 달러에 TSLA v29(meritz_tsla) 전략 현금 포함 — 설정·장부 못 읽으면 null(확인 불가)
 # 사무실 v2.1.9 (2026-12-04): 2번 스나이퍼 필요 달러가 계산 불가일 때 need.json 에 0(충분) 대신 null(확인 불가)
 # 사무실 v1.9.5 (2026-11-20, audit-fix-v2 8-1·8-2·8-3): SGOV 필요 달러에 wait_usd 반영 · None 방어(_num) · 휴장일 표 범위 밖이면 need.json warnings
 # 사무실 v1.8.6 (2026-11-14): 봇 이름·번호 새 1~9번 목록으로 표시 문자열만 정리 (전략·종목·금액·enabled 그대로)
@@ -1355,6 +1356,54 @@ def _fanding_need(kind, now=None):
         return None
 
 
+TSLA_CFG = "etc/meritz-tsla/config.json"     # TSLA v29 봇(meritz_tsla) 설정. 메리츠 2번(VR6) 계좌에서 돈다.
+
+
+def _tsla_need():
+    """TSLA v29(meritz_tsla) 필요 달러 (읽기 전용 · 주문·설정 변경 없음). 메리츠 2번(VR6) 필요액에 더한다.
+    필요분 = 이 전략이 쓸 수 있다고 믿는 현금(전략 현금) — 바벨 씨드 줄(시드 − 투입원가 = 필요 현금)과 같은 정의.
+      · 장부(state_dir/ledger.json) 없음 → 실전 시작 전: 시드 전액(initial_seed_usd)
+      · 장부 있음 → engine.cash
+      · 예약 시드(pending_seed_usd)가 있으면 다음 거래일 적용 결과로 계산 (tg_menu.apply_pending_seed 와 같은 식:
+        현금 += 새 시드 − 장부 시드, 현금이 음수가 되면 거부되므로 그대로)
+      · mode 가 live 가 아니면(paper) 실제 돈이 안 드므로 0
+    설정·장부를 못 읽거나 값이 이상하면 None (확인 불가 — 완충 안 보냄)."""
+    missing = object()
+    cfg = load(R / TSLA_CFG, missing)
+    if not isinstance(cfg, dict):
+        print("[TSLA_NEED] 설정 읽기 실패: %s" % (R / TSLA_CFG), file=sys.stderr, flush=True)
+        return None
+    try:
+        if str(cfg.get("mode", "paper")).strip().lower() != "live":
+            return 0.0
+        seed = _need_number(cfg.get("initial_seed_usd"))
+        raw_pending = cfg.get("pending_seed_usd")
+        pending = _need_number(raw_pending)
+        if seed is None or seed < 0 or (raw_pending is not None and (pending is None or pending < 0)):
+            raise ValueError("시드 값 이상")
+        state_dir = str(cfg.get("state_dir") or "").strip()
+        if not state_dir:
+            raise ValueError("state_dir 없음")
+        ledger = R / state_dir.lstrip("/") / "ledger.json"
+        try:
+            ledger.stat()                       # exists() 는 권한 오류도 '없음'으로 볼 수 있어 직접 구분한다
+        except FileNotFoundError:
+            return round(pending if pending is not None else seed, 2)
+        d = load(ledger, missing)
+        if not isinstance(d, dict):
+            raise ValueError("장부 읽기 실패")
+        e = d["engine"]
+        cash, led_seed = _need_number(e["cash"]), _need_number(e["initial_seed"])
+        if cash is None or led_seed is None:
+            raise ValueError("장부 값 이상")
+        if pending is not None and cash + (pending - led_seed) >= 0:
+            cash += pending - led_seed
+        return round(max(0.0, cash), 2)
+    except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
+        print("[TSLA_NEED] 확인 불가: %s" % exc, file=sys.stderr, flush=True)
+        return None
+
+
 def _bithumb_need(now, accounts):
     missing = object()
     cfg = load(BITHUMB_DIR / "bot_config.json", missing)
@@ -1631,6 +1680,13 @@ def need_data(now=None):
             if dca_skipped:
                 line_3["skipped"] = dca_skipped
             meritz.append(line_3)
+        elif label == "VR6":
+            # 같은 VR6 계좌에서 팬딩 VR6 매수와 TSLA v29 가 돈다 → 필요액을 합친다. 하나라도 확인 불가면 줄 전체 null.
+            fanding, tsla = _fanding_need(label, now), _tsla_need()
+            need_vr6 = None if fanding is None or tsla is None else round(fanding + tsla, 2)
+            line_vr6 = _need_line("USD", est, need_vr6, auto_fx, label=label)
+            line_vr6["parts"] = {"fanding": fanding, "tsla": tsla}
+            meritz.append(line_vr6)
         else:
             meritz.append(_need_line("USD", est, _fanding_need(label, now),
                                      auto_fx, label=label))
