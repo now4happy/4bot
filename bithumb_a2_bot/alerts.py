@@ -54,6 +54,8 @@ LABELS = {
     'clean_start_blocked': '시작 차단',
     'seed_changed': '시드 변경',
     'seed_change_failed': '시드 변경 실패',
+    'balance_unavailable': '잔고 조회 실패',
+    'balance_recovered': '잔고 조회 복구',
 }
 
 # One plain line under the headline: what it means / what happens next.
@@ -76,6 +78,9 @@ CONSEQUENCES = {
                          '최저 수수료 연장을 확인해줘.',
     'clean_start_blocked': '계좌에 코인이 남아 있어 시작을 막았어.',
     'seed_change_failed': '시드를 바꾸지 못했어.',
+    'balance_unavailable': '계좌 잔고를 못 읽어 신규 진입을 잠시 '
+                           '멈췄어. 복구되면 자동으로 다시 시작해.',
+    'balance_recovered': '잔고 다시 읽고 있어. 신규 진입 재개했어.',
 }
 
 

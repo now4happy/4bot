@@ -101,6 +101,12 @@ except ImportError:  # pragma: no cover
 
 MIN_SEED = 10000.0  # smallest seed (capital) the panel may set
 
+# Reconciliation failures that are not a ledger mismatch: the balance
+# could not be read at all. Entries pause while it lasts and resume
+# by themselves once the read works again; a real mismatch (krw/qty)
+# still halts until a person looks.
+TRANSIENT_RECONCILE_REASONS = frozenset(['accounts_unavailable'])
+
 COIN_STATE_OK = 'ok'
 COIN_STATE_ENTRY_BLOCKED = 'entry_blocked'
 COIN_STATE_MONITOR_RECOVERY = 'monitor_recovery'
@@ -482,6 +488,7 @@ class Bot:
         self.failsafe = None
         self.panel = None
         self._seed_request = None  # panel-queued seed, applied at poll
+        self._balance_unavailable = False  # transient read failure
         self._orders_path = os.path.join(state_dir, 'orders.json')
         if self.live:
             live_cfg = cfg.get('live', {})
@@ -1226,6 +1233,16 @@ class Bot:
 
     def _halt_mismatch_once(self, where, detail):
         reason = str(detail.get('reason'))
+        if reason in TRANSIENT_RECONCILE_REASONS:
+            # Not a mismatch: the balance read itself failed. Entries
+            # stay blocked by the pre-order reconciliation while this
+            # lasts, but nothing latches -- recovery is automatic.
+            if not self._balance_unavailable:
+                self._balance_unavailable = True
+                self._alert('balance_unavailable',
+                            'accounts read failed ' + where
+                            + '; entries paused until it recovers')
+            return
         self.live_halted = True
         self.live_halt_reason = self.live_halt_reason or 'reconcile_mismatch'
         self._set_coin_status(
@@ -1307,6 +1324,13 @@ class Bot:
         ok, detail = self._reconcile_now(expected_cash, expected_qty)
         if not ok:
             if kind == 'entry':
+                if str(detail.get('reason')) in (
+                        TRANSIENT_RECONCILE_REASONS):
+                    # Balance unreadable right now: skip this entry,
+                    # do not latch a halt. The signal is gone, but the
+                    # next one trades normally once reads recover.
+                    self._halt_mismatch_once('before order', detail)
+                    return False, expected_cash, expected_qty
                 self._halt_live('reconcile_mismatch', 'reconcile_mismatch',
                                 'balance mismatch before order: '
                                 + str(detail.get('reason')))
@@ -1705,6 +1729,10 @@ class Bot:
                 # Design 6: every reason keeps the minute loop, the signal
                 # and the stop running. Only entries halt.
                 self._halt_mismatch_once('at poll start', detail)
+            elif self._balance_unavailable:
+                self._balance_unavailable = False
+                self._alert('balance_recovered',
+                            'accounts read ok again')
         new_fills_before = len(self.engine.fills)
         for (t, o, h, l, c, v) in minutes:
             self.engine.process_minute(t, o, h, l, c, v)

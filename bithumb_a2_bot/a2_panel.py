@@ -9,12 +9,12 @@ Three screens, no intermediate coin picker:
   pause/resume.
 - history (거래내역): recent fills in plain Korean.
 
-The bottom reply keyboard is [상황판] [BTC] [ETH]. Legacy labels from
-the old DCA bot keyboard (BTC 설정 / ETH 설정 / 전체 상황판 / 도움말)
-are understood too and go straight to the matching screen, so a stale
-keyboard never forces a second coin selection. Buttons on old panel
-messages (control/balance/kill_on/...) land on the matching new
-screen instead of doing nothing.
+Inline buttons under each message are the only menu; there is no
+bottom reply keyboard (startup removes any stale one). Typed labels
+(상황판 / BTC / ETH, and legacy BTC 설정 / ETH 설정 / 전체 상황판 /
+도움말) still go straight to the matching screen. Buttons on old
+panel messages (control/balance/kill_on/...) land on the matching
+new screen instead of doing nothing.
 
 Seed (capital) change: [시드 변경] asks for a number (20만 also
 works), shows a confirmation with where the money comes from/goes,
@@ -204,7 +204,9 @@ def build_board_view(entries):
     return '\n'.join(lines), [row]
 
 
-def build_coin_view(snap):
+def build_coin_view(snap, others=()):
+    """others: other running coins, for the navigation row. There is
+    no bottom reply keyboard; inline buttons are the only menu."""
     coin = snap.get('coin', '?')
     pos = snap.get('position')
     lines = ['[%s] %s · %s'
@@ -238,6 +240,11 @@ def build_coin_view(snap):
           [{'text': '매매 재개' if snap.get('paused') else '매매 일시정지',
             'callback_data': prefix + ('resume' if snap.get('paused')
                                        else 'pause')}]]
+    nav = [{'text': '상황판', 'callback_data': 'board'}]
+    for other in others:
+        nav.append({'text': other,
+                    'callback_data': other.lower() + ':main'})
+    kb.append(nav)
     return '\n'.join(lines), kb
 
 
@@ -366,17 +373,16 @@ class A2Panel:
         payload.pop('message_id', None)
         self.tg_api('sendMessage', payload)
 
-    def send_keyboard(self):
-        """Replace the bottom reply keyboard and show the board."""
-        buttons = [{'text': '상황판'}]
-        for coin, hooks in self.coins.items():
-            if isinstance(hooks, dict):
-                buttons.append({'text': coin})
-        text, _kb = build_board_view(self._entries())
+    def send_startup(self):
+        """Show the board once at startup and remove any bottom reply
+        keyboard: inline buttons under each message are the only
+        menu. Two messages, because one reply_markup cannot carry
+        both inline buttons and a keyboard removal."""
+        self.show_board()
         self.tg_api('sendMessage', {
-            'chat_id': self.chat_id, 'text': text,
-            'reply_markup': {'keyboard': [buttons],
-                             'resize_keyboard': True}})
+            'chat_id': self.chat_id,
+            'text': '아래 키보드는 없앴어. 메뉴는 메시지 아래 버튼으로 봐.',
+            'reply_markup': {'remove_keyboard': True}})
 
     # -- snapshots -------------------------------------------------------
     def _snap(self, coin):
@@ -415,12 +421,17 @@ class A2Panel:
     def show_board(self, msg_id=None):
         self.send_panel(*build_board_view(self._entries()), msg_id)
 
+    def _others(self, coin):
+        return [c for c, hooks in self.coins.items()
+                if c != coin and isinstance(hooks, dict)]
+
     def show_coin(self, coin, msg_id=None):
         snap = self._snap(coin)
         if snap is None:
             self.show_board(msg_id)
             return
-        self.send_panel(*build_coin_view(snap), msg_id)
+        self.send_panel(*build_coin_view(snap, self._others(coin)),
+                        msg_id)
 
     def show_history(self, coin, msg_id=None):
         hooks = self.coins.get(coin)
@@ -498,7 +509,7 @@ class A2Panel:
             if snap is None:
                 self.send_panel(message, [], msg_id)
             else:
-                text, kb = build_coin_view(snap)
+                text, kb = build_coin_view(snap, self._others(coin))
                 self.send_panel(message + '\n\n' + text, kb, msg_id)
         else:
             self.show_coin(coin, msg_id)
@@ -579,10 +590,10 @@ class A2Panel:
         self._thread = threading.Thread(target=self.polling_loop,
                                         daemon=True, name='a2-panel')
         self._thread.start()
-        # Replace any stale reply keyboard (e.g. the old DCA bot's)
-        # and show the board once, so the user sees the bot is up.
+        # Show the board once so the user sees the bot is up, and
+        # remove any bottom reply keyboard (inline buttons only).
         try:
-            self.send_keyboard()
+            self.send_startup()
         except Exception:
             pass
         return True
