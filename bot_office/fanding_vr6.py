@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 # ==========================================================
 # FILE: /opt/bot-office/fanding_vr6.py   (FANDING_VR6_vNEXT)
+#  vNEXT (2026-12-13, 방 테슬라 v29 백테스트·메리츠 페이퍼 방): 메리츠 2번 계좌를 같이 쓰는 TSLA v29(meritz_tsla) 필요 달러를
+#    자동환전 계산에 넣음 — tsla_need_usd() (브리핑 _tsla_need 와 같은 읽기: 설정 mode·initial_seed_usd·pending_seed_usd·state_dir,
+#    장부 engine.cash, 장부 없으면 시드 전액, live 아니면 0).
+#    · 역자동환전: 남길 달러 = max($1,000, VR6 앞으로 쓸 달러) + TSLA 필요 달러. TSLA 를 못 읽으면 역환전 안 함(로그만).
+#    · 정방향 자동환전: 부족 = VR6 필요 + TSLA 필요 − 추정 예수금. TSLA 를 못 읽으면 자동환전 안 함(알림 줄 + 버튼).
+#    · 수동 환전·표시용 부족 줄·주문 로직은 그대로.
 #  2.7.1 (2026-11-26, 판52 VR6 레이더): 주문표 알림 전에 📡 [VR6 레이더] 현황판을 먼저 보냄 (토스 스나이퍼 레이더 기준). 표에 있는 값만 씀.
 #  2.7.0 (2026-11-19, 방 telegram-bot-menu-review 3차): 배수·환전 금액을 숫자 버튼 대신 입력창으로(범위 안내) · 배수는 지금 값→새 값 확인 후 적용 · 단순 이모티콘 제거. 주문·환전 실행 로직 불변.
 # 팬딩 VR6기 (TQQQ) — 2주에 한 번 게시글의 표 이미지를 받아 판독 → 메리츠 VR6 계좌에 2주 기간잔량 지정가 예약
@@ -1384,6 +1390,63 @@ def _auto_fx_eligible(st, pl, now):
             and _ft()._after_on(pl.get("received"), on_at))
 
 
+# ---------- TSLA v29(meritz_tsla) 필요 달러 — 메리츠 2번 계좌를 VR6 와 같이 씀 (vNEXT)
+TSLA_CFG = "etc/meritz-tsla/config.json"
+
+
+def _tsla_num(v):
+    import math
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        x = float(v)
+        return x if math.isfinite(x) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def tsla_need_usd():
+    """TSLA 전략 현금(Decimal) — 이 계좌 달러 중 VR6 것이 아닌 몫. 못 읽으면 None (호출하는 쪽이 안전쪽으로 멈춤).
+    읽기만 함. office_briefing._tsla_need 와 같은 규칙:
+      · mode 가 live 아니면 0 · 장부(<state_dir>/ledger.json) 없으면 시드 전액(예약 시드 있으면 그것)
+      · 장부 있으면 engine.cash (예약 시드 있으면 현금 += 새 시드 − 장부 시드, 음수가 되면 그대로) · 음수는 0"""
+    from decimal import Decimal
+    missing = object()
+    cfg = load(R / TSLA_CFG, missing)
+    if not isinstance(cfg, dict):
+        print("[VR6 TSLA] 설정 읽기 실패: %s" % (R / TSLA_CFG), flush=True)
+        return None
+    try:
+        if str(cfg.get("mode", "paper")).strip().lower() != "live":
+            return Decimal(0)
+        seed = _tsla_num(cfg.get("initial_seed_usd"))
+        raw_pending = cfg.get("pending_seed_usd")
+        pending = _tsla_num(raw_pending)
+        if seed is None or seed < 0 or (raw_pending is not None and (pending is None or pending < 0)):
+            raise ValueError("시드 값 이상")
+        state_dir = str(cfg.get("state_dir") or "").strip()
+        if not state_dir:
+            raise ValueError("state_dir 없음")
+        ledger = R / state_dir.lstrip("/") / "ledger.json"
+        try:
+            ledger.stat()                   # 권한 오류를 '없음'으로 보지 않게 직접 구분
+        except FileNotFoundError:
+            return Decimal(str(round(pending if pending is not None else seed, 2)))
+        d = load(ledger, missing)
+        if not isinstance(d, dict):
+            raise ValueError("장부 읽기 실패")
+        e = d["engine"]
+        cash, led_seed = _tsla_num(e["cash"]), _tsla_num(e["initial_seed"])
+        if cash is None or led_seed is None:
+            raise ValueError("장부 값 이상")
+        if pending is not None and cash + (pending - led_seed) >= 0:
+            cash += pending - led_seed
+        return Decimal(str(round(max(0.0, cash), 2)))
+    except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
+        print("[VR6 TSLA] 확인 불가: %s" % exc, flush=True)
+        return None
+
+
 def auto_fx_core(cycle, pl, now=None):
     """정방향 판단+실행 (VR6 키만). 알림은 보내지 않고 {'result','lines','after'} 를 돌려줌"""
     ft = _ft()
@@ -1392,7 +1455,8 @@ def auto_fx_core(cycle, pl, now=None):
     if not ft.fx_pref_time(now):
         out["result"] = "outside_hours"
         est0, need0 = ft._dec((pl.get("account") or {}).get("usd_est")), _fx_need(pl)
-        if est0 is not None and need0 is not None and need0 > est0:
+        tsla0 = tsla_need_usd()
+        if est0 is not None and need0 is not None and need0 + (tsla0 or 0) > est0:
             out["lines"] = ["우대 시간(평일 09:00~15:30) 밖이라 자동환전 안 했어요 · 필요하면 아래 버튼으로 직접 환전"]
         return out
     if not KEYS_VR6.exists():
@@ -1410,12 +1474,17 @@ def auto_fx_core(cycle, pl, now=None):
     if need is None or est is None:
         out.update(result="unknown", lines=["자동환전 안 함: 추정 예수금을 못 읽어 부족을 계산하지 못했어요 · 버튼으로 직접 환전"])
         return out
-    gap = need - est
+    tsla = tsla_need_usd()                 # 같은 계좌의 TSLA 달러는 VR6 것으로 치지 않음
+    if tsla is None:
+        print("VR6 자동환전 안 함: TSLA 필요 달러 확인 불가", flush=True)
+        out.update(result="unknown", lines=["자동환전 안 함: 같은 계좌 TSLA 필요 달러를 못 읽어 부족을 계산하지 못했어요 · 버튼으로 직접 환전"])
+        return out
+    gap = need + tsla - est
     amount = ft.fx_auto_amount(gap)
     if amount is None:
         return out
     status, info = ft.auto_fx_execute(m, amount, before_exchange=_mark_locked)
-    base = f"부족액(추정 기준) {ft.fx_money(gap)} → 자동환전 {ft.fx_money(amount)}"
+    base = f"부족액(추정 기준, TSLA {ft.fx_money(tsla)} 포함) {ft.fx_money(gap)} → 자동환전 {ft.fx_money(amount)}"
     if status == "stop":
         out.update(result="stop", lines=[f"⏸️ [자동환전 중단] · {base}", f"  이유: {html.escape(info['why'])}",
                                          "  돈은 움직이지 않았어요 · 이 회차는 다시 안 해요 · 아래 버튼으로 직접 환전"])
@@ -1545,12 +1614,16 @@ def auto_rfx_tick(tg, now=None):
     gap = ft._minutes_since(st.get("fx_last_at"), now)
     if gap is not None and gap < ft.FX_GAP_MIN:
         return
+    tsla = tsla_need_usd()                 # 같은 계좌 TSLA 달러는 남김. 못 읽으면 안전쪽으로 안 함
+    if tsla is None:
+        print("VR6 역자동환전 안 함: TSLA 필요 달러 확인 불가", flush=True)
+        return
     try:
         m = client()                       # VR6 키만
         est = ft._dec(m.usd_estimated())
     except Exception:
         return
-    amount = ft.rfx_amount(est, need)
+    amount = ft.rfx_amount(est, need, extra_keep=tsla)
     if amount is None:
         return
     with locked() as s2:
@@ -1560,17 +1633,19 @@ def auto_rfx_tick(tg, now=None):
         d[key] = {"at": datetime.now(KST).isoformat(timespec="seconds"), "result": "running"}
         for k in sorted(d)[:-12]:
             d.pop(k, None)
-    result = _auto_rfx_run(tg, m, key, amount, est, need)
+    result = _auto_rfx_run(tg, m, key, amount, est, need, tsla)
     with locked() as s2:
         s2.setdefault("auto_rfx_done", {}).setdefault(key, {})["result"] = result
     replay("vr6_auto_rfx", "ok" if result == "ok" else "failed", result,
            event_type="external_call" if result in ("ok", "uncertain") else "decision", cycle=key)
 
 
-def _auto_rfx_run(tg, m, key, amount, est, need):
+def _auto_rfx_run(tg, m, key, amount, est, need, tsla=0):
     ft = _ft()
     head = "💱 [VR6 역자동환전"
-    base = f"· 보유 달러(추정) {ft.fx_money(est)} − 남길 달러 {ft.fx_money(max(ft._dec(ft.RFX_KEEP_USD), need))} → {ft.fx_money(amount)}"
+    keep = max(ft._dec(ft.RFX_KEEP_USD), need) + ft._dec(tsla)
+    base = (f"· 보유 달러(추정) {ft.fx_money(est)} − 남길 달러 {ft.fx_money(keep)} (TSLA {ft.fx_money(tsla)} 포함)"
+            f" → {ft.fx_money(amount)}")
     try:
         cash = ft._dec(m.usd_cash())
     except Exception:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
 # FILE: /opt/bot-office/fanding_trade.py   (FANDING_TRADE_vNEXT)
+# vNEXT (2026-12-13, 방 테슬라 v29 백테스트·메리츠 페이퍼 방): rfx_amount 에 extra_keep(기본 0) 추가 — VR6 가 같은 계좌 TSLA 필요 달러를 더 남길 때만 씀. P 계산 불변.
 # v1.6.2 (2026-11-26, 판51 P 레이더): 표 알림 전에 📡 [P매매 레이더] 현황판을 먼저 보냄 (토스 스나이퍼 레이더 기준). 표에 있는 값만 씀. [수익금 분리] SGOV 분리분은 값이 없어서 뺌.
 # v1.6.1 (2026-11-24, 방 fanding-label-privacy): 가격표 표기를 종가 날짜에서 팬딩 게시글 제목으로 — 텔레그램 메시지에서 "{종가 날짜} 가격표"를 "프라이버시 {M/D} 가격표"로 바꿈 (글 제목 날짜 = us_date, 종가일 다음 거래일; post URL이 비어 있어도 us_date에서 유도) · price_label() 헬퍼 추가 · 시트 내부 키·로그·주문·환전·판독 로직 불변
 # v1.6.0 (2026-11-19, 방 telegram-bot-menu-review 3차): 4번 메뉴 정리 — 첫 화면 4칸(P 매매·VR6 매매·전체 현황·전체 도움말) · 배수(P)·환전 금액·배수 맞추기 일수를 숫자 버튼 대신 입력창으로(범위 안내) · 배수는 지금 값→새 값 확인 후 적용 · 단순 이모티콘 제거(예전 키보드 글자도 같은 버튼으로 읽음)
@@ -2135,13 +2136,14 @@ def _auto_fx_one(tg, date, sh, now):
 
 
 # ---------- 원화 역자동환전 (달러 → 원화, P 계좌만)
-def rfx_amount(est, need):
-    """역자동환전 금액 = 보유 달러(추정) − max($1,000, 앞으로 쓸 달러) 를 $10 내림. $100 미만이면 None"""
+def rfx_amount(est, need, extra_keep=0):
+    """역자동환전 금액 = 보유 달러(추정) − (max($1,000, 앞으로 쓸 달러) + extra_keep) 를 $10 내림. $100 미만이면 None.
+    extra_keep: 같은 계좌의 다른 전략이 쓸 달러 (VR6 계좌의 TSLA). 못 읽은 값(None)이면 None(안 함)."""
     from decimal import Decimal, ROUND_FLOOR
-    e, n = _dec(est), _dec(need)
-    if e is None or n is None:
+    e, n, x = _dec(est), _dec(need), _dec(extra_keep)
+    if e is None or n is None or x is None or x < 0:
         return None
-    raw = e - max(Decimal(RFX_KEEP_USD), n)
+    raw = e - (max(Decimal(RFX_KEEP_USD), n) + x)
     if raw <= 0:
         return None
     amt = (raw / 10).quantize(Decimal(1), rounding=ROUND_FLOOR) * 10
