@@ -1,5 +1,8 @@
 # ==========================================================
 # FILE: /opt/bot-office/office_sgov.py   (OFFICE_SGOV — 새 파일)
+# 사무실 vNEXT (2026-12-13, A1 SGOV 알림 거짓 만료 요약): 표시 파일(alerts_sent/sent_<id>.json)은 대응 알림 파일(alerts/alert_<id>.json)이
+#   남아 있는 동안 지우지 않음. 알림 파일이 없어진 뒤에만 4일 보관 기준으로 정리. 주말·연휴에 4번 쪽 알림 정리(새 알림 쓸 때만 돎)가
+#   안 돌아 표시가 먼저 지워지고, 이미 보낸 알림이 '24시간 넘게 못 갔어요' 요약으로 다시 나가던 것 고침. 보내기·요약 1번 규칙은 그대로.
 # 사무실 v1.9.8 (2026-11-26, 판50 SGOV 레이더): 상황판을 📡 [SGOV 레이더] 형식으로 바꿈 (토스 스나이퍼 레이더 기준). 스냅샷에 있는 값만 씀.
 # 사무실 v1.9.7 (2026-11-26, 판49 처음 화면 고침): 예전 키보드의 이모티콘 없는 "처음 화면"도 처음 화면으로 받음.
 # 사무실 v1.9.6 (2026-11-26, 판48 최소 UI): SGOV 메뉴 전부 제거 — 상황판 + [자동환전 실행]·[새로고침]만 남김.
@@ -285,7 +288,7 @@ def tick(tg, st, now=None):
 # ---------------------------------------------------------- SGOV 회차 알림 (meritz_dca_bot 이 alerts/ 에 씀 → 여기서 이 방으로 보냄)
 ALERT_RE = re.compile(r"^alert_([0-9a-f]{32})\.json$")
 ALERT_MAX_AGE = 86400        # 제안(초안): 만든 지 24시간 넘은 알림은 보내지 않고 'expired' 표시만 (비서봇이 오래 꺼져 있던 경우)
-SENT_KEEP_SEC = 4 * 86400    # 제안(초안): 표시 파일 보관 4일 (4번의 알림 파일 보관 3일보다 길게)
+SENT_KEEP_SEC = 4 * 86400    # 제안(초안): 표시 파일 보관 4일 (4번의 알림 파일 보관 3일보다 길게) · vNEXT: 대응 알림 파일이 남아 있으면 4일이 지나도 안 지움
 ALERTS_PER_TICK = 5          # 제안(초안): tick 1번에 최대 5개 (텔레그램 대기·결과 확인 지연 방지)
 MAX_ALERT_BYTES = 8192
 _PRUNE = {"ts": 0.0}
@@ -350,16 +353,25 @@ def alerts_pass(tg, now=None):
 
 
 def _prune_marks(now):
-    """보관 기간 지난 표시 파일만 지움 (이 비서봇이 쓴 자기 파일만. alerts/ 는 건드리지 않음)"""
+    """보관 기간 지난 표시 파일만 지움 (이 비서봇이 쓴 자기 파일만. alerts/ 는 읽기만, 건드리지 않음)
+    vNEXT: 대응 알림 파일이 아직 있으면 지우지 않음 — 표시가 먼저 지워지면 이미 보낸 알림이 미발송 만료로 다시 잡힘"""
     d = BRIDGE / "alerts_sent"
     try:
         names = os.listdir(d)
     except OSError:
         return 0
+    try:
+        alive = set(os.listdir(BRIDGE / "alerts"))
+    except FileNotFoundError:
+        alive = set()                     # 알림 폴더 자체가 없음 → 남은 알림 없음
+    except OSError:
+        return 0                          # 알림 폴더를 못 읽음 → 이번엔 아무 표시도 안 지움 (다음 정리 때 다시)
     n = 0
     for name in names:
         if not (name.startswith("sent_") and name.endswith(".json")):
             continue
+        if "alert_" + name[len("sent_"):] in alive:
+            continue                      # 알림 파일이 남아 있는 동안은 sent·expired 표시 유지
         try:
             if now - (d / name).stat().st_mtime > SENT_KEEP_SEC:
                 (d / name).unlink(); n += 1
