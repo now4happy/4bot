@@ -1,5 +1,10 @@
 # 10번 빗썸 A2 켈트너 변경 기록
 
+## vNEXT · 2026-12-13 (KST)
+- 파일: bot.py, order_machine.py
+- 내용: orders.json에 filled_qty·state·kind 등이 누락되거나 비숫자 값인 옛 주문·손상된 기록이 남아 있을 때 `_settle_shared`, `_resolve_pending`, `_load_orders`, `OrderMachine.open_orders`/`poll_all`이 `KeyError`/`TypeError`/`ValueError`로 중단되거나 후속 정상 주문의 `_checked_fee_orders` 등록이 끊기지 않도록 방어. 옛 기록은 정산·미체결 목록에서 건너뛰고 정상 기록·진행 중인 `entry_pending` 판정 동작은 그대로 유지 (vNEXT)
+- 브랜치: staging
+
 ## v1.1.3 · 2026-12-12 17:21 (KST)
 - 파일: bot.py
 - 내용: 10번 빗썸 A2 켈트너: 시드 변경 후 재시작 시 실전 상태 오인 수정 (vNEXT)

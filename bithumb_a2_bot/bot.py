@@ -62,6 +62,7 @@ position is held.
 
 import argparse
 import json
+import math
 import os
 import signal
 import sys
@@ -139,6 +140,14 @@ def should_bootstrap(engine):
     at live speed).
     """
     return engine.last_minute is None
+
+
+def _real_number(value):
+    """Return finite float if value is an int/float (not bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
 
 
 def _booked_capital(owner, coin):
@@ -553,10 +562,18 @@ class Bot:
                 self.api, self._alert, saved, coin=self.coin,
                 balance_fn=self._balance_totals)
             for o in self.machine.orders.values():
-                if (o.get('state') in TERMINAL_STATES
-                        and float(o.get('filled_funds') or 0.0) > 0
-                        and o.get('local_id')):
-                    self._checked_fee_orders.add(o['local_id'])
+                if not isinstance(o, dict):
+                    continue
+                try:
+                    raw_funds = o.get('filled_funds')
+                    if isinstance(raw_funds, bool):
+                        continue
+                    if (o.get('state') in TERMINAL_STATES
+                            and float(raw_funds or 0.0) > 0
+                            and o.get('local_id')):
+                        self._checked_fee_orders.add(o['local_id'])
+                except Exception:
+                    continue
         except Exception:
             pass
 
@@ -592,7 +609,7 @@ class Bot:
             return True, None
         orders = list(self.machine.orders.values())
         for order in orders:
-            if order.get('state') not in TERMINAL_STATES:
+            if not isinstance(order, dict) or order.get('state') not in TERMINAL_STATES:
                 continue
             rate_one, err = order_realized_fee_rate(order)
             if err is not None:
@@ -725,7 +742,7 @@ class Bot:
             return
         orders = list(self.machine.orders.values())
         for order in orders:
-            if order.get('state') not in TERMINAL_STATES:
+            if not isinstance(order, dict) or order.get('state') not in TERMINAL_STATES:
                 continue
             lid = order.get('local_id')
             if lid is not None and lid in self._checked_fee_orders:
@@ -1486,9 +1503,12 @@ class Bot:
         total_q = total_v = 0.0
         for lid in ex['local_ids']:
             o = self.machine.get(lid)
-            if o and o['filled_qty'] > 0 and o['avg_price']:
-                total_q += o['filled_qty']
-                total_v += o['filled_qty'] * o['avg_price']
+            if isinstance(o, dict):
+                fq = _real_number(o.get('filled_qty'))
+                ap = _real_number(o.get('avg_price'))
+                if fq is not None and fq > 0.0 and ap is not None and ap > 0.0:
+                    total_q += fq
+                    total_v += fq * ap
         if total_q > 0:
             return total_v / total_q
         return float(ex['paper_price'])
@@ -1503,24 +1523,26 @@ class Bot:
             return
         orders = [self.machine.get(lid) for lid in ex['local_ids']]
         for order in orders:
-            if order is None:
+            if not isinstance(order, dict):
                 continue
-            if poll and order['state'] in OPEN_STATES:
+            if poll and order.get('state') in OPEN_STATES:
                 self.machine.poll(order)
-            rec.book(order)
+            if order.get('local_id') and isinstance(order.get('state'), str):
+                rec.book(order)
             self._settle_shared(order)
             self._verify_fee_rate()
         open_orders = [o for o in orders
-                       if o is not None and o['state'] in OPEN_STATES]
+                       if isinstance(o, dict) and o.get('state') in OPEN_STATES]
         if open_orders:
             for o in open_orders:
                 if o.get('lookup_errors', 0) >= LOOKUP_FAIL_LIMIT:
-                    self._manual('exit_lookup_limit', o['local_id'][:8])
+                    self._manual('exit_lookup_limit',
+                                 str(o.get('local_id') or '')[:8])
             return
         for o in orders:
-            if o is not None and o['state'] in ('FAILED', 'NOT_FOUND'):
+            if isinstance(o, dict) and o.get('state') in ('FAILED', 'NOT_FOUND'):
                 # 7.5: no retry; 7.2: absence is a person's call.
-                self._manual('exit_order_' + o['state'].lower(),
+                self._manual('exit_order_' + o.get('state').lower(),
                              o.get('last_error'))
                 return
         if self._try_complete_exit():
@@ -1616,7 +1638,7 @@ class Bot:
             and abs(float(krw_diff)) <= float(krw_tol)
         )
         checks = {
-            'A': bool(orders) and all(o is not None and o['state'] in
+            'A': bool(orders) and all(isinstance(o, dict) and o.get('state') in
                                       TERMINAL_OK for o in orders),
             'B': bool(orders) and booked,
             'C': owned <= tol or owned * ref < self.cfg['min_order'],
@@ -1645,31 +1667,39 @@ class Bot:
         if not self.live or self.recovery is None:
             return
         for order in list(self.machine.orders.values()):
-            if order['state'] in OPEN_STATES:
+            if not isinstance(order, dict):
+                continue
+            state = order.get('state')
+            if state in OPEN_STATES:
                 self.machine.poll(order)
-            if self.recovery.has_order(order['local_id']):
-                self.recovery.book(order)
+            lid = order.get('local_id')
+            if lid and self.recovery.has_order(lid):
+                if isinstance(order.get('state'), str):
+                    self.recovery.book(order)
                 self._verify_fee_rate()
             self._settle_shared(order)
         ep = self.recovery.entry_pending
-        if ep is not None:
-            order = self.machine.get(ep['local_id'])
-            if order is not None and order['state'] == 'FILLED':
-                self.recovery.clear_entry()
-                if (self.live_halted and self.live_halt_reason
-                        in ('order_unknown', 'order_failed')):
-                    ok, _ = self._reconcile_now(self.engine.cash,
-                                                self.engine.qty)
-                    if ok:
-                        self.live_halted = False
-                        self.live_halt_reason = None
-                        self._set_coin_status(COIN_STATE_OK)
-                        print('entry resolved as filled; halt cleared')
-            elif order is not None and order['state'] in (
-                    'NOT_FOUND', 'FAILED', 'CANCELLED'):
-                if order['filled_qty'] <= 0:
-                    self._manual('entry_' + order['state'].lower(),
-                                 order.get('last_error'))
+        if isinstance(ep, dict):
+            ep_lid = ep.get('local_id')
+            order = self.machine.get(ep_lid) if ep_lid else None
+            if isinstance(order, dict):
+                order_state = order.get('state')
+                if order_state == 'FILLED':
+                    self.recovery.clear_entry()
+                    if (self.live_halted and self.live_halt_reason
+                            in ('order_unknown', 'order_failed')):
+                        ok, _ = self._reconcile_now(self.engine.cash,
+                                                    self.engine.qty)
+                        if ok:
+                            self.live_halted = False
+                            self.live_halt_reason = None
+                            self._set_coin_status(COIN_STATE_OK)
+                            print('entry resolved as filled; halt cleared')
+                elif order_state in ('NOT_FOUND', 'FAILED', 'CANCELLED'):
+                    filled_qty = _real_number(order.get('filled_qty'))
+                    if filled_qty is None or filled_qty <= 0.0:
+                        self._manual('entry_' + order_state.lower(),
+                                     order.get('last_error'))
         # Orders were looked up above: one lookup per order per poll, so
         # the 7.2 / 7.4 poll counts are real polls.
         self._drive_exit(poll=False)
@@ -1680,19 +1710,39 @@ class Bot:
         Safe to call on every poll (the ledger books only the change).
         UNKNOWN, or a fill without funds data, stays pending (both
         outcomes accepted)."""
-        if self.shared is None:
+        if self.shared is None or not isinstance(order, dict):
             return
-        if order['state'] == 'UNKNOWN' or (
-                order['filled_qty'] > 0 and order['filled_funds'] <= 0):
+        local_id = order.get('local_id')
+        state = order.get('state')
+        side = order.get('side')
+        if (not local_id or not isinstance(state, str) or not state
+                or state == 'UNKNOWN' or side not in ('bid', 'ask')):
             return
-        funds = order['filled_funds'] if order['filled_qty'] > 0 else 0.0
+        filled_qty = _real_number(order.get('filled_qty'))
+        if filled_qty is None or filled_qty < 0.0:
+            return
+        if filled_qty > 0.0:
+            filled_funds = _real_number(order.get('filled_funds'))
+            if filled_funds is None or filled_funds <= 0.0:
+                return
+            funds = filled_funds
+        else:
+            funds = 0.0
         # No fee in the response: book the config fee, so the other
         # coin's view does not drift a little with every order.
-        fee = order['fee_paid'] or funds * self.cfg['fee']
-        applied = -(funds + fee) if order['side'] == 'bid' else funds - fee
+        raw_fee = order.get('fee_paid')
+        if raw_fee is None:
+            fee = funds * self.cfg['fee']
+        else:
+            fee = _real_number(raw_fee)
+            if fee is None or fee < 0.0:
+                return
+            if fee == 0.0:
+                fee = funds * self.cfg['fee']
+        applied = -(funds + fee) if side == 'bid' else funds - fee
         try:
-            self.shared.settle(self.coin, order['local_id'], applied,
-                               order['state'] in OPEN_STATES)
+            self.shared.settle(self.coin, local_id, applied,
+                               state in OPEN_STATES)
         except (SharedLedgerError, OSError):
             self._halt_live('shared_ledger', 'order_failed',
                             'shared ledger write failed')

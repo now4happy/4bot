@@ -115,9 +115,12 @@ class OrderMachine:
     def open_orders(self, kind=None, position_id=None):
         out = []
         for order in self.orders.values():
-            if order['state'] not in OPEN_STATES:
+            if not isinstance(order, dict):
                 continue
-            if kind is not None and order['kind'] != kind:
+            state = order.get('state')
+            if not isinstance(state, str) or state not in OPEN_STATES:
+                continue
+            if kind is not None and order.get('kind') != kind:
                 continue
             if position_id is not None and order.get('position_id') != position_id:
                 continue
@@ -420,7 +423,10 @@ class OrderMachine:
     def poll_all(self):
         """Poll every open order. Returns the list of open records."""
         for order in list(self.orders.values()):
-            if order['state'] in OPEN_STATES:
+            if not isinstance(order, dict):
+                continue
+            state = order.get('state')
+            if isinstance(state, str) and state in OPEN_STATES:
                 self.poll(order)
         return self.open_orders()
 
