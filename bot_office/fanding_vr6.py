@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
 # FILE: /opt/bot-office/fanding_vr6.py   (FANDING_VR6_vNEXT)
-#  vNEXT (2026-12-13, 방 테슬라 v29 백테스트·메리츠 페이퍼 방): 메리츠 2번 계좌를 같이 쓰는 TSLA v29(meritz_tsla) 필요 달러를
+#  v2.2.4 (2026-12-13, 방 테슬라 v29 백테스트·메리츠 페이퍼 방): 메리츠 2번 계좌를 같이 쓰는 TSLA v29(meritz_tsla) 필요 달러를
 #    자동환전 계산에 넣음 — tsla_need_usd() (브리핑 _tsla_need 와 같은 읽기: 설정 mode·initial_seed_usd·pending_seed_usd·state_dir,
 #    장부 engine.cash, 장부 없으면 시드 전액, live 아니면 0).
 #    · 역자동환전: 남길 달러 = max($1,000, VR6 앞으로 쓸 달러) + TSLA 필요 달러. TSLA 를 못 읽으면 역환전 안 함(로그만).
@@ -1390,7 +1390,7 @@ def _auto_fx_eligible(st, pl, now):
             and _ft()._after_on(pl.get("received"), on_at))
 
 
-# ---------- TSLA v29(meritz_tsla) 필요 달러 — 메리츠 2번 계좌를 VR6 와 같이 씀 (vNEXT)
+# ---------- TSLA v29(meritz_tsla) 필요 달러 — 메리츠 2번 계좌를 VR6 와 같이 씀 (v2.2.4)
 TSLA_CFG = "etc/meritz-tsla/config.json"
 
 
