@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
 # FILE: /opt/bot-office/office_secretary.py   (OFFICE_SECRETARY_V3)
-# 사무실 vNEXT (2026-12-13, A1 SGOV 휴일 메시지): 매일 09:00 KST 상황판 자동 발송(maybe_daily_chart)만 휴일에 쉼.
+# 사무실 v2.2.5 (2026-12-13, A1 SGOV 휴일 메시지): 매일 09:00 KST 상황판 자동 발송(maybe_daily_chart)만 휴일에 쉼.
 #   쉬는 날: 한국 날짜가 토·일 / 한국 날짜가 미국 휴장일(그날 밤 미국장 없음) / 보내는 시점의 미국 동부 날짜(전날 저녁)가 평일 휴장일.
 #   휴장일 표·거래일 판정은 office_briefing.US_CLOSED·is_trading_day 를 그대로 씀 (표 복제 없음, 조기 마감일은 장 열린 날).
 #   표에 없는 연도는 기존 관례대로 주말만 거름 (로그에 한 줄). 수동 상황판 버튼·SGOV 알림(체결·실패·만료 요약)은 휴일에도 그대로.
@@ -175,7 +175,7 @@ except Exception as _e:
     office_sgov = None
     print("SGOV 메뉴 불러오기 실패:", type(_e).__name__, flush=True)
 try:
-    import office_briefing as _uscal   # vNEXT: 미국 휴장일 표(US_CLOSED)·거래일 판정(is_trading_day·calendar_known) 재사용
+    import office_briefing as _uscal   # v2.2.5: 미국 휴장일 표(US_CLOSED)·거래일 판정(is_trading_day·calendar_known) 재사용
 except Exception as _e:
     _uscal = None                       # 못 불러오면 주말만 거름 (평일 정기 상황판은 그대로 보냄)
     print("미국 휴장일 표 불러오기 실패:", type(_e).__name__, flush=True)
@@ -243,7 +243,7 @@ DAILY_CHART_WINDOW_MIN = 30
 
 
 def daily_chart_day_off(now_kst):
-    """vNEXT: 정기 상황판(09:00 KST)을 쉬는 날인가 → (쉼 여부, 이유). 수동 상황판·알림에는 쓰지 않음.
+    """v2.2.5: 정기 상황판(09:00 KST)을 쉬는 날인가 → (쉼 여부, 이유). 수동 상황판·알림에는 쓰지 않음.
     09:00 KST 는 미국 동부 전날 저녁(19~20시)이라 두 날짜를 봄:
       · 한국 날짜 D 가 토·일 → 쉼 (사람 기준 주말)
       · D 가 미국 휴장일 → 쉼 (그날 밤 미국장 없음)
@@ -263,7 +263,7 @@ def daily_chart_day_off(now_kst):
 
 def maybe_daily_chart(tg, st, now_kst=None):
     """09:00~09:30 KST 안에 오늘 아직 안 보냈으면 상황판 1번 보냄. → 보냈으면 True
-    vNEXT: 휴일(daily_chart_day_off)에는 보내지 않음 (chart_sent_date 는 안 바꿈, 하루 한 번 로그만)"""
+    v2.2.5: 휴일(daily_chart_day_off)에는 보내지 않음 (chart_sent_date 는 안 바꿈, 하루 한 번 로그만)"""
     if not office_sgov:
         return False
     now_kst = now_kst or datetime.now(KST)

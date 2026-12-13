@@ -1,5 +1,10 @@
 # 10번 빗썸 A2 켈트너 변경 기록
 
+## v1.1.5 · 2026-12-13 14:58 (KST)
+- 파일: a2_panel.py, alerts.py, bithumb_api.py, bot.py, live_recovery.py, order_machine.py, shared_krw.py, state.py
+- 내용: a2: state 없는 주문 기록 시 진입 차단·청산 의도 선저장·손상 기록 격리 (vNEXT)
+- 브랜치: staging
+
 ## vNEXT · 2026-12-13 (KST)
 - 파일: a2_panel.py, alerts.py, bithumb_api.py, bot.py, live_recovery.py, order_machine.py, shared_krw.py, state.py
 - 내용: orders.json·OrderMachine에 state 누락·None·비문자열·미정의 값·비dict 등 정상 상태(OPEN_STATES·TERMINAL_STATES) 밖의 주문 기록이 있을 때 `open_orders`/`has_open`/`place`가 조용히 건너뛰어 중복 진입을 허용하지 않도록 차단. 이상 기록 감지 시 수동 확인 플래그(`order_state_unknown`)·`live_halted`로 신규 진입 및 ETH 신규 배분만 막고 청산(매도)은 계속 허용하며, 손상 기록은 자동 삭제·수정 없이 보존하고 원인 파일(`orders.json`/`exit_intents.json`/`orders.json+exit_intents.json`)과 식별자 앞 8자를 구분한 한국어 알림(`order_state_unknown`)을 상태 전이당 1회 전송. 청산 주문은 거래소 API 호출 전 `pre_persist`로 `CREATED` 의도 기록을 `fsync`+디렉터리 `fsync`까지 선저장해 반환 전 강제 종료·응답 불명(`exchange_uuid` 미수신) 재시작 시 `get_orders`/`get_order_by_client_id` 후보 대조(0건·복수 후보 시 추가 매도 금지·수동 확인)로 중복 매도를 방지. `orders.json` 파손 시 정상 사이드카 `exit_intents.json`에만 청산 주문을 보존(`orders.json` 복구 시 완전·유효 기록만 병합 후 정리)하고, `exit_intents.json` 자체 손상 시 `_exit_intents_corrupt`로 삭제·덮어쓰기를 동결(`sidecar_corrupt_records` 격리, `orders.json` 복합 손상 동시 보존·양쪽 동결 시 해당 코인의 신규 청산 주문 차단). 저장 실패(`OSError` 등)를 무시하지 않고 `order_save_failed` 알림·수동 확인·진입 차단·패널 표시로 노출하며, `_drive_exit` 무효 `state` 가드는 해당 코인·주문으로만 한정해 타 코인 정상 청산은 계속 실행되고 `filled_qty` 없는 옛 `FILLED` 기록은 진입을 막지 않음 (vNEXT)

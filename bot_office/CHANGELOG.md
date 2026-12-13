@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.2.5 · 2026-12-13 14:58 (KST)
+- 파일: office_secretary.py, test_sgov_holiday_chart.py
+- 내용: a2: state 없는 주문 기록 시 진입 차단·청산 의도 선저장·손상 기록 격리 (vNEXT)
+- 브랜치: staging
+
 ## v2.2.4 · 2026-12-13 09:10 (KST)
 - 파일: fanding_trade.py, fanding_vr6.py, test_vr6_rfx_tsla.py
 - 내용: 팬딩 VR6 자동환전 계산에 TSLA 전략 현금 포함 (vNEXT)
