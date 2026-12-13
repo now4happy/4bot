@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.2.6 · 2026-12-14 08:33 (KST)
+- 파일: asset_board.py, test_asset_board.py
+- 내용: 사무실 vNEXT: 자산 도넛 시트 범위 한 줄 이동 (머리글 제외)
+- 브랜치: staging
+
 ## v2.2.5 · 2026-12-13 14:58 (KST)
 - 파일: office_secretary.py, test_sgov_holiday_chart.py
 - 내용: a2: state 없는 주문 기록 시 진입 차단·청산 의도 선저장·손상 기록 격리 (vNEXT)

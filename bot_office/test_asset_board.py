@@ -332,7 +332,7 @@ class T(unittest.TestCase):
 
     def test_versions_vnext(self):
         rec, _ = self.run_update(Http(sheet(MIX, STOCK)))
-        self.assertEqual(rec["version"], "vNEXT")
+        self.assertEqual(rec["version"], "v2.2.6")
 
 
 if __name__ == "__main__":

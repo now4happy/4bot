@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
 # FILE: /opt/bot-office/asset_board.py   (사무실 v1.3.7)
-# vNEXT: 시트 블록이 한 줄 내려가 머리글(구분/종목) 아래부터 읽음 — 자산 구성 A104:B110, 투자 종목 A92:B100 (합계 줄 포함)
+# v2.2.6: 시트 블록이 한 줄 내려가 머리글(구분/종목) 아래부터 읽음 — 자산 구성 A104:B110, 투자 종목 A92:B100 (합계 줄 포함)
 # v1.4.4: 자산 구성(mix)을 포트폴리오 버킷 6개로 — 금·가상화폐·달러·단기채·간접자산·주식·전환 대기 현금
 #        (시트 '입력정리'!A104:B110 '포트폴리오 자산 구성' 블록을 읽음 · 기존 A83:B87 4개 항목 블록은 안 읽음)
 #        amt 는 이제 '전환 대기 현금' 항목에만 저장 (이름 변경 · 천만 단위 표기는 보드 그대로)
@@ -314,7 +314,7 @@ def update(http, out_path=OUT, now=time.time, signer=None, sa=None):
         prev = json.loads(Path(out_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         prev = {}
-    rec = {"version": "vNEXT", "tried_kst": now_kst(now), "error": "",
+    rec = {"version": "v2.2.6", "tried_kst": now_kst(now), "error": "",
            "fetched_kst": prev.get("fetched_kst", ""), "base_date": prev.get("base_date", ""),
            "charts": prev.get("charts", [])}
     if prev.get("returns"):
