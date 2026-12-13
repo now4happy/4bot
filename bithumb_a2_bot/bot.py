@@ -61,6 +61,7 @@ position is held.
 """
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -83,7 +84,8 @@ from keltner_live import KeltnerEngine, floor_qty  # noqa: E402
 from kill_switch import KillSwitch  # noqa: E402
 from numeric_guard import (NumericError, account_amounts,  # noqa: E402
                            check_config_numbers, finite)
-from order_machine import OPEN_STATES, TERMINAL_STATES, OrderMachine  # noqa: E402
+from order_machine import (OPEN_STATES, TERMINAL_STATES,  # noqa: E402
+                           VALID_STATES, OrderMachine, is_valid_order_record)
 from live_recovery import (BALANCE_FAIL_LIMIT, LOOKUP_FAIL_LIMIT,  # noqa: E402
                            MAX_EXIT_ORDERS, TERMINAL_OK, Recovery,
                            complete_exit, exit_quantity, owned_tolerance)
@@ -148,6 +150,101 @@ def _real_number(value):
         return None
     number = float(value)
     return number if math.isfinite(number) else None
+
+
+def _fsync_dir(path):
+    """Fsync parent directory of path so os.replace / unlink is durable."""
+    dir_path = os.path.dirname(os.path.abspath(path)) or '.'
+    if not hasattr(os, 'open'):
+        return
+    try:
+        dir_fd = os.open(dir_path, getattr(os, 'O_RDONLY', 0))
+    except OSError:
+        if os.name != 'posix':
+            return
+        raise
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        if os.name != 'posix':
+            return
+        raise
+    finally:
+        os.close(dir_fd)
+
+
+def _atomic_write_json(path, data):
+    """Atomically write JSON with file + parent directory fsync."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    _fsync_dir(path)
+
+
+def _is_complete_sidecar_record(rec):
+    """True only for complete, valid-state dict records from exit_intents.json."""
+    if not is_valid_order_record(rec):
+        return False
+    lid = rec.get('local_id')
+    if not isinstance(lid, str) or not lid:
+        return False
+    if rec.get('side') not in ('bid', 'ask'):
+        return False
+    kind = rec.get('kind')
+    if not isinstance(kind, str) or not kind:
+        return False
+    qty = _real_number(rec.get('qty_or_total'))
+    if qty is None or qty <= 0.0:
+        return False
+    return True
+
+
+def _short_ident_prefix(value, limit=8):
+    """Return a sanitized short prefix of an order identifier, or None."""
+    if value is None or isinstance(value, (bool, dict, list, tuple, set)):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    safe = ''.join(ch if (ch.isalnum() or ch in '-_.') else '?' for ch in text)
+    return safe[:limit]
+
+
+def _order_short_ident(order, fallback_key=None):
+    """Extract (field_name, short_prefix) without exposing full identifiers."""
+    for field in ('local_id', 'order_id', 'exchange_uuid',
+                  'client_order_id', 'uuid', 'id'):
+        if field in order:
+            prefix = _short_ident_prefix(order.get(field))
+            if prefix:
+                return field, prefix
+    if isinstance(fallback_key, str):
+        prefix = _short_ident_prefix(fallback_key)
+        if prefix:
+            return 'local_id', prefix
+    return 'id', 'none'
+
+
+def _describe_bad_state(order):
+    """Safe, bounded description of a missing or unrecognized order state."""
+    if 'state' not in order:
+        return 'missing'
+    state = order.get('state')
+    if state is None:
+        return 'None'
+    if not isinstance(state, str):
+        return 'type:' + type(state).__name__
+    stripped = state.strip()
+    if not stripped:
+        return 'empty'
+    safe = ''.join(ch if (ch.isalnum() or ch in '-_.') else '?' for ch in stripped)
+    return safe[:24]
 
 
 def _booked_capital(owner, coin):
@@ -524,12 +621,18 @@ class Bot:
         self.machine = None
         self.recovery = None
         self._mismatch_alerted = set()
+        self._order_state_alerted = set()
+        self._orders_file_corrupt = False
+        self._exit_intents_corrupt = False
+        self._save_error = None
+        self._save_error_alerted = set()
         self.kill_switch = None
         self.failsafe = None
         self.panel = None
         self._seed_request = None  # panel-queued seed, applied at poll
         self._balance_unavailable = False  # transient read failure
         self._orders_path = os.path.join(state_dir, 'orders.json')
+        self._exit_intents_path = os.path.join(state_dir, 'exit_intents.json')
         if self.live:
             live_cfg = cfg.get('live', {})
             self.api = api or BithumbApi(env_file=live_cfg.get('env_file'))
@@ -545,50 +648,172 @@ class Bot:
             self.kill_switch = KillSwitch(ks_file)
             self.machine = OrderMachine(self.api, alert=self._alert,
                                         coin=coin,
-                                        balance_fn=self._balance_totals)
+                                        balance_fn=self._balance_totals,
+                                        pre_persist=self._persist_exit_intent)
             self._load_orders()
             self.recovery = Recovery(state_dir, coin=coin,
                                      fee=cfg['fee'])
             self._recovery_adopt()
+            self._check_order_records()
+            manual_reasons = self.recovery.manual_reasons()
+            if manual_reasons:
+                self.live_halted = True
+                if not self.live_halt_reason:
+                    self.live_halt_reason = 'manual:' + str(manual_reasons[0])
+                self._set_coin_status(COIN_STATE_MONITOR_RECOVERY)
 
     # -- live helpers --------------------------------------------------
-    def _load_orders(self):
-        if self.machine is None or not os.path.exists(self._orders_path):
+    def _handle_order_save_error(self, which, exc):
+        err_key = '%s:%s' % (which, type(exc).__name__)
+        self._save_error = err_key
+        self.live_halted = True
+        if not self.live_halt_reason:
+            self.live_halt_reason = 'order_save_failed'
+        self._set_coin_status(COIN_STATE_MONITOR_RECOVERY)
+        if self.recovery is not None:
+            try:
+                self.recovery.flag_manual('order_save_failed')
+            except Exception:
+                pass
+        if err_key not in self._save_error_alerted:
+            self._save_error_alerted.add(err_key)
+            self._alert('order_save_failed',
+                        '%s save failed (%s); entries halted'
+                        % (which, type(exc).__name__))
+
+    def _persist_exit_intent(self, order):
+        """Persist pre-submit exit intent before any exchange sell API call."""
+        if not isinstance(order, dict):
+            return False
+        if not (order.get('kind') in ('signal_exit', 'stop_exit')
+                or order.get('side') == 'ask'):
+            return True
+        if self._orders_file_corrupt and self._exit_intents_corrupt:
+            self._manual('exit_storage_frozen',
+                         'both orders.json and exit_intents.json frozen')
+            return False
+        return bool(self._save_orders())
+
+    def _register_checked_fee_order(self, order):
+        if not isinstance(order, dict):
             return
         try:
-            with open(self._orders_path, 'r', encoding='utf-8') as f:
-                saved = json.load(f)
-            self.machine = OrderMachine.restore(
-                self.api, self._alert, saved, coin=self.coin,
-                balance_fn=self._balance_totals)
-            for o in self.machine.orders.values():
-                if not isinstance(o, dict):
-                    continue
-                try:
-                    raw_funds = o.get('filled_funds')
-                    if isinstance(raw_funds, bool):
-                        continue
-                    if (o.get('state') in TERMINAL_STATES
-                            and float(raw_funds or 0.0) > 0
-                            and o.get('local_id')):
-                        self._checked_fee_orders.add(o['local_id'])
-                except Exception:
-                    continue
+            raw_funds = order.get('filled_funds')
+            if isinstance(raw_funds, bool):
+                return
+            state = order.get('state')
+            lid = order.get('local_id')
+            if (isinstance(state, str) and state in TERMINAL_STATES
+                    and float(raw_funds or 0.0) > 0
+                    and isinstance(lid, str) and lid):
+                self._checked_fee_orders.add(lid)
         except Exception:
             pass
+
+    def _load_exit_intents(self):
+        """Merge only complete, valid sidecar records into machine.orders.
+
+        Incomplete/invalid rows stay out of machine.orders (preserved in
+        sidecar_corrupt_records) and freeze exit_intents.json.
+        """
+        if self.machine is None or not os.path.exists(self._exit_intents_path):
+            return
+        try:
+            with open(self._exit_intents_path, 'r', encoding='utf-8') as f:
+                saved = json.load(f)
+        except Exception as exc:
+            self._exit_intents_corrupt = True
+            self.machine.add_corrupt_structure(
+                'exit_intents_load:' + type(exc).__name__)
+            return
+        if not isinstance(saved, dict) or not isinstance(saved.get('orders'), list):
+            self._exit_intents_corrupt = True
+            self.machine.add_corrupt_structure('exit_intents_invalid_shape')
+            return
+        for rec in saved['orders']:
+            if not _is_complete_sidecar_record(rec):
+                self._exit_intents_corrupt = True
+                self.machine.sidecar_corrupt_records.append(
+                    copy.deepcopy(rec) if isinstance(rec, (dict, list)) else rec)
+                continue
+            lid = rec['local_id']
+            existing = self.machine.get(lid)
+            if existing is None:
+                self.machine.orders[lid] = dict(rec)
+            elif (isinstance(existing, dict)
+                  and existing.get('state') in OPEN_STATES
+                  and rec.get('state') in TERMINAL_STATES):
+                self.machine.orders[lid] = dict(rec)
+            self._register_checked_fee_order(self.machine.get(lid))
+
+    def _save_exit_intents(self):
+        """Persist exit order records in a sidecar when orders.json is corrupt."""
+        if self.machine is None or self._exit_intents_corrupt:
+            return False
+        exit_orders = [
+            dict(o) for o in self.machine.orders.values()
+            if isinstance(o, dict)
+            and (o.get('kind') in ('signal_exit', 'stop_exit')
+                 or o.get('side') == 'ask')
+        ]
+        if not exit_orders:
+            return True
+        try:
+            _atomic_write_json(self._exit_intents_path, {'orders': exit_orders})
+            return True
+        except Exception as exc:
+            self._handle_order_save_error('exit_intents.json', exc)
+            return False
+
+    def _load_orders(self):
+        if self.machine is None:
+            return
+        if os.path.exists(self._orders_path):
+            try:
+                with open(self._orders_path, 'r', encoding='utf-8') as f:
+                    saved = json.load(f)
+            except Exception as exc:
+                # Keep the damaged orders.json intact for manual inspection.
+                self._orders_file_corrupt = True
+                self.machine.add_corrupt_structure(
+                    'orders_json_load:' + type(exc).__name__)
+                self._load_exit_intents()
+                return
+            try:
+                self.machine = OrderMachine.restore(
+                    self.api, self._alert, saved, coin=self.coin,
+                    balance_fn=self._balance_totals,
+                    pre_persist=self._persist_exit_intent)
+                if self.machine.corrupt_structure or self.machine.corrupt_structures:
+                    self._orders_file_corrupt = True
+                for o in self.machine.orders.values():
+                    self._register_checked_fee_order(o)
+            except Exception as exc:
+                self._orders_file_corrupt = True
+                if self.machine is not None:
+                    self.machine.add_corrupt_structure(
+                        'orders_restore:' + type(exc).__name__)
+        self._load_exit_intents()
 
     def _save_orders(self):
         if self.machine is None:
-            return
+            return True
+        if self._orders_file_corrupt:
+            return self._save_exit_intents()
         try:
-            tmp = self._orders_path + '.tmp'
-            with open(tmp, 'w', encoding='utf-8') as f:
-                json.dump(self.machine.state(), f, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self._orders_path)
-        except Exception:
-            pass
+            _atomic_write_json(self._orders_path, self.machine.state())
+        except Exception as exc:
+            self._handle_order_save_error('orders.json', exc)
+            return False
+        if (not self._exit_intents_corrupt
+                and os.path.exists(self._exit_intents_path)):
+            try:
+                os.remove(self._exit_intents_path)
+                _fsync_dir(self._exit_intents_path)
+            except OSError as exc:
+                self._handle_order_save_error('exit_intents.json', exc)
+                return False
+        return True
 
     def _set_coin_status(self, status):
         """Update per-coin operational status (ok / entry_blocked / monitor_recovery)."""
@@ -924,6 +1149,8 @@ class Bot:
                     if qty > 0:
                         next_notional = qty * price
                         next_risk = qty * dist
+        manual_reasons = (self.recovery.manual_reasons()
+                          if self.recovery is not None else [])
         return {
             'coin': self.coin,
             'live': self.live,
@@ -951,7 +1178,15 @@ class Bot:
             'paused': bool(self.kill_switch
                            and self.kill_switch.active()),
             'halted': bool(self.live_halted or self._fee_halted
-                           or self.coin_status != COIN_STATE_OK),
+                           or self.coin_status != COIN_STATE_OK
+                           or manual_reasons or self._save_error),
+            'halt_reason': self.live_halt_reason,
+            'fee_halted': bool(self._fee_halted),
+            'manual_reasons': manual_reasons,
+            'coin_status': self.coin_status,
+            'save_error': self._save_error,
+            'exits_blocked': bool(self._orders_file_corrupt
+                                  and self._exit_intents_corrupt),
         }
 
     def _panel_history(self):
@@ -1332,6 +1567,130 @@ class Bot:
         self.live_halt_reason = self.live_halt_reason or reason
         self._set_coin_status(COIN_STATE_MONITOR_RECOVERY)
 
+    def _has_anomalous_orders(self):
+        return bool(self.machine and self.machine.has_anomalous_orders())
+
+    def _collect_order_anomalies(self):
+        """Inspect OrderMachine records for missing/unknown states or corrupt rows."""
+        if self.machine is None:
+            return []
+        anomalies = []
+        structures = list(getattr(self.machine, 'corrupt_structures', []) or [])
+        if (self.machine.corrupt_structure
+                and self.machine.corrupt_structure not in structures):
+            structures.insert(0, self.machine.corrupt_structure)
+        for struct in structures:
+            s = str(struct)
+            src = ('exit_intents.json'
+                   if s.startswith('exit_intents') else 'orders.json')
+            anomalies.append({
+                'source': src,
+                'sig': 'structure:' + s,
+                'desc': '%s_invalid(%s)' % (src, s),
+            })
+        for key, order in self.machine.orders.items():
+            if not isinstance(order, dict):
+                key_prefix = _short_ident_prefix(key) if isinstance(key, str) else None
+                tname = type(order).__name__
+                anomalies.append({
+                    'source': 'orders.json',
+                    'sig': 'non_dict:%s:%s' % (key_prefix or '-', tname),
+                    'desc': ('local_id=%s type=%s' % (key_prefix, tname)
+                             if key_prefix else 'non_dict:' + tname),
+                })
+            elif not is_valid_order_record(order):
+                field, prefix = _order_short_ident(order, fallback_key=key)
+                state_desc = _describe_bad_state(order)
+                anomalies.append({
+                    'source': 'orders.json',
+                    'sig': '%s:%s:%s' % (field, prefix, state_desc),
+                    'desc': '%s=%s state=%s' % (field, prefix, state_desc),
+                })
+        for src_label, rows in (
+                ('orders.json', self.machine.corrupt_records),
+                ('exit_intents.json', getattr(self.machine,
+                                              'sidecar_corrupt_records', [])),
+        ):
+            for idx, rec in enumerate(rows):
+                if isinstance(rec, dict):
+                    field, prefix = _order_short_ident(rec)
+                    state_desc = _describe_bad_state(rec)
+                    if prefix == 'none':
+                        anomalies.append({
+                            'source': src_label,
+                            'sig': '%s:corrupt_dict#%d:%s' % (
+                                src_label, idx, state_desc),
+                            'desc': 'record#%d(no_id) state=%s' % (
+                                idx, state_desc),
+                        })
+                    else:
+                        anomalies.append({
+                            'source': src_label,
+                            'sig': '%s:%s:%s:%s' % (
+                                src_label, field, prefix, state_desc),
+                            'desc': '%s=%s state=%s' % (
+                                field, prefix, state_desc),
+                        })
+                else:
+                    tname = type(rec).__name__
+                    anomalies.append({
+                        'source': src_label,
+                        'sig': '%s:corrupt_non_dict#%d:%s' % (
+                            src_label, idx, tname),
+                        'desc': 'record#%d(non_dict:%s)' % (idx, tname),
+                    })
+        return anomalies
+
+    @staticmethod
+    def _format_order_anomaly_detail(items, all_anomalies, exits_blocked=False):
+        sources = []
+        for item in all_anomalies:
+            src = item.get('source') or 'orders.json'
+            if src not in sources:
+                sources.append(src)
+        prefix = ('+'.join(sources) if sources else 'orders.json') + ' unknown state: '
+        shown = [item['desc'] for item in items[:3]]
+        extra = len(all_anomalies) - len(shown)
+        summary = ', '.join(shown)
+        if extra > 0:
+            summary += ' (+%d more)' % extra
+        tail = ('; entries & new exits halted'
+                if exits_blocked else '; entries halted, exits continue')
+        return prefix + summary + tail
+
+    def _check_order_records(self):
+        """Halt new entries and alert once if any order record lacks a valid state.
+
+        Damaged records are never modified or deleted. Exits keep running
+        unless both orders.json and exit_intents.json are frozen.
+        """
+        if not self.live or self.machine is None:
+            return False
+        anomalies = self._collect_order_anomalies()
+        if not anomalies:
+            return False
+        self.live_halted = True
+        if not self.live_halt_reason:
+            self.live_halt_reason = 'order_state_unknown'
+        self._set_coin_status(COIN_STATE_MONITOR_RECOVERY)
+        had_prior_in_run = bool(self._order_state_alerted)
+        new_items = []
+        for item in anomalies:
+            sig = item['sig']
+            if sig not in self._order_state_alerted:
+                self._order_state_alerted.add(sig)
+                new_items.append(item)
+        added_manual = False
+        if self.recovery is not None:
+            added_manual = self.recovery.flag_manual('order_state_unknown')
+        if new_items and (added_manual or had_prior_in_run or self.recovery is None):
+            exits_blocked = bool(self._orders_file_corrupt
+                                 and self._exit_intents_corrupt)
+            self._alert('order_state_unknown',
+                        self._format_order_anomaly_detail(
+                            new_items, anomalies, exits_blocked=exits_blocked))
+        return True
+
     def _recovery_adopt(self):
         """Restart (9): re-create records for pending orders the order
         file does not hold. They are resolved by lookup only."""
@@ -1363,6 +1722,7 @@ class Bot:
         kind = ('entry' if reason == 'entry'
                 else ('stop_exit' if reason == 'stop' else 'signal_exit'))
         if kind == 'entry':
+            self._check_order_records()
             if not self.power:
                 self._alert('order_failed', 'entry blocked: power off')
                 return False, expected_cash, expected_qty
@@ -1415,7 +1775,10 @@ class Bot:
         order, err = self.machine.place(side, 'entry', qty_or_total,
                                         position_id=pos_id, local_id=local_id)
         if order is None:
-            self._manual('entry_duplicate', str(err))
+            if err == 'unknown_order_state':
+                self._check_order_records()
+            else:
+                self._manual('entry_duplicate', str(err))
             return False, expected_cash, expected_qty
         if order['state'] == 'FAILED':
             # Explicit rejection: no automatic rollback (decision 1).
@@ -1525,19 +1888,38 @@ class Bot:
         for order in orders:
             if not isinstance(order, dict):
                 continue
-            if poll and order.get('state') in OPEN_STATES:
+            cur_state = order.get('state')
+            if poll and isinstance(cur_state, str) and cur_state in OPEN_STATES:
                 self.machine.poll(order)
-            if order.get('local_id') and isinstance(order.get('state'), str):
+                cur_state = order.get('state')
+            lid = order.get('local_id')
+            if (isinstance(lid, str) and lid
+                    and isinstance(cur_state, str)
+                    and cur_state in VALID_STATES):
                 rec.book(order)
             self._settle_shared(order)
             self._verify_fee_rate()
+        invalid_exit_orders = [
+            o for o in orders
+            if o is not None and not is_valid_order_record(o)
+        ]
+        if invalid_exit_orders:
+            self._check_order_records()
+            return
         open_orders = [o for o in orders
                        if isinstance(o, dict) and o.get('state') in OPEN_STATES]
         if open_orders:
             for o in open_orders:
-                if o.get('lookup_errors', 0) >= LOOKUP_FAIL_LIMIT:
-                    self._manual('exit_lookup_limit',
-                                 str(o.get('local_id') or '')[:8])
+                last_err = str(o.get('last_error') or '')
+                short_lid = str(o.get('local_id') or '')[:8]
+                if last_err.startswith('ambiguous_exchange_candidates'):
+                    self._manual('exit_ambiguous_intent', short_lid)
+                elif (last_err == 'no_exchange_uuid_0_candidates'
+                      or (last_err == 'no_exchange_uuid'
+                          and o.get('pre_submit'))):
+                    self._manual('exit_unmatched_intent', short_lid)
+                elif o.get('lookup_errors', 0) >= LOOKUP_FAIL_LIMIT:
+                    self._manual('exit_lookup_limit', short_lid)
             return
         for o in orders:
             if isinstance(o, dict) and o.get('state') in ('FAILED', 'NOT_FOUND'):
@@ -1576,6 +1958,10 @@ class Bot:
                             + str(qty) + ' ' + self.coin + ' (manual)')
             return
         qty = floor_qty(qty)
+        if self._orders_file_corrupt and self._exit_intents_corrupt:
+            self._manual('exit_storage_frozen',
+                         'both orders.json and exit_intents.json frozen')
+            return
         local_id = uuid.uuid4().hex
         rec.add_exit_order(local_id, qty, ex['paper_price'])
         if self.shared is not None:
@@ -1589,8 +1975,14 @@ class Bot:
         order, err = self.machine.place('ask', ex['kind'], qty,
                                         position_id=ex['exit_id'],
                                         local_id=local_id)
+        if order is not None:
+            self._save_orders()
         if order is None:
-            self._manual('exit_duplicate_open', str(err))
+            if err == 'intent_persist_failed':
+                self._manual('exit_persist_failed',
+                             self._save_error or 'pre_submit_save_failed')
+            else:
+                self._manual('exit_duplicate_open', str(err))
             return
         if order['state'] == 'FAILED':
             rec.book(order)
@@ -1666,15 +2058,17 @@ class Bot:
         book real fills, and resolve ENTRY_PENDING and EXIT_PENDING."""
         if not self.live or self.recovery is None:
             return
+        self._check_order_records()
         for order in list(self.machine.orders.values()):
             if not isinstance(order, dict):
                 continue
             state = order.get('state')
-            if state in OPEN_STATES:
+            if isinstance(state, str) and state in OPEN_STATES:
                 self.machine.poll(order)
             lid = order.get('local_id')
-            if lid and self.recovery.has_order(lid):
-                if isinstance(order.get('state'), str):
+            if isinstance(lid, str) and lid and self.recovery.has_order(lid):
+                cur_state = order.get('state')
+                if isinstance(cur_state, str) and cur_state in VALID_STATES:
                     self.recovery.book(order)
                 self._verify_fee_rate()
             self._settle_shared(order)
@@ -1687,7 +2081,9 @@ class Bot:
                 if order_state == 'FILLED':
                     self.recovery.clear_entry()
                     if (self.live_halted and self.live_halt_reason
-                            in ('order_unknown', 'order_failed')):
+                            in ('order_unknown', 'order_failed')
+                            and not self.recovery.manual_reasons()
+                            and not self._has_anomalous_orders()):
                         ok, _ = self._reconcile_now(self.engine.cash,
                                                     self.engine.qty)
                         if ok:
@@ -1715,8 +2111,10 @@ class Bot:
         local_id = order.get('local_id')
         state = order.get('state')
         side = order.get('side')
-        if (not local_id or not isinstance(state, str) or not state
-                or state == 'UNKNOWN' or side not in ('bid', 'ask')):
+        if (not isinstance(local_id, str) or not local_id
+                or not isinstance(state, str) or not state
+                or state == 'UNKNOWN' or state not in VALID_STATES
+                or side not in ('bid', 'ask')):
             return
         filled_qty = _real_number(order.get('filled_qty'))
         if filled_qty is None or filled_qty < 0.0:
@@ -1779,6 +2177,7 @@ class Bot:
                             '적용 중 오류가 났어 (' + type(exc).__name__
                             + ')')
         if self.live:
+            self._check_order_records()
             try:
                 self._resolve_pending()  # 6, 7: every poll, before new minutes
             except Exception as exc:
@@ -1954,6 +2353,7 @@ def start_btc_live(bot, cfg, args, shared):
     non-fatal entry-blocked BTC bot so ETH can still run independently.
     """
     api = bot.api
+    bot._check_order_records()
     exposure = bot._inspect_position_exposure()
 
     # Gate (2): chance lookup / min_total, then realized fee rate.
@@ -2020,11 +2420,11 @@ def start_btc_live(bot, cfg, args, shared):
                 bot.engine.qty = float(ex_qty)
                 bot.engine.cash = 0.0
         bot.live_halted = True
-        bot.live_halt_reason = reason
+        bot.live_halt_reason = bot.live_halt_reason or reason
         bot._set_coin_status(
             COIN_STATE_MONITOR_RECOVERY if exposure['confirmed_holding']
             else COIN_STATE_ENTRY_BLOCKED)
-        return bot, reason
+        return bot, bot.live_halt_reason
     else:
         ok, reason, detail = bot.clean_start_check()
 
@@ -2066,11 +2466,11 @@ def start_btc_live(bot, cfg, args, shared):
             bot.engine.qty = float(ex_qty)
             bot.engine.cash = 0.0
         bot.live_halted = True
-        bot.live_halt_reason = reason
+        bot.live_halt_reason = bot.live_halt_reason or reason
         bot._set_coin_status(
             COIN_STATE_MONITOR_RECOVERY if exposure['confirmed_holding']
             else COIN_STATE_ENTRY_BLOCKED)
-        return bot, reason
+        return bot, bot.live_halt_reason
 
     data = shared.load()
     if data is not None:
@@ -2192,7 +2592,7 @@ def start_btc_live(bot, cfg, args, shared):
             shared.set_pool(bot.engine.krw_excess, 'BTC',
                             bot.engine.cash)
         bot._persist()
-    return bot, None
+    return bot, (bot.live_halt_reason if bot.live_halted else None)
 
 
 def start_eth_live(eth, btc, http_get=None, sleep=None):
@@ -2203,6 +2603,7 @@ def start_eth_live(eth, btc, http_get=None, sleep=None):
     for monitoring and exits.
     """
     cfg = eth.cfg
+    eth._check_order_records()
     exposure = eth._inspect_position_exposure()
 
     def _keep_monitoring_or_refuse(reason, alert_kind='live_fee_mismatch'):
@@ -2224,7 +2625,7 @@ def start_eth_live(eth, btc, http_get=None, sleep=None):
                         eth.engine.qty = float(ex_qty)
                         eth.engine.cash = 0.0
             eth.live_halted = True
-            eth.live_halt_reason = reason
+            eth.live_halt_reason = eth.live_halt_reason or reason
             eth._set_coin_status(COIN_STATE_MONITOR_RECOVERY)
             eth._alert(alert_kind, reason + '; entries blocked, exits continue')
             return True
@@ -2296,6 +2697,7 @@ def start_eth_live(eth, btc, http_get=None, sleep=None):
         only confirmed holdings. Returns a snapshot of the pool and the
         account; the caller compares two snapshots taken around the
         bootstrap, so any change in between refuses the allocation."""
+        btc._check_order_records()
         btc_exposure = btc._inspect_position_exposure()
         if btc_exposure['uncertain']:
             _refuse_eth('BTC state or accounts uncertain; not allocating')

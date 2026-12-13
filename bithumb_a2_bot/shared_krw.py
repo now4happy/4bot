@@ -68,6 +68,22 @@ class SharedKrw:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.path)
+        dir_path = os.path.dirname(os.path.abspath(self.path)) or '.'
+        if hasattr(os, 'open'):
+            try:
+                dir_fd = os.open(dir_path, getattr(os, 'O_RDONLY', 0))
+            except OSError:
+                if os.name != 'posix':
+                    return
+                raise
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                if os.name != 'posix':
+                    return
+                raise
+            finally:
+                os.close(dir_fd)
 
     def allocate(self, amount, pool_before, btc_cash):
         """Move `amount` from the untouched pool to ETH. Once only."""

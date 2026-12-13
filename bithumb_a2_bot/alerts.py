@@ -47,6 +47,8 @@ LABELS = {
     'stop_triggered': '손절 가격 도달',
     'order_failed': '주문 실패',
     'order_unknown': '주문 결과 확인 중',
+    'order_state_unknown': '주문 상태 확인 필요',
+    'order_save_failed': '주문 기록 저장 실패',
     'reconcile_mismatch': '잔고 불일치',
     'kill_switch': '일시정지 중',
     'failsafe_halt': '안전 중단',
@@ -70,6 +72,10 @@ CONSEQUENCES = {
     'stop_triggered': '손절 가격에 닿았어.',
     'order_failed': '주문이 나가지 않았어.',
     'order_unknown': '주문 결과를 확인 중이야. 확정되면 알려줄게.',
+    'order_state_unknown': '주문 기록 상태가 불분명해 신규 진입을 중단했어. '
+                           '수동 확인이 필요해.',
+    'order_save_failed': '주문 기록을 저장하지 못해 신규 진입을 중단했어. '
+                         '디스크 상태 확인이 필요해.',
     'reconcile_mismatch': '장부와 계좌 잔고가 달라 신규 진입을 중단했어. '
                           '확인이 필요해.',
     'kill_switch': '일시정지 중이라 신규 진입을 안 했어.',

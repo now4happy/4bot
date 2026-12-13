@@ -32,9 +32,11 @@ Order record:
      created_at, updated_at, attempts, last_error, position_id}
 """
 
+import copy
 import math
 import time
 import uuid
+from datetime import datetime, timezone
 
 try:
     import replay_log as RL
@@ -44,14 +46,39 @@ except ImportError:  # pragma: no cover
 OPEN_STATES = ('CREATED', 'SUBMITTED', 'PARTIAL', 'UNKNOWN')
 # NOT_FOUND: confirmed absent at the exchange (design 7.2) -- no fill.
 TERMINAL_STATES = ('FILLED', 'CANCELLED', 'FAILED', 'NOT_FOUND')
+VALID_STATES = OPEN_STATES + TERMINAL_STATES
 # Design 7.2: an explicit "order not found" answer must be seen this
 # many polls in a row, with the exchange balance unchanged, before the
 # order is treated as never having reached the exchange.
 ABSENT_CONFIRM_POLLS = 3
 
 
+def is_valid_order_record(order):
+    """True only for dict records with a known open or terminal state."""
+    if not isinstance(order, dict):
+        return False
+    state = order.get('state')
+    return isinstance(state, str) and state in VALID_STATES
+
+
 def _now_iso():
     return time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())
+
+
+def _parse_iso_ts(value):
+    """Parse an ISO timestamp string to UTC epoch seconds, else None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def _amount(value):
@@ -66,17 +93,33 @@ def _amount(value):
 class OrderMachine:
     """One open order per (kind, position_id); no automatic retries."""
 
-    def __init__(self, api, alert=None, coin='BTC', balance_fn=None):
+    def __init__(self, api, alert=None, coin='BTC', balance_fn=None,
+                 pre_persist=None):
         # api: object with place_order(coin, side, qty_or_total, ord_type)
         # and get_order(uuid) -> (ok, result). ETH (design 0.2) also needs
         # place_order_v2(...) and get_order_by_client_id(). alert:
         # callable(kind, detail) or None. balance_fn: () -> dict of
         # currency totals, or None when unavailable (design 7.2).
+        # pre_persist: optional callable(order) -> bool invoked before
+        # sending an exit order to the exchange.
         self.api = api
         self.alert = alert
         self.coin = coin
         self.balance_fn = balance_fn
+        self.pre_persist = pre_persist
         self.orders = {}  # local_id -> record dict
+        self.corrupt_records = []  # orders.json unkeyed/non-dict rows preserved
+        self.sidecar_corrupt_records = []  # frozen sidecar-only bad rows
+        self.corrupt_structure = None
+        self.corrupt_structures = []
+
+    def add_corrupt_structure(self, reason):
+        if not reason:
+            return
+        if not self.corrupt_structure:
+            self.corrupt_structure = reason
+        if reason not in self.corrupt_structures:
+            self.corrupt_structures.append(reason)
 
     @property
     def v2(self):
@@ -112,6 +155,42 @@ class OrderMachine:
                 pass
 
     # -- queries -------------------------------------------------------
+    def anomalous_orders(self):
+        """Records without a valid state (never silently dropped)."""
+        bad = []
+        structures = list(self.corrupt_structures)
+        if self.corrupt_structure and self.corrupt_structure not in structures:
+            structures.insert(0, self.corrupt_structure)
+        for struct in structures:
+            bad.append({'state': None, 'corrupt': True,
+                        'reason': struct})
+        for key, order in self.orders.items():
+            if not is_valid_order_record(order):
+                if isinstance(order, dict):
+                    bad.append(order)
+                else:
+                    bad.append({
+                        'local_id': key if isinstance(key, str) else None,
+                        'state': None, 'corrupt': True,
+                        'raw_type': type(order).__name__,
+                    })
+        for rec in self.corrupt_records:
+            if isinstance(rec, dict):
+                bad.append(rec)
+            else:
+                bad.append({'state': None, 'corrupt': True,
+                            'raw_type': type(rec).__name__})
+        for rec in self.sidecar_corrupt_records:
+            if isinstance(rec, dict):
+                bad.append(rec)
+            else:
+                bad.append({'state': None, 'corrupt': True,
+                            'raw_type': type(rec).__name__})
+        return bad
+
+    def has_anomalous_orders(self):
+        return bool(self.anomalous_orders())
+
     def open_orders(self, kind=None, position_id=None):
         out = []
         for order in self.orders.values():
@@ -125,6 +204,10 @@ class OrderMachine:
             if position_id is not None and order.get('position_id') != position_id:
                 continue
             out.append(order)
+        # Fail closed on entry/general queries when any record lacks a valid
+        # state, while leaving exit queries (signal_exit/stop_exit) unblocked.
+        if kind is None or kind == 'entry':
+            out.extend(self.anomalous_orders())
         return out
 
     def has_open(self, kind=None, position_id=None):
@@ -134,7 +217,8 @@ class OrderMachine:
         return self.orders.get(local_id)
 
     # -- placing -------------------------------------------------------
-    def place(self, side, kind, qty_or_total, position_id=None, local_id=None):
+    def place(self, side, kind, qty_or_total, position_id=None, local_id=None,
+              pre_persist=None):
         """Place one market order. Returns (order or None, reason or None).
 
         kind: 'entry' | 'signal_exit' | 'stop_exit'. Entry is a market
@@ -145,6 +229,8 @@ class OrderMachine:
         (may have filled, never reordered); an HTTP error response
         becomes FAILED (attempted once, never retried).
         """
+        if (kind == 'entry' or side == 'bid') and self.has_anomalous_orders():
+            return None, 'unknown_order_state'
         if self.has_open(kind=kind, position_id=position_id):
             return None, 'duplicate_open_order'
         order = {
@@ -155,8 +241,20 @@ class OrderMachine:
             'created_at': _now_iso(), 'updated_at': _now_iso(),
             'attempts': 1, 'last_error': None, 'position_id': position_id,
             'absent_polls': 0, 'absent_balance': None, 'lookup_errors': 0,
+            'coin': self.coin,
         }
+        persist_cb = pre_persist if pre_persist is not None else self.pre_persist
         self.orders[order['local_id']] = order
+        if persist_cb is not None and (
+                kind in ('signal_exit', 'stop_exit') or side == 'ask'):
+            order['pre_submit'] = True
+            try:
+                persisted = bool(persist_cb(order))
+            except Exception:
+                persisted = False
+            if not persisted:
+                self.orders.pop(order['local_id'], None)
+                return None, 'intent_persist_failed'
         ord_type = 'price' if (side == 'bid' and kind == 'entry') else 'market'
         try:
             if self.v2:
@@ -229,12 +327,17 @@ class OrderMachine:
         Terminal orders are returned unchanged. A lookup failure leaves
         the order UNKNOWN (no reorder, resolution via reconciliation).
         """
-        if order['state'] in TERMINAL_STATES:
+        if not isinstance(order, dict):
+            return order
+        state = order.get('state')
+        if not isinstance(state, str) or state not in OPEN_STATES:
             return order
         if self.v2:
             return self._poll_v2(order)
         exchange_uuid = order.get('exchange_uuid')
         if not exchange_uuid:
+            if callable(getattr(self.api, 'get_orders', None)):
+                return self._poll_v1_by_intent(order)
             order['lookup_errors'] = order.get('lookup_errors', 0) + 1
             order['state'] = 'UNKNOWN'
             order['last_error'] = 'no_exchange_uuid'
@@ -258,6 +361,113 @@ class OrderMachine:
             return order
         order['lookup_errors'] = 0
         self._apply_status(order, result)
+        return order
+
+    def _match_intent_candidates(self, order, rows):
+        """Find exchange orders matching an intent record lacking exchange_uuid."""
+        known_uuids = {
+            o.get('exchange_uuid') for o in self.orders.values()
+            if isinstance(o, dict)
+            and o.get('local_id') != order.get('local_id')
+            and isinstance(o.get('exchange_uuid'), str)
+            and o.get('exchange_uuid')
+        }
+        intent_ts = _parse_iso_ts(order.get('created_at'))
+        req = _amount(order.get('qty_or_total'))
+        coin = order.get('coin') or self.coin
+        market = 'KRW-' + str(coin)
+        local_id = order.get('local_id')
+        matches = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            uid = row.get('uuid') or row.get('order_id')
+            if not uid or uid in known_uuids:
+                continue
+            cid = row.get('client_order_id')
+            if cid:
+                if cid == local_id:
+                    matches.append(row)
+                continue
+            if row.get('market') and row.get('market') != market:
+                continue
+            if (row.get('side') and order.get('side')
+                    and row.get('side') != order.get('side')):
+                continue
+            row_ts = _parse_iso_ts(row.get('created_at'))
+            if intent_ts is not None and row_ts is not None:
+                if row_ts < intent_ts - 60.0 or row_ts > intent_ts + 300.0:
+                    continue
+            if req is not None and req > 0:
+                if (order.get('side') == 'ask'
+                        or order.get('kind') in ('signal_exit', 'stop_exit')):
+                    row_vol = _amount(row.get('volume'))
+                    if row_vol is None:
+                        ev = _amount(row.get('executed_volume'))
+                        rv = _amount(row.get('remaining_volume'))
+                        if ev is not None and rv is not None:
+                            row_vol = ev + rv
+                        elif ev is not None:
+                            row_vol = ev
+                    if row_vol is not None:
+                        tol = max(1e-8, req * 1e-4)
+                        if abs(row_vol - req) > tol:
+                            continue
+                elif order.get('side') == 'bid':
+                    row_price = (_amount(row.get('price'))
+                                 or _amount(row.get('executed_funds')))
+                    if row_price is not None:
+                        tol = max(1.0, req * 1e-3)
+                        if abs(row_price - req) > tol:
+                            continue
+            matches.append(row)
+        return matches
+
+    def _poll_v1_by_intent(self, order):
+        """Resolve a v1 order lacking exchange_uuid via exchange order list."""
+        coin = order.get('coin') or self.coin
+        try:
+            ok, result = self.api.get_orders('KRW-' + str(coin))
+        except Exception as exc:
+            order['lookup_errors'] = order.get('lookup_errors', 0) + 1
+            order['state'] = 'UNKNOWN'
+            order['last_error'] = 'intent_lookup_error:' + str(exc)[:200]
+            order['updated_at'] = _now_iso()
+            self._alert('order_unknown', 'order list lookup failed')
+            return order
+        if not ok or not isinstance(result, list):
+            order['lookup_errors'] = order.get('lookup_errors', 0) + 1
+            order['state'] = 'UNKNOWN'
+            order['last_error'] = 'intent_lookup_failed'
+            order['updated_at'] = _now_iso()
+            self._alert('order_unknown', 'order list lookup failed')
+            return order
+        matches = self._match_intent_candidates(order, result)
+        if len(matches) == 1:
+            row = matches[0]
+            uid = row.get('uuid') or row.get('order_id')
+            order['exchange_uuid'] = uid
+            order['lookup_errors'] = 0
+            if uid and callable(getattr(self.api, 'get_order', None)):
+                try:
+                    ok2, detail = self.api.get_order(uid)
+                    if ok2 and isinstance(detail, dict):
+                        row = detail
+                except Exception:
+                    pass
+            self._apply_status(order, row)
+            return order
+        order['lookup_errors'] = order.get('lookup_errors', 0) + 1
+        order['state'] = 'UNKNOWN'
+        order['updated_at'] = _now_iso()
+        if not matches:
+            order['last_error'] = 'no_exchange_uuid_0_candidates'
+            self._alert('order_unknown', 'exit intent unmatched (0 candidates)')
+        else:
+            order['last_error'] = ('ambiguous_exchange_candidates_%d'
+                                   % len(matches))
+            self._alert('order_unknown',
+                        'exit intent ambiguous (%d candidates)' % len(matches))
         return order
 
     # -- v2 (ETH) lookup and absence confirmation (design 7.1, 7.2) ----
@@ -449,13 +659,36 @@ class OrderMachine:
 
     # -- persistence ---------------------------------------------------
     def state(self):
-        return {'orders': [dict(o) for o in self.orders.values()]}
+        orders = [dict(o) if isinstance(o, dict) else copy.deepcopy(o)
+                  for o in self.orders.values()]
+        orders.extend(copy.deepcopy(r) for r in self.corrupt_records)
+        return {'orders': orders}
 
     @classmethod
-    def restore(cls, api, alert, saved, coin='BTC', balance_fn=None):
-        obj = cls(api, alert, coin=coin, balance_fn=balance_fn)
-        if isinstance(saved, dict):
-            for order in saved.get('orders', []):
-                if isinstance(order, dict) and order.get('local_id'):
-                    obj.orders[order['local_id']] = dict(order)
+    def restore(cls, api, alert, saved, coin='BTC', balance_fn=None,
+                pre_persist=None):
+        obj = cls(api, alert, coin=coin, balance_fn=balance_fn,
+                  pre_persist=pre_persist)
+        if saved is None:
+            return obj
+        if not isinstance(saved, dict):
+            obj.add_corrupt_structure('saved_not_' + type(saved).__name__)
+            return obj
+        if 'orders' not in saved:
+            if saved:
+                obj.add_corrupt_structure('orders_key_missing')
+            return obj
+        raw_orders = saved.get('orders')
+        if not isinstance(raw_orders, list):
+            obj.add_corrupt_structure('orders_not_' + type(raw_orders).__name__)
+            return obj
+        for order in raw_orders:
+            if isinstance(order, dict):
+                lid = order.get('local_id')
+                if isinstance(lid, str) and lid:
+                    obj.orders[lid] = dict(order)
+                else:
+                    obj.corrupt_records.append(copy.deepcopy(order))
+            else:
+                obj.corrupt_records.append(copy.deepcopy(order))
         return obj

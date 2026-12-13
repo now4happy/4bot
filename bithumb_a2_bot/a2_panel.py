@@ -129,6 +129,31 @@ def _status_word(snap):
     return '가동 중'
 
 
+def _halt_tags(snap):
+    """Short human-readable halt reasons for operator visibility."""
+    if not snap.get('halted'):
+        return []
+    tags = []
+    reason = str(snap.get('halt_reason') or '')
+    manual = snap.get('manual_reasons') or []
+    if snap.get('fee_halted') or reason.startswith('fee_rate_mismatch'):
+        tags.append('수수료 불일치')
+    if (reason == 'order_state_unknown'
+            or 'order_state_unknown' in manual):
+        tags.append('주문 상태 수동 확인 필요')
+    elif manual:
+        tags.append('수동 확인 필요')
+    if (snap.get('save_error') or reason == 'order_save_failed'
+            or 'order_save_failed' in manual):
+        tags.append('주문 저장 실패')
+    if (snap.get('exits_blocked') or reason == 'exit_storage_frozen'
+            or 'exit_storage_frozen' in manual):
+        tags.append('청산 보류(저장 파일 손상)')
+    if 'reconcile_mismatch' in reason or 'ledger_mismatch' in reason:
+        tags.append('잔고 불일치')
+    return tags
+
+
 def _dist_text(level, price):
     """' (지금보다 +5,287,581원, +8.4%)' — how far the level is from
     the current price, signed (positive = level above price)."""
@@ -172,6 +197,9 @@ def _coin_block(snap):
     status = _status_word(snap)
     if status != '가동 중':
         head += ' · ' + status
+        tags = _halt_tags(snap)
+        if tags:
+            head += ' (' + ', '.join(tags) + ')'
     lines = [head]
     if pos:
         lines.append('  진입 %s · 손절 %s · %s %s'
@@ -232,6 +260,11 @@ def build_coin_view(snap, others=()):
     if pos:
         seed_line += ' · 평가 %s' % fmt_won(snap.get('equity'))
     lines.append(seed_line)
+    tags = _halt_tags(snap)
+    if snap.get('halted') and tags:
+        tail = (' (신규 청산도 저장 복구 전까지 중단)'
+                if snap.get('exits_blocked') else ' (청산은 계속 실행)')
+        lines.append('진입 중단 사유: ' + ', '.join(tags) + tail)
     if snap.get('seed_pending'):
         lines.append('시드 변경 적용 대기 중이야.')
     prefix = coin.lower() + ':'

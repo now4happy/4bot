@@ -380,6 +380,20 @@ class BithumbApi:
         except Exception as exc:
             return False, _safe_text(exc)
 
+    def get_orders(self, market='KRW-BTC', states=('wait', 'watch', 'done', 'cancel'),
+                   limit=50):
+        """List recent open/closed orders for a market via GET /v1/orders."""
+        try:
+            params = {'market': market, 'limit': str(int(limit))}
+            if states:
+                params['states[]'] = list(states)
+            query = '?' + urlencode(params, doseq=True)
+            status, parsed = self._call('GET', '/v1/orders' + query,
+                                        query_params=params)
+            return status in (200, 201), parsed
+        except Exception as exc:
+            return False, _safe_text(exc)
+
     def get_order_chance(self, market='KRW-BTC'):
         """Fee/min-order gate (NOT in b_core; documented API shape).
 

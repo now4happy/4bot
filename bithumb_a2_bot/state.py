@@ -33,6 +33,7 @@ class StateStore:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.state_path)
+        _fsync_dir(self.state_path)
 
     def load(self):
         with open(self.state_path, 'r', encoding='utf-8') as f:
@@ -70,3 +71,24 @@ def _jsonable(row):
         else:
             out[k] = v
     return out
+
+
+def _fsync_dir(path):
+    """Best-effort parent directory fsync for atomic os.replace durability."""
+    dir_path = os.path.dirname(os.path.abspath(path)) or '.'
+    if not hasattr(os, 'open'):
+        return
+    try:
+        dir_fd = os.open(dir_path, getattr(os, 'O_RDONLY', 0))
+    except OSError:
+        if os.name != 'posix':
+            return
+        raise
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        if os.name != 'posix':
+            return
+        raise
+    finally:
+        os.close(dir_fd)
