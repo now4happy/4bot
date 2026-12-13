@@ -303,9 +303,9 @@ class T(unittest.TestCase):
         st = self.items_of(disk, "stock")
         soxl = st["SOXL"]["segments"]
         self.assertEqual([g["broker"] for g in soxl], ["한투", "메리츠", "토스"])
-        self.assertEqual(sum(g["val"] for g in soxl), STOCK[4])                    # = B95
+        self.assertEqual(sum(g["val"] for g in soxl), STOCK[4])                    # = B96
         self.assertEqual([g["broker"] for g in st["TQQQ"]["segments"]], ["한투", "메리츠"])
-        self.assertEqual(sum(g["val"] for g in st["TQQQ"]["segments"]), STOCK[5])  # = B96
+        self.assertEqual(sum(g["val"] for g in st["TQQQ"]["segments"]), STOCK[5])  # = B97
         for name in ("미국", "한국관련주", "중국관련주", "일본관련주"):
             self.assertEqual(st[name]["segments"], [{"broker": "키움", "val": STOCK[STOCK_NAMES.index(name)]}])
         self.assertEqual(st["토스 해외주식"]["segments"], [{"broker": "토스", "val": 140}])
@@ -313,7 +313,7 @@ class T(unittest.TestCase):
         self.assertEqual({n: i["pct"] for n, i in st.items()}["한국관련주"], round(2000 * 100 / 4030, 1))   # % 는 B열 기준 그대로
         self.assertFalse([i for i in self.items_of(disk, "mix").values() if "segments" in i])
         self.assertEqual(AB.SEG_RANGES, ("'입력정리'!E27:E30", "'입력정리'!E34:E35", "'입력정리'!E37:E38"))
-        self.assertEqual(AB.READ_RANGES[:4], ("'입력정리'!A14:Z14", "'입력정리'!A103:B109", "'입력정리'!A91:B99", "'입력정리'!E27:E30"))
+        self.assertEqual(AB.READ_RANGES[:4], ("'입력정리'!A14:Z14", "'입력정리'!A104:B110", "'입력정리'!A92:B100", "'입력정리'!E27:E30"))
 
     def test_segments_zero_dropped_and_bad_cell(self):
         seg = ([[150], [380], [0], [100]], [[""], [140]], [[200], [20]])          # 메리츠 P·토스 스나이퍼 0/빈칸
@@ -332,7 +332,7 @@ class T(unittest.TestCase):
 
     def test_versions_vnext(self):
         rec, _ = self.run_update(Http(sheet(MIX, STOCK)))
-        self.assertEqual(rec["version"], "v1.4.4")
+        self.assertEqual(rec["version"], "vNEXT")
 
 
 if __name__ == "__main__":
