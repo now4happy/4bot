@@ -3,7 +3,7 @@
 > ⚠️ 이 파일은 업데이트 비서가 자동으로 씁니다. **손으로 고치지 마세요** (고쳐도 다음 기록 때 덮어씀).
 > 규칙·설명은 START.md · docs/handoff/ · 작업 기록은 docs/log/ 에 새 파일로.
 
-- 갱신: 2026-12-14 10:55 (KST) · 계기: 업데이트 적용 (staging: 사무실 vNEXT: 현금 알람 하루 5번 점검·텔레그램 끄기 버튼)
+- 갱신: 2026-12-14 10:59 (KST) · 계기: 업데이트 적용 (staging: 사무실 vNEXT: 현금 알람 점검 09:10~14:30 하루 5번)
 
 ## 봇별 현재 상태
 
@@ -13,7 +13,7 @@
 | 2번 토스 스나이퍼 | `toss_sniper` | 🟢 실행 중 (12-10 13:02 KST부터) | v1.3.1 | 2026-12-09 15:48 | 판79: 암살자 모의 결산 발송 막음 (orig_sniper/assassin_plugin.py, CHANGE |
 | 3번 토스 적립 | `toss_dca` | ⚪ 꺼짐 | - | - | - |
 | 4번 빗썸 적립 | `bithumb_bot` | ⚪ 꺼짐 | v4.4.2 | 2026-11-26 15:26 | 판 54 (빗썸 v4.4.2): 자산 상황판을 📡 [빗썸 레이더] 형식으로 바꿈 |
-| 5번 사무실 비서 | `bot-office` | ⚪ 꺼짐 | v2.2.9 | 2026-12-14 10:55 | 사무실 vNEXT: 현금 알람 하루 5번 점검·텔레그램 끄기 버튼 |
+| 5번 사무실 비서 | `bot-office` | ⚪ 꺼짐 | v2.3.0 | 2026-12-14 10:59 | 사무실 vNEXT: 현금 알람 점검 09:10~14:30 하루 5번 |
 | 10번 빗썸 A2 켈트너 | `bithumb_a2_bot` | 🟢 실행 중 (12-13 14:58 KST부터) | v1.1.5 | 2026-12-13 14:58 | a2: state 없는 주문 기록 시 진입 차단·청산 의도 선저장·손상 기록 격리 (vNEXT) |
 | 메리츠 SOXL 하이브리드모드 | `meritz_laoer` | 🟢 실행 중 (12-10 13:02 KST부터) | v1.6.6 | 2026-12-09 15:48 | 판79: 암살자 모의 결산 발송 막음 (orig_sniper/assassin_plugin.py, CHANGE |
 | 메리츠 적립(구) | `meritz_dca` | ⚪ 꺼짐 | - | - | - |
@@ -21,15 +21,16 @@
 
 ## 사무실 상시 서비스
 
-- 7번 비서(브리핑·PC감시) `bot-office-secretary`: 🟢 실행 중 (12-14 10:55 KST부터)
+- 7번 비서(브리핑·PC감시) `bot-office-secretary`: 🟢 실행 중 (12-14 10:59 KST부터)
 - 5번 팬딩 가격표 `bot-office-fanding`: 🟢 실행 중 (12-13 09:10 KST부터)
 - 사무실 터널 `bot-office-tunnel`: ⚪ 꺼짐
 - 6번 업데이트 비서 `bot-updater`: 🟢 실행 중 (12-14 10:40 KST부터)
 - 실패 상태로 남은 서비스·타이머: 없음
-- 디스크 사용: 71% (남은 6.0GB)
+- 디스크 사용: 71% (남은 6.1GB)
 
 ## 최근 적용 10건
 
+- 2026-12-14 10:59 · 5번 사무실 비서 v2.3.0 · office_briefing.py, office_secretary.py, test_cash_alarm.py · 사무실 vNEXT: 현금 알람 점검 09:10~14:30 하루 5번
 - 2026-12-14 10:55 · 5번 사무실 비서 v2.2.9 · office_briefing.py, office_secretary.py, test_cash_alarm.py · 사무실 vNEXT: 현금 알람 하루 5번 점검·텔레그램 끄기 버튼
 - 2026-12-14 10:40 · 5번 사무실 비서 v2.2.8 · bot_updater.py, collect_inventory.py, office_briefing.py, te · 브리핑 부족 2차 보완: 3099 실제 거절 근거, need_table 함께 배포
 - 2026-12-14 10:40 · 5번 SGOV v1.4.9 · main.py, meritz_api.py, sgov_service.py, t_core.py · 브리핑 부족 2차 보완: 3099 실제 거절 근거, need_table 함께 배포
@@ -39,7 +40,6 @@
 - 2026-12-13 14:58 · 5번 사무실 비서 v2.2.5 · office_secretary.py, test_sgov_holiday_chart.py · a2: state 없는 주문 기록 시 진입 차단·청산 의도 선저장·손상 기록 격리 (vNEXT)
 - 2026-12-13 14:58 · 10번 빗썸 A2 켈트너 v1.1.5 · a2_panel.py, alerts.py, bithumb_api.py, bot.py, live_recover · a2: state 없는 주문 기록 시 진입 차단·청산 의도 선저장·손상 기록 격리 (vNEXT)
 - 2026-12-13 12:38 · 10번 빗썸 A2 켈트너 v1.1.4 · bot.py, order_machine.py · a2: 옛 주문 기록에서 복구 단계가 죽지 않게 방어 (수수료 게이트 판정 가림 수정)
-- 2026-12-13 09:10 · 5번 사무실 비서 v2.2.4 · fanding_trade.py, fanding_vr6.py, test_vr6_rfx_tsla.py · 팬딩 VR6 자동환전 계산에 TSLA 전략 현금 포함 (vNEXT)
 
 ## 대기 중인 업로드 (아직 승인 안 됨)
 
