@@ -1,4 +1,5 @@
 # briefing/run.py — 진입점: python3 -m briefing.run [need|all|need-watch] [--force] [--dry]
+# 브리핑 vNEXT (2026-12-14): need-watch 시간별 재체크 — 부족이면 매시간, 완충 1회 후 그날 종료, 15:10 마지막.
 # 한 번 실행이 briefing_latest.json 을 만든다 (설계 6절). 보내는 건 필요 달러(need·streak 알림)뿐이다.
 # 포트폴리오 전환 브리핑은 2026-11-26에 삭제됐다 (풀이님 결정: 메시지 중단 + 코드 삭제).
 # 텔레그램 방: 필요 달러 = paths.telegram_need_cfg (새 봇·새 전용 방). 9번 설정(paths.telegram_cfg)은
@@ -38,6 +39,9 @@ def parse_args(argv):
     ap.add_argument("--now", help="시험용 현재 시각(ISO, UTC 기준)")
     return ap.parse_args(argv)
 
+
+WATCH_START = (9, 0)      # need-watch 감시 시작 (KST, 첫 체크 09:10)
+WATCH_LAST = (15, 10)     # need-watch 마지막 체크 15:10 KST (풀이님 결정 2026-12-14). 이후 실행은 무발송
 
 FANDING_PREFIX = "[FANDING_NEED]"      # office_briefing._fanding_state 가 stderr 에 남기는 원인 줄 머리말
 
@@ -175,11 +179,17 @@ def main(argv=None, deps=None):
     watch = args.stage == "need-watch"
     if watch:
         kst = now.astimezone(KST)
-        # Persistent 타이머의 주말·이른 아침 보충 실행은 제외한다.
+        # 시간별 재체크 (풀이님 결정 2026-12-14): 평일 09:10~15:10 KST 매시간. 15:10 이 마지막 체크다.
+        # Persistent 타이머의 주말·이른 아침·15:10 이후 보충 실행은 아무것도 보내지 않는다.
         # 첫 체크 09:10은 09:00 자동환전 반영용.
-        if kst.weekday() >= 5 or not (9, 0) <= (kst.hour, kst.minute) <= (15, 0):
+        if kst.weekday() >= 5 or not WATCH_START <= (kst.hour, kst.minute) <= WATCH_LAST:
+            print("need-watch: 감시 시간 밖 (평일 09:00~15:10 KST) — 보내지 않음")
             return 0
         late = False  # 오후 정시 감시는 지연 전송이 아니다
+        if st.is_sent(today, "need-clear"):
+            # 오늘 '완충'을 이미 보냈다 → 그날은 다시 계산·발송하지 않는다.
+            print("need-watch: 오늘 완충 전송됨 — 오늘은 더 보내지 않음")
+            return 0
 
     if not dry and not send_need:
         print("need: 발송 꺼짐 (send.need=false) — 보내지 않음")
@@ -198,11 +208,10 @@ def main(argv=None, deps=None):
                 res_json["fanding_causes"] = res["fanding_causes"]
             out["need"] = res_json
             if watch and render.need_all_clear(res):
-                delivery = (deliver("need-clear", render.ALL_CLEAR)
-                            if st.is_sent(today, "need-short") and not st.is_sent(today, "need-clear")
-                            else "skipped")
-                if delivery == "sent":
-                    st.unmark_sent(today, "need-short")
+                # 전부 확인됐고 전부 충분 → '오늘 계좌 완충' 1회. need-clear 마커로 그날 이후 실행을 막는다.
+                # 확인 불가 줄·stale·재발행 실패는 need_all_clear 가 False 라 여기 오지 않는다 (기존 규칙).
+                delivery = deliver("need-clear", render.need_message(res, today, run_id, late,
+                                                                    time_label=kst.strftime("%H:%M")))
             else:
                 time_label = kst.strftime("%H:%M") if watch else render.NEED_TIME_LABEL
                 if res["status"] == "failed":
@@ -211,8 +220,7 @@ def main(argv=None, deps=None):
                     text = render.need_message(res, today, run_id, late, time_label=time_label)
                 delivery = deliver("need", text)
                 if watch and delivery == "sent" and render.has_shortage(res):
-                    st.mark_sent(today, "need-short")
-                    st.unmark_sent(today, "need-clear")
+                    st.mark_sent(today, "need-short")      # 기록용. 부족이면 매시간 다시 보낸다.
                 if not watch and not dry:
                     _update_streak(st, today, res, deliver, run_id)
             out["telegram"]["need"] = delivery

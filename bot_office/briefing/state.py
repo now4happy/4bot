@@ -1,4 +1,5 @@
 # briefing/state.py — 상태·sent 마커·latest.json 원자적 저장 (포트폴리오 스냅샷은 2026-11-26에 삭제됨)
+# 브리핑 vNEXT (2026-12-14): need-watch 시간별 재체크와 함께 배포.
 import json
 import os
 import re
