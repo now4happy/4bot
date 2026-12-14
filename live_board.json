@@ -1,7 +1,7 @@
 {
   "ok": true,
-  "as_of_kst": "2026-12-14 10:16:00",
-  "as_of_et": "2026-12-13 20:16:00",
+  "as_of_kst": "2026-12-14 10:17:00",
+  "as_of_et": "2026-12-13 20:17:00",
   "market_open": true,
   "source": "toss",
   "prices": {
@@ -21,65 +21,65 @@
     "35": 785.76,
     "37": 95,
     "38": 95,
-    "41": 15380.44
+    "41": 15376.61
   },
   "totals": {
-    "api_sum": 51007.64,
-    "cash": 24858.48,
-    "total_assets": 70089.69
+    "api_sum": 51003.83,
+    "cash": 24858.5,
+    "total_assets": 70085.87
   },
   "market_open_us": false,
   "market_open_kr": true,
   "krx_count": 32,
   "e41_source": "krx",
   "base": {
-    "api_ex41": 35627.202557,
-    "cash": 24858.480257,
+    "api_ex41": 35627.218428,
+    "cash": 24858.496128,
     "manual": 19082.041,
-    "krx_total": 15380.4423
+    "krx_total": 15376.611
   },
   "krx": {
-    "as_of_kst": "2026-12-14 10:16:00",
+    "as_of_kst": "2026-12-14 10:17:00",
     "stocks": [
       {
         "code": "411060",
         "name": "ACE KRX금현물",
         "qty": 233,
         "avg_price": 29535,
-        "price": 22130,
-        "value_manw": 515.63
+        "price": 22120,
+        "value_manw": 515.4
       },
       {
         "code": "066570",
         "name": "LG전자",
         "qty": 31,
         "avg_price": 166722,
-        "price": 151700,
-        "value_manw": 470.27
+        "price": 151400,
+        "value_manw": 469.34
       },
       {
         "code": "035420",
         "name": "NAVER",
         "qty": 14,
         "avg_price": 194121,
-        "price": 160500,
-        "value_manw": 224.7
+        "price": 160300,
+        "value_manw": 224.42
       },
       {
         "code": "178920",
         "name": "PI첨단소재",
         "qty": 281,
         "avg_price": 18940,
-        "price": 14430,
-        "value_manw": 405.48
+        "price": 14420,
+        "value_manw": 405.2
       },
       {
         "code": "449450",
         "name": "PLUS K방산",
         "qty": 136,
         "avg_price": 43823,
-        "price": 34890,
-        "value_manw": 474.5
+        "price": 34865,
+        "value_manw": 474.16
       },
       {
         "code": "005490",
@@ -94,8 +94,8 @@
         "name": "RISE 200",
         "qty": 57,
         "avg_price": 96933,
-        "price": 80710,
-        "value_manw": 460.05
+        "price": 80715,
+        "value_manw": 460.08
       },
       {
         "code": "475350",
@@ -118,16 +118,16 @@
         "name": "SOL 조선TOP3플러스레버리지",
         "qty": 1370,
         "avg_price": 8089,
-        "price": 3585,
-        "value_manw": 491.14
+        "price": 3595,
+        "value_manw": 492.51
       },
       {
         "code": "462010",
         "name": "TIGER 2차전지소재Fn",
         "qty": 1372,
         "avg_price": 5023,
-        "price": 4460,
-        "value_manw": 611.91
+        "price": 4465,
+        "value_manw": 612.6
       },
       {
         "code": "360750",
@@ -142,24 +142,24 @@
         "name": "TIGER 차이나전기차SOLACTIVE",
         "qty": 679,
         "avg_price": 10554,
-        "price": 7665,
-        "value_manw": 520.45
+        "price": 7655,
+        "value_manw": 519.77
       },
       {
         "code": "371160",
         "name": "TIGER 차이나항셍테크",
         "qty": 1691,
         "avg_price": 6998,
-        "price": 5200,
-        "value_manw": 879.32
+        "price": 5205,
+        "value_manw": 880.17
       },
       {
         "code": "0148J0",
         "name": "TIGER 코리아휴머노이드로봇산업",
         "qty": 398,
         "avg_price": 8561,
-        "price": 10080,
-        "value_manw": 401.18
+        "price": 10090,
+        "value_manw": 401.58
       },
       {
         "code": "0015G0",
@@ -174,8 +174,8 @@
         "name": "레이크머티리얼즈",
         "qty": 463,
         "avg_price": 13104,
-        "price": 12750,
-        "value_manw": 590.33
+        "price": 12740,
+        "value_manw": 589.86
       },
       {
         "code": "005930",
@@ -206,56 +206,56 @@
         "name": "에코프로비엠",
         "qty": 67,
         "avg_price": 124968,
-        "price": 99700,
-        "value_manw": 667.99
+        "price": 99600,
+        "value_manw": 667.32
       },
       {
         "code": "394280",
         "name": "오픈엣지테크놀로지",
         "qty": 674,
         "avg_price": 8685,
-        "price": 7670,
-        "value_manw": 516.96
+        "price": 7660,
+        "value_manw": 516.28
       },
       {
         "code": "032820",
         "name": "우리기술",
         "qty": 547,
         "avg_price": 10971,
-        "price": 8350,
-        "value_manw": 456.75
+        "price": 8340,
+        "value_manw": 456.2
       },
       {
         "code": "007660",
         "name": "이수페타시스",
         "qty": 82,
         "avg_price": 84916,
-        "price": 76700,
-        "value_manw": 628.94
+        "price": 76600,
+        "value_manw": 628.12
       },
       {
         "code": "022100",
         "name": "포스코DX",
         "qty": 249,
         "avg_price": 24125,
-        "price": 24550,
-        "value_manw": 611.29
+        "price": 24500,
+        "value_manw": 610.05
       },
       {
         "code": "352820",
         "name": "하이브",
         "qty": 18,
         "avg_price": 158751,
-        "price": 188800,
-        "value_manw": 339.84
+        "price": 188900,
+        "value_manw": 340.02
       },
       {
         "code": "018880",
         "name": "한온시스템",
         "qty": 1109,
         "avg_price": 3620,
-        "price": 3547,
-        "value_manw": 393.36
+        "price": 3550,
+        "value_manw": 393.69
       },
       {
         "code": "570100",
@@ -270,8 +270,8 @@
         "name": "한화시스템",
         "qty": 81,
         "avg_price": 62530,
-        "price": 68200,
-        "value_manw": 552.42
+        "price": 68100,
+        "value_manw": 551.61
       },
       {
         "code": "000720",
@@ -286,8 +286,8 @@
         "name": "현대차",
         "qty": 12,
         "avg_price": 354000,
-        "price": 271750,
-        "value_manw": 326.1
+        "price": 272000,
+        "value_manw": 326.4
       },
       {
         "code": "145020",
@@ -298,7 +298,7 @@
         "value_manw": 411.35
       }
     ],
-    "total_manw": 15380.44,
+    "total_manw": 15376.61,
     "unavailable": []
   }
 }
