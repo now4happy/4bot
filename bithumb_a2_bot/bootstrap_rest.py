@@ -10,7 +10,7 @@ warms the engine up through KeltnerEngine.process_minute, oldest first:
 Paging walks `to` backwards: each next page uses the oldest candle's
 candle_date_time_kst. Target is 86,400 minutes (about 60 days, 432
 pages of 200) with 0.12 s between pages, so EMA35/ATR17 start from a
-long history (vNEXT 2026-12-14; it was 9,000 minutes = 37 bars, which
+long history (v1.1.6 2026-12-14; it was 9,000 minutes = 37 bars, which
 left ~11-13% of the seed value in the indicators). At least 8,400
 minutes are still the minimum: when paging stops early (an error or an
 empty page) with at least that many, the warm-up goes on with what was
@@ -42,7 +42,7 @@ from feed import closed_minutes, now_kst
 
 CANDLES_URL = 'https://api.bithumb.com/v1/candles/minutes/1'
 PAGE_SIZE = 200
-TARGET_MINUTES = 60 * 24 * 60   # about 60 days (vNEXT; was 9,000)
+TARGET_MINUTES = 60 * 24 * 60   # about 60 days (v1.1.6; was 9,000)
 MIN_MINUTES = 8400
 MAX_PAGES = 480                  # 432 pages needed for the target
 PAGE_DELAY = 0.12

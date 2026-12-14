@@ -9,15 +9,15 @@ written atomically (temp file + fsync + os.replace):
   ledger         real-fill ledger of the current cycle (3.1), per local_id
   drift          cumulative drift in KRW (3.3) and its flags
   manual         reasons waiting for a person; never cleared automatically
-  no_real_entries (vNEXT R2) every engine position whose real entry was
+  no_real_entries (v1.1.6 R2) every engine position whose real entry was
                  skipped (pause, entry block, balance read failure), keyed
                  by position id: its exit sells nothing and leaves no
                  EXIT_PENDING. Pruned only after state.json was saved, see
                  prune_no_real_entries().
-  no_real_entry  (vNEXT) the latest of those marks, the single-mark form
+  no_real_entry  (v1.1.6) the latest of those marks, the single-mark form
                  written before R2. Still read (and kept in step) so an
                  older pending.json, or an older bot, sees the same mark.
-  alerted_anomalies (vNEXT) order-record anomaly signatures already alerted,
+  alerted_anomalies (v1.1.6) order-record anomaly signatures already alerted,
                  so a restart alerts only new ones
 
 Rules enforced here (not in the bot):
@@ -199,7 +199,7 @@ class Recovery:
     def manual_reasons(self):
         return list(self.data['manual'])
 
-    # -- skipped real entries (vNEXT) ------------------------------------
+    # -- skipped real entries (v1.1.6) ------------------------------------
     def _marks(self):
         """Position id -> mark, the R2 history plus a legacy single mark."""
         marks = self.data.get('no_real_entries')
@@ -291,7 +291,7 @@ class Recovery:
             return True
         return False
 
-    # -- order-record anomaly alerts (vNEXT) -----------------------------
+    # -- order-record anomaly alerts (v1.1.6) -----------------------------
     def new_anomaly_sigs(self, sigs):
         """Return the signatures never alerted before and remember them."""
         known = self.data.setdefault('alerted_anomalies', [])

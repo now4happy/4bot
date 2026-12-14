@@ -151,7 +151,7 @@ def _halt_tags(snap):
         tags.append('청산 보류(저장 파일 손상)')
     if 'reconcile_mismatch' in reason or 'ledger_mismatch' in reason:
         tags.append('잔고 불일치')
-    # vNEXT (B7): the real ledger's own entry block.
+    # v1.1.6 (B7): the real ledger's own entry block.
     block = str(snap.get('entry_block') or '')
     block_tag = _ENTRY_BLOCK_KO.get(block)
     if block_tag is None and block.startswith('manual:') and not manual:

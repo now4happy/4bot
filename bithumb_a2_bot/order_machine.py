@@ -17,7 +17,7 @@ Rules (fail closed, no stubborn retries):
 - One open order per (kind, position_id): place() refuses a duplicate.
 - An order is attempted exactly once. A failed order (a clean 4xx
   error object) becomes FAILED and is never retried automatically.
-  vNEXT: a reply that is not a JSON object (HTTP 5xx, empty or
+  v1.1.6: a reply that is not a JSON object (HTTP 5xx, empty or
   unparseable body, transport error) is UNKNOWN, never FAILED.
 - poll() looks the order up with GET /v1/order?uuid= (documented
   shape; not in b_core, unverified until the first live run). A
@@ -277,7 +277,7 @@ class OrderMachine:
             return order, 'no_response_maybe_filled'
         if not ok and not isinstance(result, dict):
             # No usable response (transport error, HTTP 5xx, empty or
-            # unparseable body -- vNEXT): the order may have filled.
+            # unparseable body -- v1.1.6): the order may have filled.
             order['state'] = 'UNKNOWN'
             order['last_error'] = str(result)[:300]
             order['updated_at'] = _now_iso()

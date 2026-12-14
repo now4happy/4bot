@@ -11,7 +11,7 @@ This module only ever calls public (unauthenticated) endpoints. It never
 calls any private/order endpoint. Network errors raise FeedError; the caller
 retries with backoff and logs gaps.
 
-vNEXT (2026-12-14):
+v1.1.6 (2026-12-14):
 - A candle whose minute is not over yet (start + 1 minute > now, KST) is
   dropped and picked up complete on a later poll. The engine ignores a
   minute it has already seen, so a partial candle must never reach it.

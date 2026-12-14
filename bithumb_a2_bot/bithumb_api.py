@@ -25,7 +25,7 @@ base64) instead of PyJWT. The meaning is identical to b_core:
   returns [] and records RL.err.
 - get_ticker(coin): GET https://api.bithumb.com/v1/ticker?markets=KRW-<coin>.
 
-vNEXT (2026-12-14): an order POST that ends in HTTP 5xx, an empty body or
+v1.1.6 (2026-12-14): an order POST that ends in HTTP 5xx, an empty body or
 a body that is not a JSON object is NOT a clean rejection: the exchange
 may have taken the order. place_order / place_order_v2 then return
 (False, '<reason>') -- a string, which the order machine treats as

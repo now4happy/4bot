@@ -106,7 +106,7 @@ except ImportError:  # pragma: no cover
 
 MIN_SEED = 10000.0  # smallest seed (capital) the panel may set
 
-# vNEXT (B8): the same alert (kind + text) is sent at most once per this
+# v1.1.6 (B8): the same alert (kind + text) is sent at most once per this
 # many seconds; repeats in between are counted and the count is added to
 # the next one that goes out.
 ALERT_REPEAT_SECONDS = 3600
@@ -336,7 +336,7 @@ def is_live_resume(bot, cfg):
 
 
 def strategy_params_line(cfg, coin):
-    """One start-log line with the strategy parameters in use (vNEXT A12).
+    """One start-log line with the strategy parameters in use (v1.1.6 A12).
     Values are shown as configured; nothing is changed or checked here."""
     p = cfg.get('params', {}) if isinstance(cfg, dict) else {}
     return ('%s strategy params: ema_period=%s atr_period=%s multiplier=%s '
@@ -398,7 +398,7 @@ def coin_config(cfg, coin):
             out[key].update(value)
         else:
             out[key] = value
-    # vNEXT (A8): without its own feed.url the coin inherited the BTC
+    # v1.1.6 (A8): without its own feed.url the coin inherited the BTC
     # candle URL. A Bithumb candlestick URL is rebuilt for this coin; an
     # explicit coins.<coin>.feed.url is kept (and checked in Bot).
     feed = out.get('feed')
@@ -632,7 +632,7 @@ class Bot:
         try:
             feed_url = feed_url_for(cfg['feed'].get('url'), coin)
         except ValueError as exc:
-            # vNEXT (A8): a REST candle URL for another coin would feed
+            # v1.1.6 (A8): a REST candle URL for another coin would feed
             # this coin's engine the wrong market. Refuse this coin.
             raise SystemExit('refusing to start %s: %s' % (coin, exc))
         self.feed = BithumbFeed(feed_url, cfg['feed']['timeout'],
@@ -1202,7 +1202,7 @@ class Bot:
                         next_risk = qty * dist
         manual_reasons = (self.recovery.manual_reasons()
                           if self.recovery is not None else [])
-        # vNEXT (B7): the real-ledger side, which can block entries or
+        # v1.1.6 (B7): the real-ledger side, which can block entries or
         # stop an exit without any live_halted flag.
         entry_block = None
         exit_pending = False
@@ -1407,7 +1407,7 @@ class Bot:
     def _alert(self, kind, detail):
         """Send (or log, when Telegram is unconfigured) one fault alert.
 
-        vNEXT (B8): an identical alert (same kind and text) within
+        v1.1.6 (B8): an identical alert (same kind and text) within
         ALERT_REPEAT_SECONDS is not sent again; it is counted, and the
         count is shown on the next identical alert that goes out."""
         detail = self.tag + str(detail)
@@ -1578,7 +1578,7 @@ class Bot:
         return 'bootstrapped'
 
     def _report_bootstrap(self, report):
-        """vNEXT (A5): log the warm-up length; alert when it is short of
+        """v1.1.6 (A5): log the warm-up length; alert when it is short of
         the target but above the minimum (the start goes on)."""
         if not isinstance(report, dict) or not report:
             return
@@ -1818,7 +1818,7 @@ class Bot:
         added_manual = False
         if self.recovery is not None:
             added_manual = self.recovery.flag_manual('order_state_unknown')
-        # vNEXT (B8): the alerted signatures are kept in pending.json, so
+        # v1.1.6 (B8): the alerted signatures are kept in pending.json, so
         # after a restart a NEW anomaly is alerted even though the manual
         # flag was already set, and an old one is not alerted again.
         never_alerted = []
@@ -1864,7 +1864,7 @@ class Bot:
         return t.isoformat() if hasattr(t, 'isoformat') else str(t)
 
     def _skip_entry(self, fill, why, alert_kind=None, alert_detail=None):
-        """vNEXT (B1): the real entry for this engine fill is not sent.
+        """v1.1.6 (B1): the real entry for this engine fill is not sent.
         The engine still holds the position, so record (persisted) that
         it has no real coins: its exit then sells nothing. Alert once."""
         key = self._time_key(fill.get('time'))
@@ -1893,7 +1893,7 @@ class Bot:
         as min(available, bot-owned) (4.1). Returns
         (ok, new_expected_cash, new_expected_qty).
         position_key: entry time (ISO) of the engine position an exit
-        fill closes, when known (vNEXT B1).
+        fill closes, when known (v1.1.6 B1).
         """
         side = 'bid' if fill['side'] == 'buy' else 'ask'
         reason = fill['reason']
@@ -2005,7 +2005,7 @@ class Bot:
 
     @staticmethod
     def _entry_done(order):
-        """vNEXT (B2): an entry is finished and filled when it is FILLED,
+        """v1.1.6 (B2): an entry is finished and filled when it is FILLED,
         or CANCELLED with an executed part (a market buy by KRW total
         can end 'cancel' after spending all but a remainder)."""
         if not isinstance(order, dict):
@@ -2070,7 +2070,7 @@ class Bot:
         return True, expected_cash, expected_qty
 
     def _no_real_exit(self, position_key):
-        """vNEXT (B1): True when this exit closes an engine position whose
+        """v1.1.6 (B1): True when this exit closes an engine position whose
         real entry was skipped AND the bot holds nothing real: no
         bot-owned quantity, no ENTRY_PENDING, no open entry order. Any
         sign of real coins keeps the normal exit path."""
@@ -2586,7 +2586,7 @@ class Bot:
         self.start_panel()
         poll = self.cfg['feed']['poll_seconds']
         while not self.stop_requested:
-            poll_isolated(self)  # vNEXT (B10): an exception never ends the loop
+            poll_isolated(self)  # v1.1.6 (B10): an exception never ends the loop
             if once:
                 break
             deadline = time.time() + poll
@@ -3185,7 +3185,7 @@ def run_coins(btc, eth, eth_reason=None, once=False, panel=None):
         for b in bots:
             if any(x.stop_requested for x in bots):
                 break
-            # vNEXT (B10): one coin too; a poll exception halts entries
+            # v1.1.6 (B10): one coin too; a poll exception halts entries
             # (alert once) and the loop keeps polling for exits.
             poll_isolated(b)
         if once:

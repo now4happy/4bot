@@ -1,5 +1,10 @@
 # 10번 빗썸 A2 켈트너 변경 기록
 
+## v1.1.6 · 2026-12-14 21:16 (KST)
+- 파일: a2_panel.py, alerts.py, bithumb_api.py, bootstrap_rest.py, bot.py, feed.py, live_recovery.py, order_machine.py
+- 내용: a2: 매매로직 점검 수정 (돈 결정 없는 항목, 지피티 검증 2회차 통과) (vNEXT)
+- 브랜치: staging
+
 ## vNEXT · 2026-12-14 (KST)
 - 파일: a2_panel.py, alerts.py, bithumb_api.py, bootstrap_rest.py, bot.py, feed.py, live_recovery.py, order_machine.py, README.md
 - 내용: a2 점검 수정 중 돈 결정이 필요 없는 것만 고침.
