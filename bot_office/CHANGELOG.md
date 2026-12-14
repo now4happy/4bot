@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.2.7 · 2026-12-14 10:09 (KST)
+- 파일: live_board.py, office_briefing.py, test_tsla_need.py
+- 내용: 사무실 vNEXT: 시세 서비스 시트 행 이동 대응 (토스 행 의미 변경 포함)
+- 브랜치: staging
+
 ## v2.2.6 · 2026-12-14 08:33 (KST)
 - 파일: asset_board.py, test_asset_board.py
 - 내용: 사무실 vNEXT: 자산 도넛 시트 범위 한 줄 이동 (머리글 제외)
