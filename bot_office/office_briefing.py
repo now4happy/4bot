@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# 사무실 vNEXT (2026-12-14): 현금 알람 서버 이전 — 정기 실행 때 현금 합계(시트 수동 + 메리츠·토스·빗썸 실시간)를
+#   계산해 기준 이하이면 별도 텔레그램 알람 1회(중복 방지·회복 초기화, 금액 미표시). 끄기: /etc/bot-office/cash_alarm.json {"enabled": false}
 # 사무실 vNEXT (2026-12-14): 5번 SGOV 독립 서비스 전환
 # 사무실 v2.2.2 (2026-12-12): 메리츠 2번(VR6) 필요 달러에 TSLA v29(meritz_tsla) 전략 현금 포함 — 설정·장부 못 읽으면 null(확인 불가)
 # 사무실 v2.1.9 (2026-12-04): 2번 스나이퍼 필요 달러가 계산 불가일 때 need.json 에 0(충분) 대신 null(확인 불가)
@@ -1829,13 +1831,139 @@ def send(text):
 
 
 
+# ------------------------------------------------------------------ 현금 알람 (서버 자동 점검)
+# Muse 크론(cash-low-alarm-3-0)에서 이전: 정기 실행 때마다 현금 합계를 계산해
+# 기준(천만원 단위 3.0) 이하이면 별도 텔레그램 메시지로 한 번만 알린다.
+# 읽기 전용(주문·환전·시트 쓰기 없음). 금액은 메시지·상태 파일에 남기지 않는다.
+# 끄기: /etc/bot-office/cash_alarm.json 에 {"enabled": false} (파일 없으면 켜짐)
+CASH_ALARM_CFG = R / "etc/bot-office/cash_alarm.json"
+CASH_ALARM_STATE = R / "var/lib/bot-office/cash_alarm_state.json"
+CASH_ALARM_LIMIT = 3.0          # 천만원 단위 기준 (이하이면 알람)
+CASH_SHEET_CELLS = ("F14", "E26", "E31", "E40", "E41", "E47", "E55",
+                    "E32", "E34", "E37", "B84")
+CASH_MANUAL_CELLS = ("E26", "E31", "E40", "E41", "E47", "E55")   # 수동 항목 (만원)
+
+
+def _cash_sheet_values():
+    """시트 '입력정리'에서 현금 계산에 필요한 칸만 읽기 전용으로 가져온다 → {칸: float}"""
+    import asset_board as AB
+    tok, _email = AB.google_token(AB.SA_FILE, AB.urllib_http)
+    ranges = ["'" + AB.TAB + "'!" + c for c in CASH_SHEET_CELLS]
+    q = [("ranges", r) for r in ranges] + [("valueRenderOption", "UNFORMATTED_VALUE")]
+    url = ("https://sheets.googleapis.com/v4/spreadsheets/" + AB.SHEET_ID
+           + "/values:batchGet?" + urllib.parse.urlencode(q))
+    st, _hd, d = AB.urllib_http("GET", url, {"authorization": "Bearer " + tok}, None)
+    if st != 200:
+        raise RuntimeError("현금 알람 시트 읽기 실패 HTTP " + str(st))
+    vr = d.get("valueRanges") or []
+    if len(vr) != len(CASH_SHEET_CELLS):
+        raise RuntimeError("현금 알람 시트 응답 범위 수 이상")
+    out = {}
+    for cell, rng in zip(CASH_SHEET_CELLS, vr):
+        rows = rng.get("values") or []
+        raw = rows[0][0] if rows and rows[0] else None
+        val = AB._num(raw)
+        if val is None:
+            raise RuntimeError("현금 알람 시트 칸이 숫자가 아님: " + cell)
+        out[cell] = val
+    return out
+
+
+def _cash_live_values():
+    """실시간 현금 조회 (읽기 전용). 항목별 실패는 None → 시트 폴백 사용."""
+    live = {"meritz_usd": None, "toss_usd": None, "bithumb_krw": None}
+    try:
+        from meritz_client import Meritz
+        p_usd = Meritz().usd_cash()
+        vr6_usd = Meritz(str(R / "etc/bot-office/meritz_vr6.json"),
+                         token_cache=str(R / "var/lib/bot-office/fanding/meritz_vr6_token.json")).usd_cash()
+        live["meritz_usd"] = balance_value(p_usd) + balance_value(vr6_usd)
+    except Exception as e:
+        print("현금 알람 메리츠 조회 실패(시트 폴백):", type(e).__name__, flush=True)
+    try:
+        live["toss_usd"] = Toss().buying_power("USD")
+    except Exception as e:
+        print("현금 알람 토스 조회 실패(시트 폴백):", type(e).__name__, flush=True)
+    try:
+        live["bithumb_krw"] = balance_value(bithumb_accounts().get("KRW", {}).get("balance"))
+    except Exception as e:
+        print("현금 알람 빗썸 조회 실패(시트 폴백):", type(e).__name__, flush=True)
+    return live
+
+
+def cash_total_10m(sheet, live):
+    """현금 합계 (천만원 단위). sheet/live 는 위 두 함수의 반환값.
+    실시간이 전부 실패하면 시트 현금 합계(B84, 만원)를 쓴다."""
+    if all(live.get(k) is None for k in ("meritz_usd", "toss_usd", "bithumb_krw")):
+        return sheet["B84"] / 1000.0
+    fx = sheet["F14"]
+    if fx <= 0:
+        raise ValueError("환율 칸이 0 이하")
+    total_man = sum(sheet[c] for c in CASH_MANUAL_CELLS)
+    total_man += (live["meritz_usd"] * fx / 10000.0) if live.get("meritz_usd") is not None else sheet["E32"]
+    total_man += (live["toss_usd"] * fx / 10000.0) if live.get("toss_usd") is not None else sheet["E34"]
+    total_man += (live["bithumb_krw"] / 10000.0) if live.get("bithumb_krw") is not None else sheet["E37"]
+    return total_man / 1000.0
+
+
+def _cash_state_save(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("." + path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def cash_alarm_check(now=None, send_fn=None, sheet=None, live=None,
+                     state_path=None, cfg=None):
+    """현금 점검 1회. 반환: off|error|alerted|already|recovered|ok
+    기준 이하이면 한 번만 알리고, 기준 위로 회복하면 상태를 초기화한다.
+    시트·계산 실패 시 알리지 않고 상태도 바꾸지 않는다."""
+    cfg = load(CASH_ALARM_CFG, {}) if cfg is None else cfg
+    if isinstance(cfg, dict) and cfg.get("enabled") is False:
+        return "off"
+    now = (now or datetime.now(KST)).astimezone(KST)
+    state_path = Path(state_path) if state_path else CASH_ALARM_STATE
+    try:
+        sheet = _cash_sheet_values() if sheet is None else sheet
+        live = _cash_live_values() if live is None else live
+        total = cash_total_10m(sheet, live)
+    except Exception as e:
+        print("현금 알람 점검 실패(무발송):", type(e).__name__, str(e)[:120], flush=True)
+        return "error"
+    state = load(state_path, {})
+    alerted = bool(state.get("alerted")) if isinstance(state, dict) else False
+    if total <= CASH_ALARM_LIMIT:
+        if alerted:
+            return "already"
+        text = "⚠️ 현금 알람\n현금이 정해둔 기준 이하로 떨어졌어. 현금 보충이 필요한지 확인해줘."
+        if not (send_fn or send)(text):
+            print("현금 알람 전송 실패(다음 실행에 다시 시도)", flush=True)
+            return "error"
+        _cash_state_save(state_path, {"alerted": True,
+                                      "date": now.strftime("%Y-%m-%d"),
+                                      "source": "server"})
+        return "alerted"
+    if alerted:
+        _cash_state_save(state_path, {"alerted": False,
+                                      "date": now.strftime("%Y-%m-%d"),
+                                      "source": "server"})
+        return "recovered"
+    return "ok"
+
+
 def scheduled_run(now=None):
-    """평일 정기 실행: 텔레그램 전송 없이 need.json만 발행."""
+    """평일 정기 실행: 텔레그램 전송 없이 need.json만 발행 + 현금 알람 점검."""
     now = (now or datetime.now(KST)).astimezone(KST)
     if now.weekday() >= 5:
         print("주말 정기 브리핑 생략 (KST)")
         return
     print("need.json 발행 결과:", write_need_json(now))
+    try:
+        print("현금 알람 점검 결과:", cash_alarm_check(now))
+    except Exception as e:      # 현금 점검이 브리핑 실행을 실패로 만들지 않음
+        print("현금 알람 점검 오류:", type(e).__name__, str(e)[:120], flush=True)
 
 
 if __name__ == "__main__":
@@ -1844,6 +1972,13 @@ if __name__ == "__main__":
         which = sys.argv[i + 1] if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith("--") else "all"
         text = section_balances(which=which)
         print(text) if "--print" in sys.argv else send(text)
+    elif "--cash-check" in sys.argv:
+        # 발송·상태 변경 없이 기준 이하 여부만 출력 (금액 출력 안 함)
+        try:
+            _total = cash_total_10m(_cash_sheet_values(), _cash_live_values())
+            print("현금 기준 이하" if _total <= CASH_ALARM_LIMIT else "현금 기준 초과")
+        except Exception as e:
+            print("현금 점검 실패:", type(e).__name__, str(e)[:120])
     elif "--print" in sys.argv:
         print(json.dumps(need_data(), ensure_ascii=False, allow_nan=False, indent=2))
     else:
