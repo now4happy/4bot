@@ -15,8 +15,10 @@ an UNKNOWN order is resolved is the balance reconciliation
 
 Rules (fail closed, no stubborn retries):
 - One open order per (kind, position_id): place() refuses a duplicate.
-- An order is attempted exactly once. A failed order (HTTP error
-  response) becomes FAILED and is never retried automatically.
+- An order is attempted exactly once. A failed order (a clean 4xx
+  error object) becomes FAILED and is never retried automatically.
+  vNEXT: a reply that is not a JSON object (HTTP 5xx, empty or
+  unparseable body, transport error) is UNKNOWN, never FAILED.
 - poll() looks the order up with GET /v1/order?uuid= (documented
   shape; not in b_core, unverified until the first live run). A
   lookup failure leaves the order UNKNOWN. wait/watch with
@@ -273,10 +275,11 @@ class OrderMachine:
             self._alert('order_unknown',
                         'order no response, may have filled; no reorder')
             return order, 'no_response_maybe_filled'
-        if not ok and isinstance(result, str):
-            # No usable response: the order may have filled.
+        if not ok and not isinstance(result, dict):
+            # No usable response (transport error, HTTP 5xx, empty or
+            # unparseable body -- vNEXT): the order may have filled.
             order['state'] = 'UNKNOWN'
-            order['last_error'] = result[:300]
+            order['last_error'] = str(result)[:300]
             order['updated_at'] = _now_iso()
             self._log('order_submit', order, 'failed',
                       'no_response_maybe_filled')
@@ -292,6 +295,19 @@ class OrderMachine:
             self._log('order_submit', order, 'failed', 'duplicate_client_id')
             self._alert('order_unknown', 'duplicate client order id; no reorder')
             return order, 'duplicate_client_order_id'
+        if not ok and not (isinstance(result.get('error'), dict)
+                           and (result['error'].get('name')
+                                or result['error'].get('message'))):
+            # R1: an error reply that is not a real error object (e.g. an
+            # empty {}) cannot confirm a rejection: keep it UNKNOWN.
+            order['state'] = 'UNKNOWN'
+            order['last_error'] = 'unconfirmed_error_reply'
+            order['updated_at'] = _now_iso()
+            self._log('order_submit', order, 'failed',
+                      'no_response_maybe_filled')
+            self._alert('order_unknown',
+                        'order reply unclear, may have filled; no reorder')
+            return order, 'no_response_maybe_filled'
         if not ok:
             order['state'] = 'FAILED'
             order['last_error'] = str(result)[:300]
@@ -315,6 +331,15 @@ class OrderMachine:
         else:
             order['exchange_uuid'] = (result.get('uuid')
                                       if isinstance(result, dict) else None)
+            if not order['exchange_uuid']:
+                # R1: a success reply without an order id cannot confirm
+                # the order: UNKNOWN, resolved by the intent lookup.
+                order['state'] = 'UNKNOWN'
+                order['last_error'] = 'no_uuid_in_response'
+                order['updated_at'] = _now_iso()
+                self._log('order_submit', order, 'failed', 'no_uuid')
+                self._alert('order_unknown', 'order id missing in response')
+                return order, 'no_order_id_in_response'
         order['state'] = 'SUBMITTED'
         order['updated_at'] = _now_iso()
         self._log('order_submit', order, 'ok', None)
@@ -460,14 +485,19 @@ class OrderMachine:
         order['lookup_errors'] = order.get('lookup_errors', 0) + 1
         order['state'] = 'UNKNOWN'
         order['updated_at'] = _now_iso()
+        what = ('entry' if order.get('kind') == 'entry'
+                or order.get('side') == 'bid' else 'exit')
         if not matches:
             order['last_error'] = 'no_exchange_uuid_0_candidates'
-            self._alert('order_unknown', 'exit intent unmatched (0 candidates)')
+            self._alert('order_unknown',
+                        '%s order not found in exchange list yet (0 candidates)'
+                        % what)
         else:
             order['last_error'] = ('ambiguous_exchange_candidates_%d'
                                    % len(matches))
             self._alert('order_unknown',
-                        'exit intent ambiguous (%d candidates)' % len(matches))
+                        '%s order ambiguous in exchange list (%d candidates)'
+                        % (what, len(matches)))
         return order
 
     # -- v2 (ETH) lookup and absence confirmation (design 7.1, 7.2) ----

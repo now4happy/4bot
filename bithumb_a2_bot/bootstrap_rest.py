@@ -8,10 +8,16 @@ warms the engine up through KeltnerEngine.process_minute, oldest first:
         ?market=KRW-BTC&count=200&to=<ISO8601>
 
 Paging walks `to` backwards: each next page uses the oldest candle's
-candle_date_time_kst. Target is 9,000 minutes (45 pages of 200) with
-0.12 s between pages; at least 8,400 minutes are required. After the
-warm-up the engine must be ready and have >= 35 completed 4H bars,
-or startup is refused (SystemExit, after an alert).
+candle_date_time_kst. Target is 86,400 minutes (about 60 days, 432
+pages of 200) with 0.12 s between pages, so EMA35/ATR17 start from a
+long history (vNEXT 2026-12-14; it was 9,000 minutes = 37 bars, which
+left ~11-13% of the seed value in the indicators). At least 8,400
+minutes are still the minimum: when paging stops early (an error or an
+empty page) with at least that many, the warm-up goes on with what was
+fetched and the shortfall is reported (`report` dict) so the caller can
+alert. After the warm-up the engine must be ready and have >= 35
+completed 4H bars, or startup is refused (SystemExit, after an alert).
+A minute that is not over yet (start + 1 minute > now KST) is dropped.
 
 Response shape is Upbit-style (this is a second-hand source claim,
 not verified against the live endpoint yet -- the first REST
@@ -32,10 +38,13 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
+from feed import closed_minutes, now_kst
+
 CANDLES_URL = 'https://api.bithumb.com/v1/candles/minutes/1'
 PAGE_SIZE = 200
-TARGET_MINUTES = 9000
+TARGET_MINUTES = 60 * 24 * 60   # about 60 days (vNEXT; was 9,000)
 MIN_MINUTES = 8400
+MAX_PAGES = 480                  # 432 pages needed for the target
 PAGE_DELAY = 0.12
 MIN_BARS = 35
 
@@ -96,56 +105,81 @@ def _default_http_get(url):
 
 
 def fetch_minutes_rest(target=TARGET_MINUTES, http_get=None, sleep=None,
-                       market='KRW-BTC'):
+                       market='KRW-BTC', report=None, now=None, clock=None):
     """Fetch >= target past 1-minute candles, ascending, via REST paging.
 
     http_get(url) -> decoded JSON payload; inject a stub in tests.
     Raises BootstrapError if fewer than MIN_MINUTES are collected or
-    the format is wrong.
+    the format is wrong before that minimum is reached. A failure after
+    the minimum stops paging and keeps what was fetched; `report` (a
+    dict, optional) then gets short=True and the reason.
     """
     http_get = http_get or _default_http_get
     sleep = sleep or time.sleep
+    # R1: "closed" is judged against the time BEFORE the first request
+    # (the newest page). Judging after all pages (or a slow reply) would
+    # accept the minute that was still running when it was fetched.
+    if now is None:
+        now = (clock or now_kst)()
     seen = {}
     to_param = None
     pages = 0
+    stop_reason = None
     while len(seen) < target:
         params = {'market': market, 'count': PAGE_SIZE}
         if to_param:
             params['to'] = to_param
         url = CANDLES_URL + '?' + urllib.parse.urlencode(params)
-        payload = http_get(url)
-        minutes = parse_candles(payload)
+        try:
+            payload = http_get(url)
+            minutes = parse_candles(payload)
+        except BootstrapError as exc:
+            if len(seen) < MIN_MINUTES:
+                raise
+            stop_reason = 'page_error: ' + str(exc)[:120]
+            break
         if not minutes:
+            stop_reason = 'empty_page'
             break
         for minute in minutes:
             seen[minute[0]] = minute
         oldest = minutes[0][0]
         oldest_stamp = oldest.strftime('%Y-%m-%dT%H:%M:%S')
         if oldest_stamp == to_param:
+            stop_reason = 'no_older_page'
             break
         to_param = oldest_stamp
         pages += 1
         if len(seen) >= target:
             break
         sleep(PAGE_DELAY)
-        if pages > 100:
+        if pages > MAX_PAGES:
+            stop_reason = 'page_limit'
             break
-    out = [seen[t] for t in sorted(seen)]
+    out = closed_minutes([seen[t] for t in sorted(seen)], now)
     if len(out) < MIN_MINUTES:
         raise BootstrapError('only %d minutes fetched, need %d'
                              % (len(out), MIN_MINUTES))
+    if report is not None:
+        report['minutes'] = len(out)
+        report['target'] = target
+        report['short'] = len(out) < target
+        report['reason'] = stop_reason if len(out) < target else None
     return out
 
 
 def bootstrap_rest(engine, target=TARGET_MINUTES, http_get=None,
-                   sleep=None, market='KRW-BTC'):
+                   sleep=None, market='KRW-BTC', report=None, now=None,
+                   clock=None):
     """Warm an engine from the REST feed. Returns the minute count.
 
     Refuses (BootstrapError) unless the engine is ready with at
-    least MIN_BARS completed 4H bars afterwards.
+    least MIN_BARS completed 4H bars afterwards. `report` (optional
+    dict) receives minutes / target / short / reason.
     """
     minutes = fetch_minutes_rest(target=target, http_get=http_get,
-                                 sleep=sleep, market=market)
+                                 sleep=sleep, market=market, report=report,
+                                 now=now, clock=clock)
     for minute in minutes:
         engine.process_minute(*minute)
     if not engine.ready or engine.bars_completed < MIN_BARS:

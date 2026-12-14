@@ -16,8 +16,9 @@
   서버에서 전량 매도했다 (P·TREE는 그대로). live 모드는 잔고가
   깨끗해야 시작된다.
 - 서버 배포는 준비 단계(staging) → 텔레그램 9. Update 승인 →
-  서버 적용 순으로 한다. 부트스트랩은 공개 REST에서 9,000분을
-  가져온다 (config bootstrap.source="rest").
+  서버 적용 순으로 한다. 부트스트랩은 공개 REST에서 약 60일치
+  (86,400분)를 가져온다 (config bootstrap.source="rest"). 다 못 받아도
+  8,400분 이상이면 시작하고 알림(`bootstrap_short`)을 보낸다.
 
 ## 전략 (엔진 v2.2.0과 동일)
 
@@ -48,7 +49,7 @@
 | `reconcile.py` | 로컬 장부 ↔ 거래소 잔고 대조 (BTC 1e-6, 원화 max(500원, 0.5%), 기대 원화 = 로컬 현금 + 기록된 초과분) |
 | `kill_switch.py` | 플래그 파일 킬 스위치 (신규 진입만 중단, 청산은 계속) |
 | `failsafe.py` | 페일세이프 (OK/DEGRADED/HALTED, 주문 실패 시 sticky HALT) |
-| `bootstrap_rest.py` | 공개 REST v1 1분 봉 부트스트랩 (9,000분, config bootstrap.source="rest"일 때) |
+| `bootstrap_rest.py` | 공개 REST v1 1분 봉 부트스트랩 (약 60일 = 86,400분 목표, 최소 8,400분. config bootstrap.source="rest"일 때, ETH는 항상) |
 | `a2_panel.py` | 텔레그램 제어반 (메인·제어·잔고·내역, 전원/킬 스위치/웹소켓 토글) |
 | `tests/test_live_broker.py` | live 경로 테스트 68개 (모의 거래소만, 실제 네트워크·키 없음) |
 | `bot.py` | 메인 루프. paper만 허용. 부트스트랩/재개/폴링/시그널 종료 |
@@ -65,6 +66,7 @@
 | `alerts.py` | 텔레그램 장애 알림. 토큰은 서버 telegram.env에서만 읽고, 미설정이면 events.jsonl에 기록만 한다 |
 | `ws_detection_replay.py` | 웹소켓 감지 리드 추정 (바 데이터 추정치, `ws_detection_results.json`) |
 | `tests/test_ws_alerts.py` | 웹소켓·모니터·알림 테스트 40개 |
+| `tests/test_nomoney_fixes.py` | 2026-12-14 점검 수정 시험 (검증 수정 1회차·1회차 보완 포함. 가짜 API만. 서버 적용 대상이 아니라 staging 브랜치에는 없다) |
 | `ws_detection_results.json` | 감지 리드 추정 결과 (손절 39건, 평균 30초/45초) |
 | `latency_results.json` | 지연 조정 리플레이 결과 (기계 판독용) |
 | `evidence/hashes.csv` | SHA256 표 (79개 파일) |
@@ -158,6 +160,11 @@ python3 bot.py --config config.json --once
   0, 원화 100,000원 이상). 원화가 100,000원보다 적으면 시작을
   거부하고 알림한다. 초과분은 시작할 때 한 번만 기록하고 봇은
   건드리지 않는다 (VERIFY.md 11절).
+- 수수료 사전 게이트(/v1/orders/chance)는 최소 주문 금액(min_total)만
+  config min_order와 비교한다. chance의 bid/ask 수수료는 거래소 표준
+  요율이라 기록만 하고 비교하지 않는다. 그래서 첫 주문은 수수료 사전
+  확인 없이 나가고, 수수료는 체결 뒤 실현 수수료율(설정 대비 ±5%)로
+  검사한다. 틀리면 신규 진입만 멈춘다.
 - 실주문 체결가·부분 체결·주문 거부는 실전 전까지 미검증이다
   (모의 거래소로만 확인했다). GET /v1/order 상태 조회와
   /v1/orders/chance 게이트는 문서 기준이라 첫 실전 실행 전까지

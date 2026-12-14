@@ -58,6 +58,13 @@ LABELS = {
     'seed_change_failed': '시드 변경 실패',
     'balance_unavailable': '잔고 조회 실패',
     'balance_recovered': '잔고 조회 복구',
+    'manual_hold': '수동 확인 필요',
+    'entry_skipped': '진입 건너뜀',
+    'entry_filled': '매수 체결 확정',
+    'exit_completed': '청산 완료',
+    'no_real_exit': '실물 없는 청산 신호',
+    'exit_stopped_holding': '청산 멈춤 (코인 보유 중)',
+    'bootstrap_short': '지표 준비 데이터 부족',
 }
 
 # One plain line under the headline: what it means / what happens next.
@@ -87,6 +94,17 @@ CONSEQUENCES = {
     'balance_unavailable': '계좌 잔고를 못 읽어 신규 진입을 잠시 '
                            '멈췄어. 복구되면 자동으로 다시 시작해.',
     'balance_recovered': '잔고 다시 읽고 있어. 신규 진입 재개했어.',
+    'manual_hold': '사람이 확인해야 하는 상태라 신규 진입을 멈췄어. '
+                   '자동으로 풀리지 않아.',
+    'entry_skipped': '진입 신호가 났지만 실제 매수는 하지 않았어. '
+                     '이 포지션은 장부에만 있고, 청산 신호가 와도 실제로 팔지 않아.',
+    'entry_filled': '실제 매수가 체결됐어.',
+    'exit_completed': '청산이 끝났어.',
+    'no_real_exit': '실제로 사지 않은 포지션의 청산 신호라 실제 매도는 하지 않았어.',
+    'exit_stopped_holding': '봇 코인이 남아 있는데 청산이 멈춰 있어. '
+                            '사람이 확인하기 전에는 팔지 않아. 1시간마다 다시 알려줘.',
+    'bootstrap_short': '지표 준비용 과거 시세를 목표만큼 받지 못했어. '
+                       '최소 기준은 넘어서 그대로 시작했어.',
 }
 
 

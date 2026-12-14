@@ -15,9 +15,11 @@ true, and Bithumb API keys (env BITHUMB_ACCESS_KEY /
 BITHUMB_SECRET_KEY or the bithumb.env file named by live.env_file).
 Any one missing refuses to start. Startup gates, in order:
   (1) keys present,
-  (2) GET /v1/orders/chance: real bid/ask fee must equal config fee
-      and bid min_total must equal config min_order; the chance fee (standard rate) is
-      only logged. The realized fee rate of the coin's finished orders
+  (2) GET /v1/orders/chance: the lookup must succeed and bid
+      min_total must equal config min_order. The chance bid/ask fee is
+      the exchange standard rate, so it is only logged, never compared:
+      the first order goes out without a fee pre-check. The fee is
+      verified on real fills instead: the realized fee rate of the coin's finished orders
       with executed funds (orders.json: TERMINAL_STATES) must be within
       5% of config fee (both cumulative and per settled order).
       Mismatch or startup gate failure on one coin blocks new entries
@@ -79,7 +81,7 @@ from bithumb_api import BithumbApi  # noqa: E402
 from bootstrap_rest import BootstrapError, bootstrap_rest  # noqa: E402
 from broker import LiveBroker, PaperBroker  # noqa: E402
 from failsafe import FailSafe  # noqa: E402
-from feed import BithumbFeed, FeedError  # noqa: E402
+from feed import BithumbFeed, FeedError, SYMBOL_MARK, feed_url_for  # noqa: E402
 from keltner_live import KeltnerEngine, floor_qty  # noqa: E402
 from kill_switch import KillSwitch  # noqa: E402
 from numeric_guard import (NumericError, account_amounts,  # noqa: E402
@@ -103,6 +105,23 @@ except ImportError:  # pragma: no cover
 
 
 MIN_SEED = 10000.0  # smallest seed (capital) the panel may set
+
+# vNEXT (B8): the same alert (kind + text) is sent at most once per this
+# many seconds; repeats in between are counted and the count is added to
+# the next one that goes out.
+ALERT_REPEAT_SECONDS = 3600
+
+# Manual reasons about an exit. They do NOT stop selling by themselves
+# (R1b: the sell behaviour is the same as e6bdcdf1). Whether the exit is
+# really stopped is read from the state _drive_exit acts on, see
+# Bot._exit_stop_state(). While an EXIT_PENDING exists and it is not
+# really stopped, these show as "수동 확인 필요, 원인이 풀리면 매도".
+EXIT_MANUAL = frozenset([
+    'exit_locked_balance', 'exit_duplicate_open', 'exit_storage_frozen',
+    'exit_lookup_limit', 'exit_unmatched_intent', 'exit_ambiguous_intent',
+    'accounts_unavailable_exit', 'exit_persist_failed', 'excess_holding',
+    'exit_order_failed', 'exit_order_not_found', 'exit_order_rejected',
+    'exit_order_limit', 'ledger_flat_on_exit'])
 
 # Reconciliation failures that are not a ledger mismatch: the balance
 # could not be read at all. Entries pause while it lasts and resume
@@ -316,6 +335,17 @@ def is_live_resume(bot, cfg):
             and engine.last_minute is not None)
 
 
+def strategy_params_line(cfg, coin):
+    """One start-log line with the strategy parameters in use (vNEXT A12).
+    Values are shown as configured; nothing is changed or checked here."""
+    p = cfg.get('params', {}) if isinstance(cfg, dict) else {}
+    return ('%s strategy params: ema_period=%s atr_period=%s multiplier=%s '
+            'stop_atr=%s risk=%s fee=%s slippage=%s min_order=%s'
+            % (coin, p.get('ema_period'), p.get('atr_period'),
+               p.get('multiplier'), p.get('stop_atr'), cfg.get('risk'),
+               cfg.get('fee'), cfg.get('slippage'), cfg.get('min_order')))
+
+
 def make_engine(cfg, live=False):
     p = cfg['params']
     capital = cfg['live']['capital'] if live else cfg['capital']
@@ -368,6 +398,18 @@ def coin_config(cfg, coin):
             out[key].update(value)
         else:
             out[key] = value
+    # vNEXT (A8): without its own feed.url the coin inherited the BTC
+    # candle URL. A Bithumb candlestick URL is rebuilt for this coin; an
+    # explicit coins.<coin>.feed.url is kept (and checked in Bot).
+    feed = out.get('feed')
+    over_feed = over.get('feed') if isinstance(over.get('feed'), dict) else {}
+    if (isinstance(feed, dict) and 'url' not in over_feed
+            and isinstance(feed.get('url'), str)
+            and SYMBOL_MARK in feed['url']):
+        head, tail = feed['url'].split(SYMBOL_MARK, 1)
+        rest = tail.split('/', 1)[1] if '/' in tail else ''
+        feed['url'] = (head + SYMBOL_MARK + coin.upper() + '_KRW'
+                       + ('/' + rest if rest else ''))
     return out
 
 
@@ -587,8 +629,15 @@ class Bot:
         self.store = StateStore(state_dir)
         self.state_dir = state_dir
         self.broker = PaperBroker(cfg['fee'], cfg['slippage'])
-        self.feed = BithumbFeed(cfg['feed']['url'], cfg['feed']['timeout'],
+        try:
+            feed_url = feed_url_for(cfg['feed'].get('url'), coin)
+        except ValueError as exc:
+            # vNEXT (A8): a REST candle URL for another coin would feed
+            # this coin's engine the wrong market. Refuse this coin.
+            raise SystemExit('refusing to start %s: %s' % (coin, exc))
+        self.feed = BithumbFeed(feed_url, cfg['feed']['timeout'],
                                 cfg['feed']['max_retries'])
+        print(strategy_params_line(cfg, coin))
         self.engine = None
         self.logged_fills = 0
         self.logged_trades = 0
@@ -606,6 +655,7 @@ class Bot:
         self._logged_alerts = 0
         self._dust_alerted_for = None
         self.pending_events = []  # bot-level rows for events.jsonl
+        self._alert_last = {}  # (kind, detail) -> [last sent ts, suppressed]
         # -- live-only state (paper mode never touches it) -------------
         self.power = True
         self.live_halted = False
@@ -617,6 +667,7 @@ class Bot:
         self._failsafe_alerted = False
         self._pre_poll_cash = None
         self._pre_poll_qty = None
+        self._pre_poll_pos_id = None  # engine position before this poll
         self.api = None
         self.machine = None
         self.recovery = None
@@ -1151,6 +1202,27 @@ class Bot:
                         next_risk = qty * dist
         manual_reasons = (self.recovery.manual_reasons()
                           if self.recovery is not None else [])
+        # vNEXT (B7): the real-ledger side, which can block entries or
+        # stop an exit without any live_halted flag.
+        entry_block = None
+        exit_pending = False
+        owned_qty = None
+        no_real = False
+        if self.recovery is not None:
+            try:
+                entry_block = self.recovery.entry_block_reason()
+                exit_pending = self.recovery.exit_pending is not None
+                owned_qty = self.recovery.owned_qty()
+                no_real = self._no_real_exit(self._position_id())
+            except Exception:
+                entry_block = entry_block or 'ledger_unreadable'
+        try:
+            exit_stopped = self._exit_stop_state()
+        except Exception:
+            exit_stopped = []
+        exit_waiting = (sorted(r for r in manual_reasons
+                               if r in EXIT_MANUAL and r not in exit_stopped)
+                        if exit_pending and not exit_stopped else [])
         return {
             'coin': self.coin,
             'live': self.live,
@@ -1179,7 +1251,17 @@ class Bot:
                            and self.kill_switch.active()),
             'halted': bool(self.live_halted or self._fee_halted
                            or self.coin_status != COIN_STATE_OK
-                           or manual_reasons or self._save_error),
+                           or manual_reasons or self._save_error
+                           or entry_block),
+            'entry_block': entry_block,
+            'exit_pending': exit_pending,
+            'exit_stopped': exit_stopped,
+            'exit_waiting': exit_waiting,
+            'exit_coins_left': bool(
+                owned_qty is not None
+                and owned_qty > owned_tolerance(self.coin, owned_qty)),
+            'owned_qty': owned_qty,
+            'no_real_position': no_real,
             'halt_reason': self.live_halt_reason,
             'fee_halted': bool(self._fee_halted),
             'manual_reasons': manual_reasons,
@@ -1323,8 +1405,28 @@ class Bot:
 
     # -- alerts / feeds ------------------------------------------------
     def _alert(self, kind, detail):
-        """Send (or log, when Telegram is unconfigured) one fault alert."""
+        """Send (or log, when Telegram is unconfigured) one fault alert.
+
+        vNEXT (B8): an identical alert (same kind and text) within
+        ALERT_REPEAT_SECONDS is not sent again; it is counted, and the
+        count is shown on the next identical alert that goes out."""
         detail = self.tag + str(detail)
+        key = (kind, detail)
+        now = time.time()
+        last = self._alert_last.get(key)
+        if last is not None and now - last[0] < ALERT_REPEAT_SECONDS:
+            last[1] += 1
+            print('alert [' + kind + '] repeat suppressed: '
+                  + str(detail)[:120])
+            return False
+        if last is not None and last[1]:
+            detail += ' (같은 알림 %d번 생략)' % last[1]
+        self._alert_last[key] = [now, 0]
+        if len(self._alert_last) > 500:
+            oldest = sorted(self._alert_last.items(),
+                            key=lambda kv: kv[1][0])[:100]
+            for k, _ in oldest:
+                self._alert_last.pop(k, None)
         ok, reason = self.alerts.send(kind, detail, coin=self.coin)
         if not ok:
             print('alert [' + kind + '] not sent (' + reason + '): '
@@ -1454,8 +1556,11 @@ class Bot:
         if self.coin != 'BTC':
             source = 'rest'  # the parquet loader reads BTC files only
         if source == 'rest':
+            report = {}
             try:
-                n = bootstrap_rest(self.engine, market='KRW-' + self.coin)
+                n = bootstrap_rest(self.engine, market='KRW-' + self.coin,
+                                   report=report)
+                self._report_bootstrap(report)
             except BootstrapError as exc:
                 self._alert('state_corrupt', 'REST bootstrap failed: '
                             + str(exc)[:200])
@@ -1472,6 +1577,36 @@ class Bot:
         self._persist()
         return 'bootstrapped'
 
+    def _report_bootstrap(self, report):
+        """vNEXT (A5): log the warm-up length; alert when it is short of
+        the target but above the minimum (the start goes on)."""
+        if not isinstance(report, dict) or not report:
+            return
+        print('%s REST warm-up: %s of %s minutes%s' % (
+            self.coin, report.get('minutes'), report.get('target'),
+            (' (short: %s)' % report.get('reason')) if report.get('short')
+            else ''))
+        if report.get('short'):
+            self._alert('bootstrap_short', '%s/%s minutes (%s)' % (
+                report.get('minutes'), report.get('target'),
+                report.get('reason')))
+
+    def _drop_stale_no_real_mark(self):
+        """R1/R2: prune "no real entry" marks only after state.json was
+        written. Kept: the saved engine position's mark and any mark newer
+        than the saved last minute (both can still be replayed after a
+        restart). A pending.json write failure here keeps every mark."""
+        rec = self.recovery
+        if rec is None:
+            return
+        try:
+            rec.prune_no_real_entries(self._position_id(),
+                                      getattr(self.engine, 'last_minute',
+                                              None))
+        except Exception as exc:
+            print('no-real-entry prune failed (marks kept): '
+                  + type(exc).__name__)
+
     def _persist(self):
         state = self.engine.state()
         # Explicit live marker: after a panel seed change the capital
@@ -1479,6 +1614,7 @@ class Bot:
         # must not make a live state look like a paper state.
         state['live'] = bool(self.live)
         self.store.save(state)
+        self._drop_stale_no_real_mark()
         self.store.append_fills(self.engine.fills[self.logged_fills:])
         self.store.append_trades(self.engine.trades[self.logged_trades:])
         self.store.append_events(self.engine.log[self.logged_events:])
@@ -1561,8 +1697,7 @@ class Bot:
     def _manual(self, reason, detail):
         """Flag a condition that only a person may clear, halt entries."""
         if self.recovery.flag_manual(reason):
-            self._alert('order_unknown', 'manual check: ' + reason + ' '
-                        + str(detail)[:200])
+            self._alert('manual_hold', reason + ' ' + str(detail)[:200])
         self.live_halted = True
         self.live_halt_reason = self.live_halt_reason or reason
         self._set_coin_status(COIN_STATE_MONITOR_RECOVERY)
@@ -1683,12 +1818,27 @@ class Bot:
         added_manual = False
         if self.recovery is not None:
             added_manual = self.recovery.flag_manual('order_state_unknown')
-        if new_items and (added_manual or had_prior_in_run or self.recovery is None):
+        # vNEXT (B8): the alerted signatures are kept in pending.json, so
+        # after a restart a NEW anomaly is alerted even though the manual
+        # flag was already set, and an old one is not alerted again.
+        never_alerted = []
+        if self.recovery is not None and new_items:
+            try:
+                fresh = set(self.recovery.new_anomaly_sigs(
+                    [item['sig'] for item in new_items]))
+                never_alerted = [i for i in new_items if i['sig'] in fresh]
+            except Exception:
+                never_alerted = list(new_items)
+        if new_items and (added_manual or had_prior_in_run
+                          or self.recovery is None or never_alerted):
+            show = (new_items if (added_manual or had_prior_in_run
+                                  or self.recovery is None)
+                    else never_alerted)
             exits_blocked = bool(self._orders_file_corrupt
                                  and self._exit_intents_corrupt)
             self._alert('order_state_unknown',
                         self._format_order_anomaly_detail(
-                            new_items, anomalies, exits_blocked=exits_blocked))
+                            show, anomalies, exits_blocked=exits_blocked))
         return True
 
     def _recovery_adopt(self):
@@ -1709,13 +1859,41 @@ class Bot:
         if rec.has_pending():
             print('restart: PENDING present -> exit-only mode, no new entries')
 
-    def _execute_live_fill(self, fill, expected_cash, expected_qty):
+    @staticmethod
+    def _time_key(t):
+        return t.isoformat() if hasattr(t, 'isoformat') else str(t)
+
+    def _skip_entry(self, fill, why, alert_kind=None, alert_detail=None):
+        """vNEXT (B1): the real entry for this engine fill is not sent.
+        The engine still holds the position, so record (persisted) that
+        it has no real coins: its exit then sells nothing. Alert once."""
+        key = self._time_key(fill.get('time'))
+        new = False
+        try:
+            if self.recovery.entry_pending is None:
+                # R1: with an ENTRY_PENDING the replayed position may be
+                # the one whose real order is in flight: never mark it.
+                new = self.recovery.mark_no_real_entry(key, why,
+                                                       fill.get('time'))
+        except Exception as exc:
+            print('no-real-entry mark failed: ' + type(exc).__name__)
+        if alert_kind is not None:
+            self._alert(alert_kind, alert_detail)
+        if new:
+            self._alert('entry_skipped', 'reason=' + str(why))
+        print('entry skipped (' + str(why) + '): position ' + key
+              + ' has no real coins')
+
+    def _execute_live_fill(self, fill, expected_cash, expected_qty,
+                           position_key=None):
         """Place the real order for one engine fill.
 
         Entry: ENTRY_PENDING is committed before the order (8.1).
         Exit: EXIT_PENDING is committed before the order (2.1) and sold
         as min(available, bot-owned) (4.1). Returns
         (ok, new_expected_cash, new_expected_qty).
+        position_key: entry time (ISO) of the engine position an exit
+        fill closes, when known (vNEXT B1).
         """
         side = 'bid' if fill['side'] == 'buy' else 'ask'
         reason = fill['reason']
@@ -1724,16 +1902,18 @@ class Bot:
         if kind == 'entry':
             self._check_order_records()
             if not self.power:
-                self._alert('order_failed', 'entry blocked: power off')
+                self._skip_entry(fill, 'power_off')
                 return False, expected_cash, expected_qty
             if self.kill_switch is not None and self.kill_switch.blocks_entry():
-                self._alert('kill_switch', 'entry blocked: kill switch active')
+                self._skip_entry(fill, 'paused')
                 return False, expected_cash, expected_qty
             block = self.recovery.entry_block_reason()
             if (block is not None or self.live_halted
                     or (self.failsafe is not None
                         and self.failsafe.blocks_entry())):
                 print('entry blocked: ' + str(block or 'halted'))
+                self._skip_entry(fill, 'blocked:' + str(
+                    block or self.live_halt_reason or 'failsafe'))
                 return False, expected_cash, expected_qty
         ok, detail = self._reconcile_now(expected_cash, expected_qty)
         if not ok:
@@ -1744,15 +1924,18 @@ class Bot:
                     # do not latch a halt. The signal is gone, but the
                     # next one trades normally once reads recover.
                     self._halt_mismatch_once('before order', detail)
+                    self._skip_entry(fill, 'balance_unavailable')
                     return False, expected_cash, expected_qty
                 self._halt_live('reconcile_mismatch', 'reconcile_mismatch',
                                 'balance mismatch before order: '
                                 + str(detail.get('reason')))
+                self._skip_entry(fill, 'reconcile_mismatch')
                 return False, expected_cash, expected_qty
             self._halt_mismatch_once('before exit', detail)
         if kind == 'entry':
             return self._start_entry(fill, side, expected_cash, expected_qty)
-        return self._start_exit(fill, kind, expected_cash, expected_qty)
+        return self._start_exit(fill, kind, expected_cash, expected_qty,
+                                position_key=position_key)
 
     def _start_entry(self, fill, side, expected_cash, expected_qty):
         qty_or_total = int(round(fill['qty'] * fill['fill_price']))
@@ -1795,8 +1978,11 @@ class Bot:
         self.recovery.book(order)
         self._settle_shared(order)
         self._verify_fee_rate()
-        if order['state'] == 'FILLED':
+        if self._entry_done(order):
+            if self._cancel_fill_off(order, fill.get('qty')):
+                return False, expected_cash, expected_qty
             self.recovery.clear_entry()
+            self._alert_entry_filled(order)
             return self._entry_fill_result(order, fill,
                                            expected_cash, expected_qty)
         if order['state'] in ('SUBMITTED', 'PARTIAL'):
@@ -1816,6 +2002,50 @@ class Bot:
         self._manual('entry_' + order['state'].lower(),
                      order.get('last_error'))
         return False, expected_cash, expected_qty
+
+    @staticmethod
+    def _entry_done(order):
+        """vNEXT (B2): an entry is finished and filled when it is FILLED,
+        or CANCELLED with an executed part (a market buy by KRW total
+        can end 'cancel' after spending all but a remainder)."""
+        if not isinstance(order, dict):
+            return False
+        state = order.get('state')
+        if state == 'FILLED':
+            return True
+        if state == 'CANCELLED':
+            filled = _real_number(order.get('filled_qty'))
+            return filled is not None and filled > 0.0
+        return False
+
+    def _cancel_fill_off(self, order, paper_qty):
+        """R1 (B2): a CANCELLED entry with a fill outside the existing
+        quantity tolerance is not taken as filled. ENTRY_PENDING stays and
+        a manual check is flagged (shown on the panel). Tolerance values
+        are unchanged (qty_tolerance_for). Returns True when off."""
+        if not isinstance(order, dict) or order.get('state') != 'CANCELLED':
+            return False
+        filled = _real_number(order.get('filled_qty'))
+        paper = _real_number(paper_qty)
+        if filled is None or paper is None or paper <= 0.0:
+            off = True
+        else:
+            off = abs(filled - paper) > qty_tolerance_for(self.coin, paper)
+        if off:
+            self._manual('entry_ledger_mismatch',
+                         'cancelled entry filled %s vs paper %s; '
+                         'ENTRY_PENDING kept' % (filled, paper))
+        return off
+
+    def _alert_entry_filled(self, order):
+        qty = _real_number(order.get('filled_qty'))
+        avg = _real_number(order.get('avg_price'))
+        detail = 'qty=%s avg=%s' % (
+            ('%.8f' % qty) if qty is not None else '?',
+            format(int(round(avg)), ',') if avg else '?')
+        if order.get('state') == 'CANCELLED':
+            detail += ' (rest of the order cancelled)'
+        self._alert('entry_filled', detail)
 
     def _entry_fill_result(self, order, fill, expected_cash, expected_qty):
         filled = order['filled_qty']
@@ -1839,12 +2069,43 @@ class Bot:
         expected_qty += filled
         return True, expected_cash, expected_qty
 
-    def _start_exit(self, fill, kind, expected_cash, expected_qty):
+    def _no_real_exit(self, position_key):
+        """vNEXT (B1): True when this exit closes an engine position whose
+        real entry was skipped AND the bot holds nothing real: no
+        bot-owned quantity, no ENTRY_PENDING, no open entry order. Any
+        sign of real coins keeps the normal exit path."""
+        rec = self.recovery
+        if not position_key or not rec.no_real_entry_for(position_key):
+            return False
+        if rec.entry_pending is not None or rec.exit_pending is not None:
+            return False
+        owned = rec.owned_qty()
+        if owned > owned_tolerance(self.coin, owned):
+            return False
+        for o in self.machine.orders.values():
+            if (isinstance(o, dict) and o.get('kind') == 'entry'
+                    and o.get('state') in OPEN_STATES):
+                return False
+        return True
+
+    def _start_exit(self, fill, kind, expected_cash, expected_qty,
+                    position_key=None):
         rec = self.recovery
         if rec.exit_pending is not None:
             # 2.2 / 9.1: one exit at a time. The open EXIT_PENDING already
             # covers this position; the engine signal does not create one.
             print('exit signal ignored: EXIT_PENDING already present')
+            return True, expected_cash, expected_qty
+        if self._no_real_exit(position_key):
+            # The real entry of this position was never sent: nothing to
+            # sell, no backfill, no EXIT_PENDING. R1: the mark is NOT
+            # cleared here. state.json still holds the position until
+            # _persist() runs; a restart in between replays this exit and
+            # must find the mark again. _persist() clears it once the
+            # saved engine no longer holds this position.
+            self._alert('no_real_exit', 'position ' + str(position_key)
+                        + ' ' + kind)
+            print('exit of a position without real coins: no order')
             return True, expected_cash, expected_qty
         if rec.is_ledger_empty() and fill['qty'] > 0:
             # Pre-phase-2 holding: adopt the quantity once, flagged.
@@ -1877,6 +2138,67 @@ class Bot:
         return float(ex['paper_price'])
 
     def _drive_exit(self, poll=True):
+        """One step of an EXIT_PENDING (see _drive_exit_step), then the
+        repeat alert while the exit is really stopped with coins held."""
+        try:
+            self._drive_exit_step(poll=poll)
+        finally:
+            self._remind_exit_stop()
+
+    def _exit_stop_state(self):
+        """R1b (B7): why the exit really sends no new sell until a person
+        acts, read from the same state _drive_exit_step reads (not from the
+        manual reason names). [] when it is not stopped, or is only waiting
+        (open order, lock, balance read, storage) and sells again by itself.
+        - an exit order record is invalid: returns before any sell
+        - an exit order is FAILED / NOT_FOUND (rejected ones are FAILED):
+          the loop returns at it on every poll (7.5, 7.2)
+        - MAX_EXIT_ORDERS reached: no remainder order any more
+        - ledger flat at the exit signal: nothing bot-owned, no EXIT_PENDING
+        """
+        rec = self.recovery
+        if rec is None:
+            return []
+        ex = rec.exit_pending
+        if ex is None:
+            return (['ledger_flat_on_exit']
+                    if 'ledger_flat_on_exit' in rec.manual_reasons() else [])
+        orders = [self.machine.get(lid) for lid in ex['local_ids']]
+        if any(o is not None and not is_valid_order_record(o)
+               for o in orders):
+            return ['order_state_unknown']
+        if any(isinstance(o, dict) and o.get('state') in OPEN_STATES
+               for o in orders):
+            return []
+        out = sorted(set('exit_order_' + o['state'].lower() for o in orders
+                         if isinstance(o, dict)
+                         and o.get('state') in ('FAILED', 'NOT_FOUND')))
+        if out:
+            return out
+        if len(ex['local_ids']) >= MAX_EXIT_ORDERS:
+            return ['exit_order_limit']
+        return []
+
+    def _remind_exit_stop(self):
+        """R1b (N3): while the exit is really stopped and bot-owned coins
+        are still held, alert every poll; _alert sends the same text at
+        most once per ALERT_REPEAT_SECONDS (B8), so it repeats hourly
+        instead of once."""
+        rec = self.recovery
+        if rec is None or rec.exit_pending is None:
+            return
+        try:
+            stopped = self._exit_stop_state()
+            owned = rec.owned_qty()
+        except Exception:
+            return
+        if stopped and owned > owned_tolerance(self.coin, owned):
+            self._alert('exit_stopped_holding', 'reason='
+                        + ','.join(stopped)
+                        + ' bot-owned coins still held; no sell until a '
+                        'person checks')
+
+    def _drive_exit_step(self, poll=True):
         """One step of an EXIT_PENDING: resolve its orders (7.1, 7.4),
         complete it if A~G hold, otherwise send the next remainder order
         (7.6) when the exchange allows it."""
@@ -2045,6 +2367,10 @@ class Bot:
         rec.clear_exit()
         if owned <= tol:
             rec.reset_cycle()  # 3.3: drift reset only when flat
+        self._alert('exit_completed', '%s %s avg=%s%s' % (
+            ex['kind'], ex['exit_id'],
+            format(int(round(ref)), ',') if ref else '?',
+            '' if owned <= tol else ' (dust left)'))
         self.pending_events.append({'time': datetime.utcnow(),
                                     'event': 'exit_completed',
                                     'side': 'ask', 'notional': 0,
@@ -2078,8 +2404,14 @@ class Bot:
             order = self.machine.get(ep_lid) if ep_lid else None
             if isinstance(order, dict):
                 order_state = order.get('state')
-                if order_state == 'FILLED':
+                led = self.recovery.data['ledger']['orders'].get(ep_lid) or {}
+                if (self._entry_done(order)
+                        and self._cancel_fill_off(order,
+                                                  led.get('paper_qty'))):
+                    pass  # stays pending, manual check flagged
+                elif self._entry_done(order):
                     self.recovery.clear_entry()
+                    self._alert_entry_filled(order)
                     if (self.live_halted and self.live_halt_reason
                             in ('order_unknown', 'order_failed')
                             and not self.recovery.manual_reasons()
@@ -2149,10 +2481,20 @@ class Bot:
         """Execute real orders for this poll's new engine fills."""
         expected_cash = self._pre_poll_cash
         expected_qty = self._pre_poll_qty
+        # The engine position each exit closes: the one open before this
+        # poll, or the latest entry inside this batch.
+        position_key = self._pre_poll_pos_id
         for fill in new_fills:
+            this_key = position_key
+            if fill.get('side') == 'buy':
+                this_key = self._time_key(fill.get('time'))
+                position_key = this_key
+            else:
+                position_key = None
             try:
                 ok, expected_cash, expected_qty = self._execute_live_fill(
-                    fill, expected_cash, expected_qty)
+                    fill, expected_cash, expected_qty,
+                    position_key=this_key)
             except Exception as exc:
                 # v1.0.8 (item 5): the old loop let this propagate and the
                 # rest of the batch was lost (the engine had already moved
@@ -2209,6 +2551,7 @@ class Bot:
         if self.live:
             self._pre_poll_cash = self.engine.cash
             self._pre_poll_qty = self.engine.qty
+            self._pre_poll_pos_id = self._position_id()
             ok, detail = self._reconcile_now(self._pre_poll_cash,
                                              self._pre_poll_qty)
             if not ok:
@@ -2243,7 +2586,7 @@ class Bot:
         self.start_panel()
         poll = self.cfg['feed']['poll_seconds']
         while not self.stop_requested:
-            self.poll_once()
+            poll_isolated(self)  # vNEXT (B10): an exception never ends the loop
             if once:
                 break
             deadline = time.time() + poll
@@ -2497,8 +2840,10 @@ def start_btc_live(bot, cfg, args, shared):
     else:
         source = cfg.get('bootstrap', {}).get('source', 'parquet')
         if source == 'rest':
+            report = {}
             try:
-                n = bootstrap_rest(bot.engine)
+                n = bootstrap_rest(bot.engine, report=report)
+                bot._report_bootstrap(report)
             except BootstrapError as exc:
                 bot._alert('state_corrupt', 'REST bootstrap failed: '
                            + str(exc)[:200])
@@ -2744,7 +3089,10 @@ def start_eth_live(eth, btc, http_get=None, sleep=None):
 
     first = gates()
     engine = make_engine(cfg, live=True)
-    bootstrap_rest(engine, market='KRW-ETH', http_get=http_get, sleep=sleep)
+    report = {}
+    bootstrap_rest(engine, market='KRW-ETH', http_get=http_get, sleep=sleep,
+                   report=report)
+    eth._report_bootstrap(report)
     second = gates()  # the account may have moved during the bootstrap
     if second != first:
         _refuse_eth('account changed during the allocation check; '
@@ -2837,10 +3185,9 @@ def run_coins(btc, eth, eth_reason=None, once=False, panel=None):
         for b in bots:
             if any(x.stop_requested for x in bots):
                 break
-            if len(bots) == 1:
-                b.poll_once()  # ETH not running: BTC behaves as before
-            else:
-                poll_isolated(b)
+            # vNEXT (B10): one coin too; a poll exception halts entries
+            # (alert once) and the loop keeps polling for exits.
+            poll_isolated(b)
         if once:
             break
         deadline = time.time() + poll

@@ -9,6 +9,16 @@ written atomically (temp file + fsync + os.replace):
   ledger         real-fill ledger of the current cycle (3.1), per local_id
   drift          cumulative drift in KRW (3.3) and its flags
   manual         reasons waiting for a person; never cleared automatically
+  no_real_entries (vNEXT R2) every engine position whose real entry was
+                 skipped (pause, entry block, balance read failure), keyed
+                 by position id: its exit sells nothing and leaves no
+                 EXIT_PENDING. Pruned only after state.json was saved, see
+                 prune_no_real_entries().
+  no_real_entry  (vNEXT) the latest of those marks, the single-mark form
+                 written before R2. Still read (and kept in step) so an
+                 older pending.json, or an older bot, sees the same mark.
+  alerted_anomalies (vNEXT) order-record anomaly signatures already alerted,
+                 so a restart alerts only new ones
 
 Rules enforced here (not in the bot):
 - A pending record is committed before the order it describes is sent.
@@ -25,6 +35,7 @@ at most 3 exit orders per exit (7.6 remainder orders).
 """
 
 import json
+from datetime import datetime
 import math
 import os
 
@@ -60,7 +71,10 @@ def _blank():
     return {'exit_pending': None, 'entry_pending': None,
             'ledger': {'orders': {}, 'backfilled': False},
             'drift': {'total': 0.0, 'unknown': False},
-            'manual': []}
+            'manual': [],
+            'no_real_entry': None,
+            'no_real_entries': {},
+            'alerted_anomalies': []}
 
 
 class Recovery:
@@ -121,6 +135,11 @@ class Recovery:
                      paper_qty, paper_price):
         if self.entry_pending is not None:
             raise RuntimeError('ENTRY_PENDING already present')
+        # A real entry for this position: a stale "no real entry" mark of
+        # the SAME position must never suppress its exit (R2: only that
+        # mark; marks of other positions may still be replayed after a
+        # failed state.json save and are pruned by prune_no_real_entries).
+        self._drop_marks([str(position_id)] if position_id else [])
         self.data['entry_pending'] = {
             'local_id': local_id, 'target_total': target_total,
             'signal_time': str(signal_time), 'position_id': position_id,
@@ -179,6 +198,111 @@ class Recovery:
 
     def manual_reasons(self):
         return list(self.data['manual'])
+
+    # -- skipped real entries (vNEXT) ------------------------------------
+    def _marks(self):
+        """Position id -> mark, the R2 history plus a legacy single mark."""
+        marks = self.data.get('no_real_entries')
+        if not isinstance(marks, dict):
+            marks = self.data['no_real_entries'] = {}
+        legacy = self.data.get('no_real_entry')
+        if (isinstance(legacy, dict) and legacy.get('position_id')
+                and str(legacy['position_id']) not in marks):
+            marks[str(legacy['position_id'])] = dict(legacy)
+        return marks
+
+    def _sync_legacy(self):
+        marks = self.data.get('no_real_entries') or {}
+        if not marks:
+            self.data['no_real_entry'] = None
+            return
+        latest = max(marks)
+        self.data['no_real_entry'] = dict(marks[latest], position_id=latest)
+
+    def mark_no_real_entry(self, position_key, reason, when=None):
+        """Record that the engine position `position_key` has no real
+        coins (its real entry was never sent). Persisted; returns True
+        when the mark is new. R2: a new mark never replaces an older
+        one; each position keeps its own mark."""
+        if not position_key:
+            return False
+        key = str(position_key)
+        marks = self._marks()
+        if key in marks:
+            return False
+        marks[key] = {'position_id': key, 'reason': str(reason)[:80],
+                      'marked_at': str(when) if when else None}
+        self._sync_legacy()
+        self.save()
+        return True
+
+    def no_real_entry_for(self, position_key):
+        if not position_key:
+            return False
+        return str(position_key) in self._marks()
+
+    def no_real_keys(self):
+        return sorted(self._marks())
+
+    def _drop_marks(self, keys):
+        marks = self._marks()
+        gone = [k for k in keys if k in marks]
+        for k in gone:
+            del marks[k]
+        legacy = self.data.get('no_real_entry')
+        if gone or (isinstance(legacy, dict)
+                    and str(legacy.get('position_id')) not in marks):
+            self._sync_legacy()
+        return bool(gone)
+
+    def clear_no_real_entry(self, position_key=None):
+        """Drop one position's mark, or all marks when no key is given."""
+        keys = (list(self._marks()) if position_key is None
+                else [str(position_key)])
+        if self._drop_marks(keys):
+            self.save()
+
+    def prune_no_real_entries(self, keep_key, saved_upto):
+        """R2: called right after state.json was written. The saved engine
+        can replay only the exit of its own position (keep_key) and of
+        positions opened after its last minute (saved_upto). Every other
+        mark belongs to a position that can never exit again: drop it.
+        Marks whose time cannot be read, or any mark when saved_upto is
+        unknown, are kept (the safe side). After a successful save at most
+        the current position's mark is left, so no size cap is needed.
+        A failed pending.json write leaves the marks on disk (safe)."""
+        if saved_upto is None:
+            return False
+        drop = []
+        for key in list(self._marks()):
+            if keep_key is not None and key == str(keep_key):
+                continue
+            try:
+                when = datetime.fromisoformat(key)
+            except (TypeError, ValueError):
+                continue
+            try:
+                if when <= saved_upto:
+                    drop.append(key)
+            except TypeError:
+                continue
+        if self._drop_marks(drop):
+            self.save()
+            return True
+        return False
+
+    # -- order-record anomaly alerts (vNEXT) -----------------------------
+    def new_anomaly_sigs(self, sigs):
+        """Return the signatures never alerted before and remember them."""
+        known = self.data.setdefault('alerted_anomalies', [])
+        if not isinstance(known, list):
+            known = self.data['alerted_anomalies'] = []
+        new = [s for s in sigs if s not in known]
+        if new:
+            known.extend(new)
+            del known[:-200]
+            self.save()
+        return new
 
     # -- real-fill ledger (3.1) ----------------------------------------
     def register_order(self, local_id, kind, req, paper_qty, paper_price):

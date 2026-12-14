@@ -151,7 +151,40 @@ def _halt_tags(snap):
         tags.append('청산 보류(저장 파일 손상)')
     if 'reconcile_mismatch' in reason or 'ledger_mismatch' in reason:
         tags.append('잔고 불일치')
+    # vNEXT (B7): the real ledger's own entry block.
+    block = str(snap.get('entry_block') or '')
+    block_tag = _ENTRY_BLOCK_KO.get(block)
+    if block_tag is None and block.startswith('manual:') and not manual:
+        block_tag = '수동 확인 필요'
+    if block_tag and block_tag not in tags:
+        tags.append(block_tag)
+    if not tags and reason:
+        tags.append(reason[:40])
     return tags
+
+
+_ENTRY_BLOCK_KO = {
+    'entry_pending': '매수 결과 확인 중',
+    'exit_pending': '매도 진행 중',
+    'cumulative_drift': '누적 체결 차이 초과',
+    'ledger_unreadable': '실장부 읽기 실패',
+}
+
+
+def _exit_tail(snap):
+    """How the exit side stands, for the halt line."""
+    if snap.get('exits_blocked'):
+        return ' (신규 청산도 저장 복구 전까지 중단)'
+    if snap.get('exit_stopped'):
+        return ' (청산 멈춤: 수동 확인 필요 - %s)' % ', '.join(
+            snap['exit_stopped'][:3])
+    if snap.get('exit_waiting'):
+        if snap.get('exit_coins_left', True):
+            return (' (수동 확인 필요, 원인이 풀리면 매도 - %s)'
+                    % ', '.join(snap['exit_waiting'][:3]))
+        return (' (수동 확인 필요 - %s, 봇 코인은 다 팔았어)'
+                % ', '.join(snap['exit_waiting'][:3]))
+    return ' (청산은 계속 실행)'
 
 
 def _dist_text(level, price):
@@ -206,6 +239,10 @@ def _coin_block(snap):
                      % (fmt_won(pos.get('entry')),
                         fmt_won(pos.get('stop')),
                         fmt_qty(pos.get('qty')), coin))
+        if snap.get('no_real_position'):
+            lines.append('  (실물 없음: 실제 매수를 건너뛴 장부 포지션)')
+    if snap.get('exit_stopped'):
+        lines.append('  청산 멈춤: 수동 확인 필요')
     if snap.get('ready'):
         lines.extend(_level_lines(snap, '  '))
     seed_line = '  시드 %s · 현금 %s' % (fmt_won(snap.get('capital')),
@@ -249,6 +286,15 @@ def build_coin_view(snap, others=()):
                         fmt_qty(pos.get('qty')), coin,
                         (' (' + fmt_pct(pct) + ')') if pct is not None
                         else ''))
+        if snap.get('no_real_position'):
+            lines.append('실물 없음: 실제 매수를 건너뛴 장부 포지션이라 '
+                         '청산 때 실제로 팔지 않아.')
+    owned = snap.get('owned_qty')
+    if owned is not None and snap.get('live') and (
+            owned > 0 or snap.get('exit_pending')):
+        lines.append('실제 보유(봇 장부) %s %s%s'
+                     % (fmt_qty(owned), coin,
+                        ' · 매도 진행 중' if snap.get('exit_pending') else ''))
     if snap.get('ready'):
         lines.extend(_level_lines(snap, ''))
         if not pos and snap.get('next_buy_notional'):
@@ -262,9 +308,10 @@ def build_coin_view(snap, others=()):
     lines.append(seed_line)
     tags = _halt_tags(snap)
     if snap.get('halted') and tags:
-        tail = (' (신규 청산도 저장 복구 전까지 중단)'
-                if snap.get('exits_blocked') else ' (청산은 계속 실행)')
-        lines.append('진입 중단 사유: ' + ', '.join(tags) + tail)
+        lines.append('진입 중단 사유: ' + ', '.join(tags) + _exit_tail(snap))
+    elif snap.get('exit_stopped'):
+        lines.append('청산 멈춤: 수동 확인 필요 - '
+                     + ', '.join(snap['exit_stopped'][:3]))
     if snap.get('seed_pending'):
         lines.append('시드 변경 적용 대기 중이야.')
     prefix = coin.lower() + ':'

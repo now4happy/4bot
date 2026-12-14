@@ -25,6 +25,13 @@ base64) instead of PyJWT. The meaning is identical to b_core:
   returns [] and records RL.err.
 - get_ticker(coin): GET https://api.bithumb.com/v1/ticker?markets=KRW-<coin>.
 
+vNEXT (2026-12-14): an order POST that ends in HTTP 5xx, an empty body or
+a body that is not a JSON object is NOT a clean rejection: the exchange
+may have taken the order. place_order / place_order_v2 then return
+(False, '<reason>') -- a string, which the order machine treats as
+UNKNOWN ("may have filled", resolved by lookup, never reordered). Only a
+4xx answer with a JSON error object stays (False, dict) = FAILED.
+
 Differences from b_core (meaning-preserving only):
 - urllib.request instead of requests; no User-Agent header (b_core
   sends none on the private API either).
@@ -154,6 +161,36 @@ def _default_http(method, url, headers, body):
             return exc.code, b''
 
 
+def _is_error_object(parsed):
+    """A confirmable exchange error: {"error": {"name"/"message": ...}}."""
+    if not isinstance(parsed, dict):
+        return False
+    err = parsed.get('error')
+    return (isinstance(err, dict)
+            and bool(err.get('name') or err.get('message')))
+
+
+def _order_reply(ok, status, parsed, id_keys=('uuid',)):
+    """(ok, result) for an order POST.
+
+    - 2xx with a JSON object holding an order id -> (True, parsed).
+    - 4xx with a real error object {"error": {name|message}} ->
+      (False, parsed): a clean rejection (FAILED).
+    - Anything else -- 5xx, no status, empty or unparseable body, an
+      empty or id-less 2xx object, an empty 4xx object -- cannot be
+      confirmed either way: (False, str) so the order stays UNKNOWN
+      ("may have filled", resolved by lookup, never reordered).
+    """
+    if ok:
+        if isinstance(parsed, dict) and any(parsed.get(k) for k in id_keys):
+            return True, parsed
+        return False, ('bithumb_http_%s_no_order_id_maybe_filled' % status)
+    if (isinstance(status, int) and 400 <= status < 500
+            and _is_error_object(parsed)):
+        return False, parsed
+    return False, ('bithumb_http_%s_unclear_maybe_filled' % status)
+
+
 class BithumbApi:
     """Bithumb private API, stdlib only. See the module docstring."""
 
@@ -232,7 +269,7 @@ class BithumbApi:
                           ms=int((time.time() - t0) * 1000), audit_ref=aref)
                 except Exception:
                     pass
-            return ok, parsed
+            return _order_reply(ok, status, parsed)
         except Exception as exc:  # no response: may have filled
             if RL is not None:
                 try:
@@ -281,7 +318,7 @@ class BithumbApi:
                           ms=int((time.time() - t0) * 1000))
                 except Exception:
                     pass
-            return ok, parsed
+            return _order_reply(ok, status, parsed, id_keys=('order_id', 'uuid'))
         except Exception as exc:  # no response: may have filled
             if RL is not None:
                 try:
