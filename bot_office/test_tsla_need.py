@@ -1,4 +1,4 @@
-# 메리츠 2번(VR6) 필요 달러에 TSLA v29(meritz_tsla) 필요분 포함 — 시험 (v2.2.2 2026-12-12)
+# VR6 일정과 테슬라 전략 현금 및 계좌 잔액 배정 시험
 # 실서버·네트워크·텔레그램 없이 가짜 폴더(OFFICE_ROOT 대신 R 바꿔치기)와 가짜 함수로만 돈다. 숫자는 전부 자리표시자.
 # 실행: cd bot_office && python3 -I -m unittest test_tsla_need -v
 import json
@@ -115,20 +115,99 @@ class TslaNeedTest(unittest.TestCase):
             self.assertIsNone(ob._tsla_need())
 
 
+    def doc(self, est=1000, vr6=300):
+        with self.r.patch():
+            return _need_doc(est, vr6)
+
+    def line(self, *args):
+        return _meritz(self.doc(*args))[1]
+
+    def test_no_ledger_and_shared_balance(self):
+        self.r.config(auto_fx_enabled=True)
+        doc = self.doc()
+        vr6, tsla = _meritz(doc)
+        self.assertEqual(vr6["need"], 300)
+        self.assertEqual(tsla, dict(label="테슬라", currency="USD", holding=700,
+                                    need=1000, sufficient=False, auto_fx="on"))
+        self.assertEqual(doc["total_need_usd"], 1400)
+        self.assertIn("· 메리츠 테슬라 USD 300 부족", _radar(doc))
+        self.assertIn("📊 [합계] USD 300", _radar(doc))
+        self.assertIn("오늘 계좌 완충", _radar(self.doc(1300)))
+
+    def test_strategy_cash_line(self):
+        self.r.config(pending_seed_usd=1100)
+        self.r.ledger(cash=400)
+        line = self.line()
+        self.assertEqual(line["need"], 500)
+        self.assertEqual(line["auto_fx"], "off")
+        self.assertTrue(line["sufficient"])
+
+    def test_unknown_keeps_line_and_blocks_all_clear(self):
+        for source in ("missing", "invalid", "ledger"):
+            with self.subTest(source=source):
+                if source == "invalid":
+                    self.r.config(initial_seed_usd="abc")
+                if source == "ledger":
+                    self.r.config()
+                    self.r.ledger(0, raw="{")
+                doc = self.doc(2000)
+                vr6, tsla = _meritz(doc)
+                self.assertEqual(vr6["need"], 300)
+                self.assertIsNone(tsla["need"])
+                self.assertIsNone(tsla["sufficient"])
+                self.assertIn("메리츠 테슬라 USD: 확인 불가", _radar(doc))
+                self.assertNotIn("완충", _radar(doc))
+
+    def test_paper_json(self):
+        self.r.config(mode="paper")
+        doc = self.doc()
+        json.dumps(doc, ensure_ascii=False, allow_nan=False)
+        self.assertEqual(_meritz(doc)[1]["need"], 0)
+
+    def test_residual_floor_and_unknown(self):
+        self.r.config()
+        self.assertEqual(self.line(50)["holding"], 0)
+        self.assertIsNone(self.line(None)["holding"])
+        self.assertIsNone(self.line(500, None)["holding"])
+        self.assertEqual(self.line(500, 0)["holding"], 500)
+
+
+class Vr6Dates(unittest.TestCase):
+    def need(self, **dates):
+        plan = dict(status="submitted", end="2026-12-31", mult=2,
+                    parsed={"buys": [{"price": "50"}]})
+        with mock.patch.object(ob, "_fanding_state", return_value=dict(plans={"a": plan}, **dates)), \
+             mock.patch.object(ob, "_vr6_reserved_rows", return_value=None):
+            return ob._fanding_need("VR6", NOW.astimezone(timezone.utc))
+
+    def test_between_dates(self):
+        self.assertEqual(self.need(next_due="2026-12-21", last_done="2026-12-07"), 0)
+
+    def test_due_or_overdue(self):
+        for due in ("2026-12-14", "2026-12-13"):
+            self.assertEqual(self.need(next_due=due, last_done="2026-11-30"), 100)
+
+    def test_advanced_today(self):
+        self.assertEqual(self.need(next_due="2026-12-28", last_done="2026-12-14"), 100)
+
+    def test_fallback(self):
+        self.assertEqual(self.need(last_done="2026-12-07"), 100)
+        self.assertEqual(self.need(next_due="2026-12-21", last_done="bad"), 100)
+
+
 # ---- need_data → need.json 모양 → 레이더 메시지 (기존 형식 유지)
 def _fake_dollar_check(now, info):
     info.update({"toss": mock.Mock(buying_power=lambda c: 0.0), "usd": 500.0, "total": 100.0,
                  "krw_need": None, "master": False})
 
 
-def _need_doc(vr6_holding, fanding, tsla):
+def _need_doc(vr6_holding, fanding):
     with mock.patch.object(ob, "section_dollar_check", _fake_dollar_check), \
          mock.patch.object(ob, "barbell_seed_line", lambda toss, usd: None), \
          mock.patch.object(ob, "meritz_fetch", lambda: [("VR6", {"USD": True}, None)]), \
          mock.patch.object(ob, "_meritz_amount", lambda by, cur, field: vr6_holding), \
          mock.patch.object(ob, "_auto_fx", lambda kind: "off"), \
          mock.patch.object(ob, "_fanding_need", lambda kind, now=None: fanding), \
-         mock.patch.object(ob, "_tsla_need", lambda: tsla), \
          mock.patch.object(ob, "_sgov_need_line", lambda now, h, a: None), \
          mock.patch.object(ob, "kis_balances", lambda: {"USD": 0.0, "KRW": 0.0}), \
          mock.patch.object(ob, "_hantu_need", lambda: 0.0), \
@@ -137,8 +216,8 @@ def _need_doc(vr6_holding, fanding, tsla):
         return ob.need_data(NOW)
 
 
-def _vr6(doc):
-    return next(ln for a in doc["accounts"] if a["name"] == "메리츠" for ln in a["lines"] if ln.get("label") == "VR6")
+def _meritz(doc):
+    return next(a["lines"] for a in doc["accounts"] if a["name"] == "메리츠")
 
 
 def _radar(doc):
@@ -146,52 +225,6 @@ def _radar(doc):
     rows, totals = need_table.build_rows(doc, ncfg, seed_reader=lambda c: {"total": 1.0, "day": 0.1})
     res = {"rows": rows, "totals": totals, "notes": [], "stale": False, "as_of": doc["as_of_kst"]}
     return render.need_message(res, "2026-12-14", "t")
-
-
-class NeedDataVr6Test(unittest.TestCase):
-    def test_vr6_need_includes_tsla(self):
-        doc = _need_doc(vr6_holding=2000.0, fanding=300.0, tsla=1000.0)
-        line = _vr6(doc)
-        self.assertEqual(line["need"], 1300.0)
-        self.assertEqual(line["parts"], {"fanding": 300.0, "tsla": 1000.0})
-        self.assertTrue(line["sufficient"])
-        self.assertEqual(doc["total_need_usd"], 100.0 + 1300.0 + 0.0)   # 토스 100 + VR6 1300 + 한투 0
-
-    def test_tsla_makes_vr6_short_and_radar_shows_it(self):
-        doc = _need_doc(vr6_holding=1000.0, fanding=300.0, tsla=1000.0)   # 팬딩만이면 충분, TSLA 포함하면 300 부족
-        line = _vr6(doc)
-        self.assertFalse(line["sufficient"])
-        msg = _radar(doc)
-        self.assertIn("📡 [계좌별 부족 레이더]", msg)
-        self.assertIn("· 메리츠 VR6 USD 300 부족", msg)
-        self.assertIn("📊 [합계] USD 300", msg)
-        self.assertNotIn("완충", msg)
-
-    def test_all_sufficient_still_all_clear_three_lines(self):
-        doc = _need_doc(vr6_holding=2000.0, fanding=300.0, tsla=1000.0)
-        msg = _radar(doc)
-        lines = msg.split("\n")
-        self.assertEqual(len(lines), 3, msg)
-        self.assertEqual(lines[1], "✅ 오늘 계좌 완충")
-
-    def test_tsla_unknown_makes_vr6_unknown_and_blocks_all_clear(self):
-        doc = _need_doc(vr6_holding=2000.0, fanding=300.0, tsla=None)
-        line = _vr6(doc)
-        self.assertIsNone(line["need"])
-        self.assertIsNone(line["sufficient"])
-        self.assertEqual(line["parts"], {"fanding": 300.0, "tsla": None})
-        msg = _radar(doc)
-        self.assertIn("· 메리츠 VR6 USD: 확인 불가", msg)
-        self.assertNotIn("완충", msg)
-
-    def test_fanding_unknown_still_unknown(self):
-        line = _vr6(_need_doc(vr6_holding=2000.0, fanding=None, tsla=1000.0))
-        self.assertIsNone(line["need"])
-
-    def test_tsla_need_json_serializable(self):
-        doc = _need_doc(vr6_holding=2000.0, fanding=0.0, tsla=0.0)
-        json.dumps(doc, ensure_ascii=False, allow_nan=False)
-        self.assertEqual(_vr6(doc)["need"], 0.0)
 
 
 if __name__ == "__main__":

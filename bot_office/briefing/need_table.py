@@ -184,8 +184,9 @@ def build_rows(data, ncfg, seed_reader=read_soxl3_seed):
 
 
 def collect(cfg, today_kst, need_path, reissue_fn, sleep=time.sleep, dry=False,
-            seed_reader=read_soxl3_seed):
+            seed_reader=read_soxl3_seed, *, refresh=False):
     """필요 달러 표 데이터를 만든다.
+    refresh=True(시간별 감시)는 당일 파일도 한 번 갱신한다.
     재발행 규칙(설계 7절): need.json 없음/깨짐/stale/holding null 이면 1회 재발행 → (선택 대기) → 재독.
     재발행은 호출자가 넘긴 reissue_fn() 만 쓴다 ((ok, msg) 반환). 실제 구현은 run.reissue_cmd: --print stdout JSON 을 검증해\n    need.json 에 직접 쓴다(Q21, 텔레그램 중복 없음).
     reissue_fn 결과에 fanding_causes 속성이 있고 비어 있지 않으면 반환값의 "fanding_causes" 에 넣는다 (진단용)."""
@@ -196,7 +197,7 @@ def collect(cfg, today_kst, need_path, reissue_fn, sleep=time.sleep, dry=False,
     null0 = (data is not None) and has_null_holding(data)
     reissued, reissue_ok = False, None
     causes = []
-    if err or stale0 or null0:
+    if refresh or err or stale0 or null0:
         reissued = True
         if dry:
             notes.append("dry: 재발행 건너뜀")
@@ -211,8 +212,8 @@ def collect(cfg, today_kst, need_path, reissue_fn, sleep=time.sleep, dry=False,
                 d2, e2 = load_need(need_path)
                 if d2 is not None:
                     data, err = d2, None
-                elif data is None:
-                    err = e2
+                elif refresh or data is None:
+                    data, err = None, e2
             else:
                 notes.append("재발행 실패: %s" % msg)   # 기존 파일로 진행, 반복 안 함
     extra = {"fanding_causes": causes} if causes else {}     # 없으면 키 자체를 만들지 않는다

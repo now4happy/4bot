@@ -1,4 +1,4 @@
-# briefing/run.py — 진입점: python3 -m briefing.run [need|all] [--force] [--dry]
+# briefing/run.py — 진입점: python3 -m briefing.run [need|all|need-watch] [--force] [--dry]
 # 한 번 실행이 briefing_latest.json 을 만든다 (설계 6절). 보내는 건 필요 달러(need·streak 알림)뿐이다.
 # 포트폴리오 전환 브리핑은 2026-11-26에 삭제됐다 (풀이님 결정: 메시지 중단 + 코드 삭제).
 # 텔레그램 방: 필요 달러 = paths.telegram_need_cfg (새 봇·새 전용 방). 9번 설정(paths.telegram_cfg)은
@@ -29,7 +29,7 @@ def load_config(path=None):
 
 def parse_args(argv):
     ap = argparse.ArgumentParser(prog="briefing.run")
-    ap.add_argument("stage", nargs="?", default="all", choices=["need", "all"])   # all = need (포트폴리오 삭제됨)
+    ap.add_argument("stage", nargs="?", default="all", choices=["need", "all", "need-watch"])   # all = need (포트폴리오 삭제됨)
     ap.add_argument("--force", action="store_true", help="sent 마커를 무시하고 다시 보냄")
     ap.add_argument("--dry", action="store_true", help="전송·저장·재발행 없이 출력만")
     ap.add_argument("--config")
@@ -172,35 +172,53 @@ def main(argv=None, deps=None):
             return "sent"
         return "failed" if late else "pending"
 
-    do_need = args.stage in ("need", "all")
+    watch = args.stage == "need-watch"
+    if watch:
+        kst = now.astimezone(KST)
+        # Persistent 타이머의 주말·이른 아침 보충 실행은 제외한다.
+        # 첫 체크 09:10은 09:00 자동환전 반영용.
+        if kst.weekday() >= 5 or not (9, 0) <= (kst.hour, kst.minute) <= (15, 0):
+            return 0
+        if st.is_sent(today, "need-clear"):
+            return 0
+        late = False  # 오후 정시 감시는 지연 전송이 아니다
 
-    if do_need:
-        if not dry and not send_need:
-            print("need: 발송 꺼짐 (send.need=false) — 보내지 않음")
-            out["need"] = {"status": "disabled", "run_id": run_id, "generated_at": gen}
-            out["telegram"]["need"] = "disabled"
-        elif not dry and not args.force and st.is_sent(today, "need"):
-            print("need: 오늘 이미 전송됨 (--force 로만 재실행)")
-        else:
-            try:
-                res = need_table.collect(cfg, today, need_path, reissue, sleep, dry)
-                text = (render.need_failed_message(today, run_id, late) if res["status"] == "failed"
-                        else render.need_message(res, today, run_id, late))
-                res_json = {"status": res["status"], "as_of": res["as_of"], "accounts": res["rows"],
-                            "totals": res["totals"], "notes": res["notes"], "error": res.get("error"),
-                            "stale": res.get("stale"), "reissued": res.get("reissued"),
-                            "reissue_ok": res.get("reissue_ok"), "run_id": run_id, "generated_at": gen}
-                if res.get("fanding_causes"):      # 원인이 있을 때만 (진단용, 메시지에는 안 보임)
-                    res_json["fanding_causes"] = res["fanding_causes"]
-                out["need"] = res_json
-                out["telegram"]["need"] = deliver("need", text)
-                if not dry:
+    if not dry and not send_need:
+        print("need: 발송 꺼짐 (send.need=false) — 보내지 않음")
+        out["need"] = {"status": "disabled", "run_id": run_id, "generated_at": gen}
+        out["telegram"]["need"] = "disabled"
+    elif not watch and not dry and not args.force and st.is_sent(today, "need"):
+        print("need: 오늘 이미 전송됨 (--force 로만 재실행)")
+    else:
+        try:
+            res = need_table.collect(cfg, today, need_path, reissue, sleep, dry, refresh=watch)
+            res_json = {"status": res["status"], "as_of": res["as_of"], "accounts": res["rows"],
+                        "totals": res["totals"], "notes": res["notes"], "error": res.get("error"),
+                        "stale": res.get("stale"), "reissued": res.get("reissued"),
+                        "reissue_ok": res.get("reissue_ok"), "run_id": run_id, "generated_at": gen}
+            if res.get("fanding_causes"):      # 원인이 있을 때만 (진단용, 메시지에는 안 보임)
+                res_json["fanding_causes"] = res["fanding_causes"]
+            out["need"] = res_json
+            if watch and render.need_all_clear(res):
+                delivery = (deliver("need-clear", render.ALL_CLEAR)
+                            if st.is_sent(today, "need-short") else "skipped")
+            else:
+                if watch and not dry:
+                    st.mark_sent(today, "need-short")
+                time_label = kst.strftime("%H:%M") if watch else render.NEED_TIME_LABEL
+                if res["status"] == "failed":
+                    text = render.need_failed_message(today, run_id, late, time_label=time_label)
+                else:
+                    text = render.need_message(res, today, run_id, late, time_label=time_label)
+                delivery = deliver("need", text)
+                if not watch and not dry:
                     _update_streak(st, today, res, deliver, run_id)
-            except Exception as e:
-                out["need"] = {"status": "failed", "error": "예외: %s" % type(e).__name__,
-                               "run_id": run_id, "generated_at": gen}
-                print("need 단계 예외: %r" % e, file=sys.stderr)
-                exit_code = 1
+            out["telegram"]["need"] = delivery
+        except Exception as e:
+            out["need"] = {"status": "failed", "error": "예외: %s" % type(e).__name__,
+                           "run_id": run_id, "generated_at": gen}
+            print("need 단계 예외: %r" % e, file=sys.stderr)
+            exit_code = 1
 
     if dry:
         print("----- [dry] briefing_latest.json -----\n" + json.dumps(out, ensure_ascii=False, indent=2))

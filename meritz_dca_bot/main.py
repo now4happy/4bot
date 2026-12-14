@@ -40,6 +40,7 @@
 #   python3 main.py                   상시 실행 (서비스용)
 # =====================================================================
 # v1.3.3 (2026-11-20, audit-fix-v2 6-9): 익절 외 일차·이월(buy_carry)은 주문 접수가 아니라 전량 체결 확인(sync_fills) 때 올림 — 접수만 되고 체결 안 되면 일차 그대로(오늘 재주문은 막음). 6-10 은 미확인(기록만)
+import fcntl
 import argparse, copy, os, re, signal, subprocess, sys
 from datetime import timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
@@ -780,6 +781,7 @@ FX_RESULT_KO = {
     "key_bad": "메리츠 키 확인이 필요합니다",
     "gate_blocked": "실주문 안전장치로 환전하지 않았습니다",
     "already_done": "오늘 이미 환전했습니다",
+    "rejected": "증권사가 환전을 거절했습니다. 거절 시각부터 6분 뒤 다시 시도할 수 있습니다.",
     "master_off": "전체 전원이 꺼져 있습니다",
     "no_price": "환율 시세가 없어 환전하지 않았습니다",
     "no_gap": "환전할 금액이 없습니다",
@@ -1207,14 +1209,39 @@ def _next_trading_day(d):
 def _fx_record_path(day):
     return Path(SETTINGS["state_dir"]) / ("auto_fx_" + day + ".json")
 
-def _fx_mark(day, result, detail=""):
+def _fx_block_reason(day, now):
+    try:
+        record = json.loads(_fx_record_path(day).read_text(encoding="utf-8"))
+        if record.get("result") != "rejected_retryable":
+            return "already_done"
+        at = datetime.fromisoformat(record["at"])
+        return "rejected" if now - at < timedelta(minutes=6) else None
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return "already_done"  # 기록을 확인할 수 없으면 재시도 금지
+
+
+def _fx_mark(day, result, detail="", *, now):
+    """최초 기록은 배타 생성하고, 재시도는 잠금 안에서 거절 시각을 다시 확인한다."""
     p = _fx_record_path(day)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("x", encoding="utf-8") as f:
-        json.dump({"date_kst":day,"result":result,"detail":detail},f,ensure_ascii=False)
+    data = json.dumps({"date_kst": day, "result": result, "detail": detail}, ensure_ascii=False)
+    try:
+        with p.open("x", encoding="utf-8") as f:
+            f.write(data)
+    except FileExistsError:
+        with p.open("r+", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            if _fx_block_reason(day, now):
+                raise
+            f.write(data)
+            f.truncate()
+
 
 async def maybe_auto_fx(client, now=None):
     """Daytime-only FX decision. Dry-run NEVER calls fx_exchange."""
+    supplied_now = now
     now = (now or datetime.now(FX_KST)).astimezone(FX_KST)
     day = now.strftime("%Y-%m-%d")
     hm = now.strftime("%H:%M")
@@ -1225,7 +1252,8 @@ async def maybe_auto_fx(client, now=None):
     if not SETTINGS.get("enabled") or not SETTINGS.get("auto_fx",{}).get("on",False): return "disabled"
     if not RUN.get("key_ok"): return "key_bad"
     if not RUN.get("dry") and live_gate(): return "gate_blocked"
-    if _fx_record_path(day).exists(): return "already_done"
+    blocked = _fx_block_reason(day, now)
+    if blocked: return blocked
     cfg = await DcaConfigManager.load()
     if not cfg.get("is_master_active",False): return "master_off"
     try:
@@ -1236,7 +1264,7 @@ async def maybe_auto_fx(client, now=None):
             if not is_trading_day(now.date()):
                 RL.ev("decision", "auto_fx", "skipped", "us_holiday", actor="scheduler")
                 return "us_holiday"
-            _fx_mark(day,"no_price",str(e))
+            _fx_mark(day,"no_price",str(e),now=now)
             RL.ev("decision","auto_fx","skipped","no_price",actor="scheduler",level="WARN",symbol=str(e))
             return "no_price"
         usd = Decimal(str(await asyncio.to_thread(client.api.usd_estimated)))
@@ -1255,31 +1283,38 @@ async def maybe_auto_fx(client, now=None):
         except Exception: krw = None
         krw_need = amount * rate1
         if krw is not None and krw < krw_need:
-            _fx_mark(day,"stop","krw_short")
+            _fx_mark(day,"stop","krw_short",now=now)
             return "krw_short"
         r2 = await asyncio.to_thread(client.api.fx_applied_rate)
         rate2 = Decimal(str(r2["rate"]))
         if not rate2.is_finite() or rate2 <= 0 or abs(rate2-rate1)/rate1 >= Decimal("0.01"):
-            _fx_mark(day,"stop","rate_changed")
+            _fx_mark(day,"stop","rate_changed",now=now)
             return "rate_changed"
         RL.ev("decision","auto_fx","ok","dry_run" if RUN.get("dry") else "live",actor="scheduler",need_usd=need,amount_usd=float(amount),rate=float(rate2),krw_required=float(amount*rate2))
         if RUN.get("dry"):
-            _fx_mark(day,"dry_run",str(amount))
+            _fx_mark(day,"dry_run",str(amount),now=now)
             return "dry_run"
         # Persist before POST. Uncertain network results MUST NOT be retried.
-        _fx_mark(day,"uncertain","before_exchange")
+        _fx_mark(day,"uncertain","before_exchange",now=now)
         _fx_mark_last()                                  # v1.4.4: 마지막 환전 시각 (역자동환전 5분 간격 판단용, 실패해도 정방향은 그대로)
         try:
             await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), str(r2.get("exrt_stnd_time") or ""))
         except MeritzError as e:
             msg = str(e)
-            if not msg.startswith("HTTP ") and "토큰" not in msg and any(w in msg for w in FX_KRW_SHORT_WORDS):
-                return "stop"
+            if not msg.startswith("HTTP ") and "토큰" not in msg and "token" not in msg.lower() and (
+                re.match(r"API 3099\b", msg) or any(w in msg for w in FX_KRW_SHORT_WORDS)
+            ):
+                at = now if supplied_now is not None else datetime.now(FX_KST)
+                record = {"date_kst": day, "result": "rejected_retryable", "at": at.isoformat()}
+                _fx_record_path(day).write_text(json.dumps(record), encoding="utf-8")
+                return "rejected"
             return "uncertain"
         except Exception:
             return "uncertain"
         _fx_record_path(day).write_text(json.dumps({"date_kst":day,"result":"ok"}),encoding="utf-8")
         return "ok"
+    except FileExistsError:
+        return _fx_block_reason(day, now) or "already_done"
     except Exception as e:
         RL.err("auto_fx",e,event_type="decision")
         return "error"

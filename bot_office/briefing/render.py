@@ -35,18 +35,18 @@ def _stamp(date_kst):
         return str(date_kst)
 
 
-def _title(date_kst):
+def _title(date_kst, time_label):
     """'📡 [계좌별 부족 레이더] (11-26 (목) 09:00)' — 판53 레이더 형식."""
-    return "📡 [계좌별 부족 레이더] (%s %s)" % (_stamp(date_kst), NEED_TIME_LABEL)
+    return "📡 [계좌별 부족 레이더] (%s %s)" % (_stamp(date_kst), time_label)
 
 
-def _ts(date_kst):
+def _ts(date_kst, time_label):
     """'🕐 2026-11-26 09:00 KST' — 브리핑 기준 시각."""
     try:
         d = dt.date.fromisoformat(date_kst)
-        return "🕐 %s %s KST" % (d.strftime("%Y-%m-%d"), NEED_TIME_LABEL)
+        return "🕐 %s %s KST" % (d.strftime("%Y-%m-%d"), time_label)
     except (TypeError, ValueError):
-        return "🕐 %s %s KST" % (str(date_kst), NEED_TIME_LABEL)
+        return "🕐 %s %s KST" % (str(date_kst), time_label)
 
 
 def _unknown(r):
@@ -107,13 +107,13 @@ def need_all_clear(res):
     return True
 
 
-def need_message(res, date_kst, run_id, late=False):
+def need_message(res, date_kst, run_id, late=False, *, time_label=NEED_TIME_LABEL):
     """판53 레이더 형식. 부족 있는 계좌만 한 줄씩. 전부 확인돼서 전부 충분하면 레이더 머리말 + '✅ 오늘 계좌 완충' + 시각.
     run_id 는 호환용 (메시지에는 안 넣는다 — briefing_latest.json 에 남는다)."""
     if need_all_clear(res):
-        return "\n".join([_title(date_kst), "✅ " + ALL_CLEAR, _ts(date_kst)])
+        return "\n".join([_title(date_kst, time_label), "✅ " + ALL_CLEAR, _ts(date_kst, time_label)])
     rows = res.get("rows", [])
-    lines = [_title(date_kst)]
+    lines = [_title(date_kst, time_label)]
     if late:
         lines.append("⚠️ 오늘 브리핑 늦음 (마감 이후 전송)")
     if res.get("stale"):
@@ -156,16 +156,16 @@ def need_message(res, date_kst, run_id, late=False):
             refs.append("바벨 씨드 %s (합계 제외)" % _fmt_total(b["shortage"], cur))
     if refs:
         lines.extend(refs)
-    lines.append(_ts(date_kst))
+    lines.append(_ts(date_kst, time_label))
     return "\n".join(lines)
 
 
-def need_failed_message(date_kst, run_id, late=False):
-    lines = [_title(date_kst)]
+def need_failed_message(date_kst, run_id, late=False, *, time_label=NEED_TIME_LABEL):
+    lines = [_title(date_kst, time_label)]
     if late:
         lines.append("⚠️ 오늘 브리핑 늦음 (마감 이후 전송)")
     lines.append("⚠️ need.json 읽기 실패 — 확인 불가 (완충 아님)")
-    lines.append(_ts(date_kst))
+    lines.append(_ts(date_kst, time_label))
     return "\n".join(lines)
 
 

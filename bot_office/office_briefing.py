@@ -50,7 +50,7 @@
 """
 # 2026-10-30: 메리츠 P·VR6 2계좌 분리 조회 및 독립 토큰 캐시 (브리핑 전용, 버전은 업데이트 비서 부여)
 import base64, hashlib, hmac, html, json, math, os, pwd, subprocess, sys, tempfile, time, urllib.parse, urllib.request, uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -1313,6 +1313,17 @@ def _fanding_need(kind, now=None):
     st = _fanding_state(kind, path)
     if st is None:
         return None
+    if kind == "VR6":
+        now = now or datetime.now(KST)
+        now = now.astimezone(KST) if now.tzinfo else now.replace(tzinfo=KST)
+        try:
+            due = date.fromisoformat(st["next_due"])
+            done = date.fromisoformat(st["last_done"])
+        except (KeyError, TypeError, ValueError):
+            pass  # 일정이 불명확하면 기존 계획 기준으로 계산
+        else:
+            if now.date() < due and now.date() != done:
+                return 0.0
     try:
         if kind == "P":
             import fanding_trade as ft
@@ -1360,7 +1371,7 @@ TSLA_CFG = "etc/meritz-tsla/config.json"     # TSLA v29 봇(meritz_tsla) 설정.
 
 
 def _tsla_need():
-    """TSLA v29(meritz_tsla) 필요 달러 (읽기 전용 · 주문·설정 변경 없음). 메리츠 2번(VR6) 필요액에 더한다.
+    """TSLA v29(meritz_tsla) 필요 달러 (읽기 전용 · 주문·설정 변경 없음). 메리츠 2번 계좌에서 별도로 표시한다.
     필요분 = 이 전략이 쓸 수 있다고 믿는 현금(전략 현금) — 바벨 씨드 줄(시드 − 투입원가 = 필요 현금)과 같은 정의.
       · 장부(state_dir/ledger.json) 없음 → 실전 시작 전: 시드 전액(initial_seed_usd)
       · 장부 있음 → engine.cash
@@ -1402,6 +1413,15 @@ def _tsla_need():
     except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
         print("[TSLA_NEED] 확인 불가: %s" % exc, file=sys.stderr, flush=True)
         return None
+
+
+def _tsla_line(est, vr6_need):
+    """VR6 필요액을 먼저 배정한 뒤 남은 달러와 전략 현금을 비교한다."""
+    cfg = load(R / TSLA_CFG, None)
+    need = _tsla_need() if isinstance(cfg, dict) else None
+    holding = None if est is None or vr6_need is None else max(est - vr6_need, 0.0)
+    auto_fx = "on" if isinstance(cfg, dict) and cfg.get("auto_fx_enabled") else "off"
+    return _need_line("USD", holding, need, auto_fx, label="테슬라")
 
 
 def _bithumb_need(now, accounts):
@@ -1681,12 +1701,9 @@ def need_data(now=None):
                 line_3["skipped"] = dca_skipped
             meritz.append(line_3)
         elif label == "VR6":
-            # 같은 VR6 계좌에서 팬딩 VR6 매수와 TSLA v29 가 돈다 → 필요액을 합친다. 하나라도 확인 불가면 줄 전체 null.
-            fanding, tsla = _fanding_need(label, now), _tsla_need()
-            need_vr6 = None if fanding is None or tsla is None else round(fanding + tsla, 2)
-            line_vr6 = _need_line("USD", est, need_vr6, auto_fx, label=label)
-            line_vr6["parts"] = {"fanding": fanding, "tsla": tsla}
-            meritz.append(line_vr6)
+            vr6_need = _fanding_need(label, now)
+            meritz.append(_need_line("USD", est, vr6_need, auto_fx, label=label))
+            meritz.append(_tsla_line(est, vr6_need))
         else:
             meritz.append(_need_line("USD", est, _fanding_need(label, now),
                                      auto_fx, label=label))
