@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # =====================================================================
-# FILE: meritz_dca_bot/main.py   (MERITZ_DCA v1.1.1)
+# FILE: meritz_dca_bot/main.py   (MERITZ_DCA v1.4.9)
+# v1.4.9 (2026-12-14): SGOV 전용 실행 경로와 두 진입점 공용 잠금
 # (수정: 2026-12-04, dca-bugs): 휴장일 미진행 알람 오동작 수정 · 분배금 입력 숫자로 기록하던 것 거부
 # v1.4.7 (2026-12-05): 판 76 — SGOV 매수·체결 알림을 6번 방에서 bridge(→ 5번 방)로 이동 + 알림 파일 주기 정리(오래된 알림 재발송 방지). 매매·주문·장부·환전 판단 변경 없음
 # v1.4.4 (2026-12-02): 판 75 — 역자동환전(달러→원화, 하루 1번, settings auto_rfx 기본 꺼짐) 추가. 정방향 환전은 실행 직전 마지막 환전 시각 기록만 더함. 매매·주문·장부 변경 없음
@@ -99,6 +100,10 @@ try:
 except Exception:
     _hub_heartbeat = None
     _hub_notify = None
+
+def hub_name():
+    return "5번 SGOV" if RUN.get("sgov_only") else HUB_NAME
+
 
 def _hub_beat(bot):
     try:
@@ -215,6 +220,8 @@ def live_gate(cfg=None):
 def refresh_settings():
     """설정 파일을 다시 읽고 모드(실주문/모의)에 맞는 상태 파일을 고름. 모의 장부가 없으면 만들어 둠"""
     s = load_settings()
+    if RUN.get("locked_state") and Path(s["state_dir"]).resolve() != RUN["locked_state"]:
+        raise RuntimeError("state_dir 변경 시 서비스 재시작 필요")
     SETTINGS.clear(); SETTINGS.update(s)
     RUN["dry"] = bool(s.get("dry_run", True))
     os.makedirs(s["state_dir"], exist_ok=True)
@@ -284,7 +291,7 @@ def _sell_fail_alert(sym, kind, stage, why, cls, today_str):
         body = (f"• 매도가 나갔는지 알 수 없어요. 다음 사이클에 메리츠 잔고를 확인하고 다시 판단합니다. 메리츠 앱에서 체결 여부도 확인해 주세요.\n"
                 f"• 사유: {why}")
     send_panel(f"{title}\n{body}", [[{"text": "관제탑", "callback_data": "panel"}]])
-    _hub_alert(HUB_NAME, "critical", f"{sym} {label} {'거절' if cls == 'rejected' else '응답 없음'} — 확인 필요")
+    _hub_alert(hub_name(), "critical", f"{sym} {label} {'거절' if cls == 'rejected' else '응답 없음'} — 확인 필요")
     return True
 
 async def _order(kind, sym, side, size, ord_id, client, cur_p, step=None):
@@ -477,18 +484,28 @@ async def execute_us_step(client):
         # 실주문 모드인데 안전장치가 막힘 → 판단·주문·일차 진행 모두 안 함 (하루 1번 알림)
         if RL.once("live_gate_blocked"):
             RL.ev("decision", "market_pass", "skipped", "live_gate_blocked", actor="scheduler", count=len(RUN["gate"]))
-            send_panel("⛔ [실주문 안전장치에 걸려 오늘 주문 안 함]\n" + "\n".join("• " + g for g in RUN["gate"]),
-                       [[{"text": "관제탑", "callback_data": "panel"}]])
+            if RUN.get("sgov_only"):
+                _hub_alert(hub_name(), "critical", "실주문 안전장치가 SGOV 주문을 차단했습니다. 설정과 키 상태를 확인하세요.")
+            else:
+                send_panel("⛔ [실주문 안전장치에 걸려 오늘 주문 안 함]\n" + "\n".join("• " + g for g in RUN["gate"]),
+                           [[{"text": "관제탑", "callback_data": "panel"}]])
         return
-    cfg = await sync_holdings_from_meritz(client)
+    only = RUN.get("sgov_only", False)
+    cfg = await DcaConfigManager.load() if only else await sync_holdings_from_meritz(client)
     if not cfg.get("is_master_active", False):
         if RL.once("master_off|us"): RL.ev("decision", "market_pass", "skipped", "master_off", actor="scheduler", market="US")
         return
     if not await us_market_open(client): return
     await sync_fills(client)
+    today_str = datetime.now(EST_TZ).strftime("%Y-%m-%d")
+    if only:
+        result = await SG.sgov_step(client, _order, today_str, live)
+        if result.get("logs"):
+            _hub_alert(hub_name(), "info", "\n".join(result["logs"]))
+        await sync_fills(client)
+        return
     cfg = await ensure_cycle_fields()
     stocks = cfg.get("stocks", {})
-    today_str = datetime.now(EST_TZ).strftime("%Y-%m-%d")
     alert_k = "last_fail_alert_us"
     if cfg.get(alert_k) == today_str and (time.time() - runtime_info.get("last_retry_ts", 0.0) < 900):
         RL.count("skip:fail_alert_cooldown"); return
@@ -612,7 +629,7 @@ async def execute_us_step(client):
                         s["last_exec_date"] = today_str; fail_reasons.pop(sym, None); await save_merged(cfg, sym)
                         RL.ev("state_change", "tp_check_pending", "ok", "order_no_response", actor="scheduler", sym_ref=RL.ref(sym), stage=target_stg, sold_stage_unchanged=sold_stg)
                         send_panel(f"⚠️ [{sym} {target_stg}차 익절 매도 응답 없음 — 확인 필요]\n• 매도가 나갔는지 알 수 없어 익절 단계를 올리지 않았습니다. 오늘은 다시 주문하지 않습니다.\n• 다음 사이클에 메리츠 잔고로 다시 확인합니다. 메리츠 앱에서 체결 여부도 확인해 주세요.\n• 사유: {tp_unknown}", [[{"text": "관제탑", "callback_data": "panel"}]])
-                        _hub_alert(HUB_NAME, "critical", f"{sym} {target_stg}차 익절 매도 응답 없음 — 확인 필요")
+                        _hub_alert(hub_name(), "critical", f"{sym} {target_stg}차 익절 매도 응답 없음 — 확인 필요")
                         continue
                     s["sold_stage"] = target_stg; s["last_exec_date"] = today_str; fail_reasons.pop(sym, None)
                     logs.append(f"🎯 {sym}: {target_stg}차 익절 ({prof_pct:+.2f}% / {sell_q}주 시장가)"); await save_merged(cfg, sym); continue
@@ -689,7 +706,7 @@ async def execute_us_step(client):
     if logs:
         send_panel("✅ [금일 정기 매매 " + ("계획(모의)" if RUN.get("dry", True) else "주문 접수") + " 보고]\n" + "\n".join(logs),
                    [[{"text": "보유종목 확인", "callback_data": "stock_list"}, {"text": "관제탑", "callback_data": "panel"}]])
-        _hub_alert(HUB_NAME, "info", "\n".join(logs))
+        _hub_alert(hub_name(), "info", "\n".join(logs))
     for c_sym, c_title in completed_syms:
         t, kb = await build_stock_detail_view(client, c_sym)
         send_panel(f"🎉 [{c_sym} {c_title} 및 자동 정지!]\n아래에서 다음 단계를 선택해 주세요!\n\n" + t, kb)
@@ -713,7 +730,7 @@ async def check_missed_trades_alert(client):
         cfg[alert_key] = today_str; await DcaConfigManager.save(cfg)
         txt = "🚨 [매매 미진행/실패 알람 - 🇺🇸 미국장]\n\n" + "\n".join(missed)
         send_panel(txt, [[{"text": "관제탑", "callback_data": "panel"}]])
-        _hub_alert(HUB_NAME, "critical", txt)
+        _hub_alert(hub_name(), "critical", txt)
 
 
 # ---------------------------------------------------------------- 텔레그램 버튼·메시지 (3번과 같음 + ➕ 종목 추가)
@@ -1171,9 +1188,10 @@ class FxNoPrice(Exception):
 async def dca_fx_plan(client, cfg):
     """Same buy-quantity and cash buffer (buy_cash_buffer_pct, default 10%) as execute_us_step; no orders.
     참고가: 라이브 시세 > 0 이면 그대로, 아니면 전일 종가 (get_reference_price, 낮 환전 규모 계산 전용)."""
-    stocks = cfg.get("stocks") or {}
+    only = RUN.get("sgov_only", False)
+    stocks = {} if only else (cfg.get("stocks") or {})
     pending = {p.get("sym") for p in (cfg.get("pending_orders") or [])}
-    n7 = await n7_market_multipliers(client, cfg, False)
+    n7 = {} if only else await n7_market_multipliers(client, cfg, False)
     total = 0.0
     for sym, s in stocks.items():
         if not s.get("enabled", True) or sym in pending or s.get("currency") == "KRW": continue
@@ -1417,7 +1435,7 @@ def _rfx_finish(day, result, detail, base, extra=""):
         send_panel(txt, [])
     except Exception as e:
         RL.err("auto_rfx_panel", e, event_type="decision")
-    _hub_alert(HUB_NAME, level, txt)
+    _hub_alert(hub_name(), level, txt)
     return result
 
 async def maybe_auto_rfx(client, now=None):
@@ -1513,9 +1531,8 @@ def _table_notice_path(key, gap):
     return Path(SETTINGS["state_dir"]) / ("table_range_notice_" + key + "_" + gap + ".json")
 
 async def maybe_table_range_notice(now=None):
-    """audit-fix-v2 r4 질문 6: 휴장일·공휴일 표 범위가 끝나기 1주일 전에 텔레그램으로 알리고 풀이님께 묻는다.
-    막지 않는다(주문·환전 동작은 그대로) — 알림만. 표·알림 시작일마다 한 번(파일 기록 → 재시작해도 다시 안 보냄).
-    전송이 실패하면 기록하지 않아 다음 반복에 다시 시도. 어떤 예외도 밖으로 내지 않음."""
+    """표 범위 종료 일주일 전부터 표·종료일별로 한 번 알린다.
+    SGOV 전용은 허브 호출 후 기록하고, 구 모드는 패널 전송 실패 시 다음 주기에 재시도한다."""
     try:
         today = (now or datetime.now(FX_KST)).astimezone(FX_KST).date()
         for key, name, gap, start in table_range_notices(today):
@@ -1528,16 +1545,21 @@ async def maybe_table_range_notice(now=None):
                    f"• {name}가 {gap} 부터 없습니다 (알림 시작일 {start}, 그 1주일 전).\n"
                    f"• 그 날짜부터는 휴장일·공휴일 여부를 알 수 없습니다. 지금은 아무것도 막지 않았고 환전·주문 동작도 그대로입니다.\n"
                    f"• 표를 새 연도로 늘릴지, {gap} 부터 환전을 막을지 정해 주세요. (정할 때까지 막지 않습니다)")
-            res = send_panel(txt, [])
-            if not (res and res.get("ok")):
-                RL.ev("decision", "table_range_notice", "failed", "send_failed", actor="scheduler", table=key, gap=gap, level="WARN")
-                continue
+            only = RUN.get("sgov_only", False)
+            if only:
+                _hub_alert(hub_name(), "info", txt)
+            else:
+                res = send_panel(txt, [])
+                if not (res and res.get("ok")):
+                    RL.ev("decision", "table_range_notice", "failed", "send_failed", actor="scheduler", table=key, gap=gap, level="WARN")
+                    continue
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("x", encoding="utf-8") as f:
                 json.dump({"table": key, "gap": gap, "notice_date_kst": today.isoformat()}, f, ensure_ascii=False)
             _NOTICED_RANGE.add(tag)
             RL.ev("decision", "table_range_notice", "ok", None, actor="scheduler", table=key, gap=gap)
-            _hub_alert(HUB_NAME, "info", txt)
+            if not only:
+                _hub_alert(hub_name(), "info", txt)
     except Exception as e:
         RL.err("table_range_notice", e, event_type="decision")
 
@@ -1566,7 +1588,12 @@ async def build_bridge_snapshot(client):
     except Exception as e: snap["usd_error"] = type(e).__name__
     from main import FxNoPrice as _NoPrice   # funds_split(t_ui) 이 쓰는 것과 같은 모듈의 예외 (build_funds_view 와 같은 방식)
     try:
-        snap["need_total"], snap["need_sgov"], snap["need_stock"] = await funds_split(client, cfg)
+        if RUN.get("sgov_only"):
+            # 휴장일 다음 거래일의 SGOV 필요액도 주식분으로 잡히지 않게 한다.
+            snap["need_total"] = snap["need_sgov"] = await dca_fx_plan(client, cfg)
+            snap["need_stock"] = 0.0
+        else:
+            snap["need_total"], snap["need_sgov"], snap["need_stock"] = await funds_split(client, cfg)
     except _NoPrice as e: snap["need_error"] = f"참고가 조회 불가: {e}"
     except Exception as e: snap["need_error"] = f"환전 계획 조회 실패: {type(e).__name__}"
     if snap["usd"] is not None and snap["need_total"] is not None:
@@ -1586,7 +1613,8 @@ async def bridge_handle(req: dict, client):
     if t == "fx_preview":
         need, usd, amount = await fx_confirm_info(client)
         if amount is None: return "ok", "🔔 환전할 금액 없음", {"need": need, "usd": float(usd), "amount": None}
-        return "ok", (f"💱 이 금액만큼 자동환전할까요? ~${amount:,.2f} · 적립 + SGOV 합산분\n"
+        scope = "SGOV분" if RUN.get("sgov_only") else "적립 + SGOV 합산분"
+        return "ok", (f"💱 이 금액만큼 자동환전할까요? ~${amount:,.2f} · {scope}\n"
                       "기존 낮 자동환전 안전장치 및 시간 제한 적용"), {"need": need, "usd": float(usd), "amount": float(amount)}
     if t == "fx_run":
         code = await run_fx_from_confirm(client)
@@ -1663,7 +1691,7 @@ async def scheduler_loop(client):
     n_pass = 0
     while True:
         n_pass += 1; RL.count("scheduler_tick"); RL.tick()
-        _hub_beat(HUB_NAME)
+        _hub_beat(hub_name())
         try:
             refresh_settings()
             await maybe_auto_fx(client)
@@ -1684,7 +1712,7 @@ async def scheduler_loop(client):
                 if now_est.weekday() < 5 and t0 <= hm_est <= t1:
                     RL.new_cid("sch", "us", now_est.strftime("%Y-%m-%d"), n_pass)
                     await execute_us_step(client)
-                    if hm_est >= _hm(SETTINGS.get("missed_alert_et"), "10:20"): await check_missed_trades_alert(client)
+                    if not RUN.get("sgov_only") and hm_est >= _hm(SETTINGS.get("missed_alert_et"), "10:20"): await check_missed_trades_alert(client)
                 elif (DcaConfigManager.read_sync().get("pending_orders") or []):
                     await sync_fills(client)                       # 시간 밖이어도 체결 대기분은 정리
         except Exception as e: RL.err("scheduler_pass", e, event_type="decision")
@@ -1724,24 +1752,48 @@ def make_client(s):
     return MeritzDcaClient(api, hint), []
 
 
-async def run_service():
+def start_service(*, sgov_only=False):
+    import fcntl
+
+    state = Path(load_settings()["state_dir"])
+    state.mkdir(parents=True, exist_ok=True)
+    # 파일은 지우지 않는다. 두 진입점 모두 같은 inode를 종료까지 잠근다.
+    with (state / "meritz_dca.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("메리츠 DCA/SGOV 중복 실행 거부", file=sys.stderr)
+            return 75
+        RUN["locked_state"] = state.resolve()
+        try:
+            asyncio.run(run_service(sgov_only=sgov_only))
+        finally:
+            RUN.pop("locked_state", None)
+    return 0
+
+
+async def run_service(*, sgov_only=False):
+    RUN["sgov_only"] = sgov_only
     s = refresh_settings()
     RL.setup("meritz_dca", BOT_VERSION, s["state_dir"])
     RL.new_cid("svc", "start")
-    load_telegram(s.get("telegram_env_file", ""))
+    if not sgov_only: load_telegram(s.get("telegram_env_file", ""))
     client, bad = make_client(s)
     RL.ev("state_change", "service_start", "ok", None, us_window=f"{s.get('order_time_et')}-{s.get('order_deadline_et')} America/New_York",
           poll_sec=50, enabled=bool(s.get("enabled")), dry_run=bool(s.get("dry_run", True)), key_ok=not bad, tg_ok=bool(t_core.TG_TOKEN))
     signal.signal(signal.SIGTERM, _on_stop)
     if bad:
         txt = "⚠️ [메리츠 적립 키 확인 실패 — 메리츠 호출·주문 안 함]\n" + "\n".join("• " + b for b in bad)
-        _hub_alert(HUB_NAME, "critical", txt)
-        if not poll_blocked(): send_panel(txt, [[{"text": "관제탑", "callback_data": "panel"}]])
-    elif not poll_blocked():
+        _hub_alert(hub_name(), "critical", txt)
+        if not sgov_only and not poll_blocked(): send_panel(txt, [[{"text": "관제탑", "callback_data": "panel"}]])
+    elif not sgov_only and not poll_blocked():
         t, kb = await build_panel_view(client)
         send_panel(f"✨ [메리츠 적립봇 {BOT_VERSION} 시작]\n\n" + t, kb)
     RL.set_cid("")
-    await asyncio.gather(polling_loop(client), scheduler_loop(client), bridge_loop(client))
+    tasks = [scheduler_loop(client), bridge_loop(client)]
+    if not sgov_only:
+        tasks.append(polling_loop(client))
+    await asyncio.gather(*tasks)
 
 
 # ---------------------------------------------------------------- 명령줄 (주문 없음)
@@ -1830,7 +1882,7 @@ def main(argv=None):
         s = load_settings(); p = config_path(s, dry=True)
         if os.path.exists(p): os.remove(p)
         print("모의 장부 지움 (다음 실행 때 다시 만듦)"); return 0
-    asyncio.run(run_service()); return 0
+    return start_service()
 
 
 if __name__ == "__main__":

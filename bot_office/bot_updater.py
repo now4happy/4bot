@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# 사무실 vNEXT (2026-12-14): 5번 SGOV 독립 서비스 전환
 # 사무실 v2.1.9 (2026-12-04): ① 판 24(791f8c6c) 낡은 파일 덮기로 사라진 audit-fix 9-1·9-2 되살림 — CHANGELOG 기록 실패가 커밋·태그·푸시를 막지 않음(write_changelog),
 #   main 푸시가 성공했을 때만 옛 브랜치 삭제·staging 맞춤(push_main_then_staging) ② captures/·live-board 데이터 브랜치를 STATUS.md '대기 중인 업로드'에서도 제외
 # 사무실 v2.0.2 (2026-11-24, 방 P매매 검증): captures/ 데이터 브랜치를 업데이트 대기에서 제외 — 매일 쌓이는 표·검증 데이터 커밋이 "허용되지 않은 파일" 알림으로 반복됨 (captures/p-verify v15, 무시해도 수동 확인 때 다시 뜸). scan()·live_branches()에서 건너뛰고, prune()이 남은 대기 건을 지움.
@@ -112,7 +113,8 @@ KST, ET = ZoneInfo("Asia/Seoul"), ZoneInfo("America/New_York")
 NAMES = {"han4384tubot.service": "1번 한투 라오어", "toss_sniper.service": "2번 토스 스나이퍼",
          "toss_dca.service": "3번 토스 적립", "bithumb_bot.service": "4번 빗썸 적립", OFFICE_UNIT: "5번 사무실 비서",
          "bithumb_a2_bot.service": "10번 빗썸 A2 켈트너",
-         "meritz_laoer.service": "메리츠 SOXL 하이브리드모드", "meritz_dca.service": "메리츠 적립"}
+         "meritz_laoer.service": "메리츠 SOXL 하이브리드모드", "meritz_dca.service": "메리츠 적립(구)",
+         "meritz_sgov.service": "5번 SGOV"}
 SECRET_RE = re.compile(r"(\d{8,10}:[A-Za-z0-9_-]{30,}|ghp_[A-Za-z0-9]{20,}|github_pat_\w{20,}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY|sk-[A-Za-z0-9]{20,})")
 # alert-hub 자동 설치 (승인만으로 설치되게 하기 위한, 업데이터 내장 설치 — 봇 코드가 아님)
 HUB_DIR = os.path.join(REPO, "alert-hub")
@@ -232,6 +234,9 @@ def classify(files):
     """바뀐 파일 → (봇별 파일, 거부 사유)"""
     roots, units, bad = targets(), {}, []
     for f in files:
+        # 수동 설치 템플릿과 모의 시험은 배포 대상에서 제외한다.
+        if f in ("meritz_dca_bot/systemd/meritz_sgov.service", "meritz_dca_bot/test_sgov_service.py"):
+            continue
         if f == "alert-hub" or f.startswith("alert-hub/"):
             # alert-hub는 업데이터 적용 대상이 아님 (보관만, 서버 직접 설치).
             # 거부하지 않고 넘겨야, 같이 묶인 다른 봇 업데이트가 막히지 않음.
@@ -925,6 +930,8 @@ def restart_service(unit, active=None):
     깨우면, 죽은 서비스면 건강 확인이 실패해 전체 업데이트가 롤백된다 — 2026-11-24 bot-office.service 사례:
     웹 사무실 제거로 server.py가 없어 시작 즉시 죽는데, 업데이터가 재시작해 건강 확인이 실패해 fanding v1.6.1이 두 번 롤백됨).
     enable 실패는 로그만 남기고 재시작은 계속. 되돌림(rollback) 때도 정지된 서비스는 시작하지 않는다."""
+    if unit == "meritz_dca.service":
+        return False
     if active is None:
         active = sh(SYSTEMCTL, "is-active", unit)[1].strip() == "active"
     if not active:
@@ -995,6 +1002,8 @@ def apply(st, key):
     if bad:
         return say("⛔ 허용되지 않은 파일이 있어 적용하지 않았습니다: " + esc(", ".join(bad[:5])))
     units = {u: fs for u, fs in units.items() if fs}   # 문서(.md)만 바뀐 봇은 재시작·버전 기록 안 함
+    if "meritz_dca.service" in units:
+        return say("⛔ 구 메리츠 적립 대상입니다. SGOV 전환 후 다시 확인하세요.")
     _, added = git("diff", f"HEAD...{sha}")
     if SECRET_RE.search("\n".join(l for l in added.splitlines() if l.startswith("+"))):
         return say("⛔ 바뀐 내용에 비밀키로 보이는 값이 있어 적용하지 않았습니다. GitHub에서 그 내용을 지우고 키는 새로 발급해 주세요.")

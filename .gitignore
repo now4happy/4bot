@@ -109,3 +109,11 @@ venv/
 
 !/p-trading-soxl-sgov-profit-vault/
 !/p-trading-soxl-sgov-profit-vault/*
+
+!/meritz_dca_bot/
+/meritz_dca_bot/*
+!/meritz_dca_bot/sgov_service.py
+!/meritz_dca_bot/test_sgov_service.py
+!/meritz_dca_bot/systemd/
+/meritz_dca_bot/systemd/*
+!/meritz_dca_bot/systemd/meritz_sgov.service

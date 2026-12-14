@@ -1,5 +1,6 @@
 # =====================================================================
-# FILE: meritz_dca_bot/t_core.py   (MERITZ_DCA v1.1.1)
+# FILE: meritz_dca_bot/t_core.py   (MERITZ_DCA v1.4.9)
+# v1.4.9 (2026-12-14): SGOV 독립 서비스 버전
 # v1.4.4 (2026-12-02): 판 75 — BOT_VERSION + auto_rfx_cfg/auto_rfx_on (역자동환전 설정 읽기, 키 없으면 꺼짐). 매매·주문·환전 판단 변경 없음
 # v1.3.10 (2026-11-28): 판 65 — bridge 요청 목록 ts 정렬 오류 수정 (정렬 키만. 검증·거부 사유·요청 처리 그대로)
 # v1.3.9 (2026-11-28): 판 64 — 6번 남은 이모티콘 3곳 추가 (표시만. 요청 처리·검증·저장·주문·장부·환전 그대로)
@@ -41,7 +42,7 @@ from zoneinfo import ZoneInfo
 from dca_engine import DcaConfigManager
 
 # (수정: 2026-12-04, dca-bugs): int_buy_qty 가 금액이 1주 값의 정확한 배수일 때 1주 적게 뜨던 부동소수점 오차 수정
-BOT_VERSION = "v1.4.8"
+BOT_VERSION = "v1.4.9"
 BOT_TITLE = "6번 메리츠 적립"
 HUB_NAME = "6번 메리츠 적립"
 KST_TZ, EST_TZ = ZoneInfo("Asia/Seoul"), ZoneInfo("America/New_York")

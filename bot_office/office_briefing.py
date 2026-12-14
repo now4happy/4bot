@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# 사무실 vNEXT (2026-12-14): 5번 SGOV 독립 서비스 전환
 # 사무실 v2.2.2 (2026-12-12): 메리츠 2번(VR6) 필요 달러에 TSLA v29(meritz_tsla) 전략 현금 포함 — 설정·장부 못 읽으면 null(확인 불가)
 # 사무실 v2.1.9 (2026-12-04): 2번 스나이퍼 필요 달러가 계산 불가일 때 need.json 에 0(충분) 대신 null(확인 불가)
 # 사무실 v1.9.5 (2026-11-20, audit-fix-v2 8-1·8-2·8-3): SGOV 필요 달러에 wait_usd 반영 · None 방어(_num) · 휴장일 표 범위 밖이면 need.json warnings
@@ -73,7 +74,7 @@ BITHUMB_API = os.environ.get("BRIEF_BITHUMB_API", "https://api.bithumb.com")
 TELEGRAM_API = os.environ.get("BRIEF_TELEGRAM_API", "https://api.telegram.org")
 KST, EST = ZoneInfo("Asia/Seoul"), ZoneInfo("America/New_York")
 UNITS = [("1번 한투 라오어", "han4384tubot.service"), ("2번 토스 스나이퍼", "toss_sniper.service"),
-         ("6번 메리츠 적립", "meritz_dca.service"), ("3번 빗썸 적립", "bithumb_bot.service"),
+         ("5번 SGOV", "meritz_sgov.service"), ("3번 빗썸 적립", "bithumb_bot.service"),
          ("4번 팬딩", "bot-office-fanding.service")]
 
 
@@ -1529,60 +1530,10 @@ def _num(v):
 
 
 def _meritz_dca_need_detail(now=None):
-    """Read-only 3번 need + 당일 매수 불가 종목. (total, skipped) 반환.
-    skipped: 오늘 살 수량이 0주로 나온 종목 (1주 값 > 오늘 쓸 돈). need 합계 계산은 그대로.
-    None when price/state unavailable, never invent prices."""
-    now = (now or datetime.now(KST)).astimezone(KST)
-    if not is_trading_day(now.date()): return 0.0, []
-    s = load(R / "etc/meritz-accum/settings.json", {})
-    if not s.get("enabled",False): return 0.0, []
-    state_dir = R / str(s.get("state_dir", "/var/lib/meritz-dca")).lstrip("/")
-    state = load(state_dir / ("dca_config.dry.json" if s.get("dry_run",True) else "dca_config.json"), None)
-    if not isinstance(state,dict):
-        state = {"is_master_active":(s.get("start") or {}).get("master_active",False),"stocks":(s.get("start") or {}).get("stocks",{})}
-    if not state.get("is_master_active",False): return 0.0, []
-    from math import floor
-    try:
-        import meritz_client
-        key = R / "etc/meritz-accum/meritz_keys.json"
-        token = _meritz_brief_token_cache("3번", R / "var/lib/meritz-dca/meritz_token.json", key)
-        m = meritz_client.Meritz(key,token_cache=token)
-        total = 0.0
-        skipped = []
-        for sym,stock in (state.get("stocks") or {}).items():
-            if not stock.get("enabled",True) or stock.get("s_mode","buy_1") not in ("buy_1","buy_2"): continue
-            if stock.get("last_exec_date") == now.strftime("%Y-%m-%d"): continue
-            # Use the broker price and ledger cost basis, not the fanding sheet.
-            # v1.8.9: QLD는 나스닥(OQ)·뉴욕(NY)에 없어 0으로 읽혀 need가 null이 됐다.
-            # OQ→NY→AX 순서로 첫 번째 0보다 큰 시세를 쓴다 (봇 v1.2.5와 같은 방식).
-            price = 0.0
-            for _cls in ("OQ", "NY", "AX"):
-                try:
-                    _rows = m._call("GET", "/market/v1/overseas/prices",
-                                    {"mrkt_div_code": "OV", "mrkt_cls_code": _cls,
-                                     "iscd": sym, "dely_rltm_cls_code": "0"})
-                    _p = balance_value((_rows.get("data") or {}).get("prpr"))
-                except Exception:
-                    continue
-                if _p > 0:
-                    price = _p
-                    break
-            if price <= 0: return None, []
-            lg = stock.get("ledger") or {}
-            qty = float(lg.get("qty",stock.get("qty",0)) or 0)
-            principal = float(lg.get("principal",stock.get("principal_usd",0)) or 0)
-            avg = principal/qty if qty>0 else 0
-            half = avg>0 and qty>0 and (price-avg)/avg >= 0.01
-            mult = float(((state.get("n7_state") or {}).get(stock.get("index_ref","SP500")) or {}).get("mult",1)) if state.get("n7_enabled",False) else 1.0
-            budget = float(stock.get("base_amount",40))*mult*(0.5 if half else 1.0)
-            pool = budget+max(0,float(stock.get("buy_carry",0) or 0))
-            q = max(1,int(pool//price)) if s.get("us_int_buy_mode","carry")=="min1" else int(pool//price)
-            if q <= 0:
-                skipped.append(sym)
-            total += round(q*price*(1+float(s.get("buy_cash_buffer_pct",10))/100),2)
-        return round(total,2), skipped
-    except Exception:
-        return None, []
+    # SGOV 전용 전환 후에는 장부에 활성 종목이 남아도 주식 적립을 실행하지 않는다.
+    # SGOV 필요액은 _sgov_need_line에서 별도로 계산한다.
+    return 0.0, []
+
 
 def _meritz_dca_need(now=None):
     """Read-only 3번 need; None when price/state unavailable, never invent prices."""
