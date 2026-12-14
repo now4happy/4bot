@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# 사무실 vNEXT (2026-12-14): 현금 알람 하루 5번(평일 08:43·09:05·11:50·16:30·20:00) + 알람 메시지에 [🔕 현금 알람 끄기] 버튼
 # 사무실 v2.2.8 (2026-12-14): 현금 알람 서버 이전 — 정기 실행 때 현금 합계(시트 수동 + 메리츠·토스·빗썸 실시간)를
 #   계산해 기준 이하이면 별도 텔레그램 알람 1회(중복 방지·회복 초기화, 금액 미표시). 끄기: /etc/bot-office/cash_alarm.json {"enabled": false}
 # 사무실 v2.2.8 (2026-12-14): 5번 SGOV 독립 서비스 전환
@@ -1830,12 +1831,32 @@ def send(text):
         print("텔레그램 전송 실패:", e); return False
 
 
+def send_cash_alarm(text):
+    """현금 알람 전용 전송: [🔕 현금 알람 끄기] 인라인 버튼 포함 (사무실 열기 버튼 없음).
+    콜백 cash:off 는 office_secretary.handle_callback 가 처리한다."""
+    cfg = load(TELEGRAM_CFG, {})
+    token, chat = cfg.get("token"), cfg.get("chat_id")
+    if not token or not chat:
+        print(text); print("\n(사무실 비서 텔레그램 설정이 없어 화면에만 출력)"); return False
+    payload = {"chat_id": chat, "text": text, "parse_mode": "HTML",
+               "disable_web_page_preview": True,
+               "reply_markup": {"inline_keyboard": [[{"text": "🔕 현금 알람 끄기",
+                                                      "callback_data": "cash:off"}]]}}
+    try:
+        return bool(http("POST", f"{TELEGRAM_API}/bot{token}/sendMessage",
+                         {"Content-Type": "application/json"},
+                         json.dumps(payload).encode()).get("ok", False))
+    except Exception as e:
+        print("현금 알람 전송 실패:", e); return False
+
+
 
 # ------------------------------------------------------------------ 현금 알람 (서버 자동 점검)
 # Muse 크론(cash-low-alarm-3-0)에서 이전: 정기 실행 때마다 현금 합계를 계산해
 # 기준(천만원 단위 3.0) 이하이면 별도 텔레그램 메시지로 한 번만 알린다.
 # 읽기 전용(주문·환전·시트 쓰기 없음). 금액은 메시지·상태 파일에 남기지 않는다.
-# 끄기: /etc/bot-office/cash_alarm.json 에 {"enabled": false} (파일 없으면 켜짐)
+# 끄기: 알람 메시지의 [🔕 현금 알람 끄기] 버튼 (비서가 콜백 처리) 또는 /etc/bot-office/cash_alarm.json {"enabled": false}
+# 점검 시각: 평일 09:05·11:50·16:30 정기 실행 + 08:43·20:00 비서 루프(office_secretary.maybe_cash_alarm_extra) = 하루 5번
 CASH_ALARM_CFG = R / "etc/bot-office/cash_alarm.json"
 CASH_ALARM_STATE = R / "var/lib/bot-office/cash_alarm_state.json"
 CASH_ALARM_LIMIT = 3.0          # 천만원 단위 기준 (이하이면 알람)
@@ -1938,7 +1959,7 @@ def cash_alarm_check(now=None, send_fn=None, sheet=None, live=None,
         if alerted:
             return "already"
         text = "⚠️ 현금 알람\n현금이 정해둔 기준 이하로 떨어졌어. 현금 보충이 필요한지 확인해줘."
-        if not (send_fn or send)(text):
+        if not (send_fn or send_cash_alarm)(text):
             print("현금 알람 전송 실패(다음 실행에 다시 시도)", flush=True)
             return "error"
         _cash_state_save(state_path, {"alerted": True,
@@ -1972,6 +1993,13 @@ if __name__ == "__main__":
         which = sys.argv[i + 1] if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith("--") else "all"
         text = section_balances(which=which)
         print(text) if "--print" in sys.argv else send(text)
+    elif "--cash-alarm-run" in sys.argv:
+        # 실제 점검·알람 1회 (주말 생략). 비서 루프가 08:43·20:00에 같은 함수를 직접 부른다.
+        _now = datetime.now(KST)
+        if _now.weekday() >= 5:
+            print("주말 현금 알람 점검 생략 (KST)")
+        else:
+            print("현금 알람 점검 결과:", cash_alarm_check(_now))
     elif "--cash-check" in sys.argv:
         # 발송·상태 변경 없이 기준 이하 여부만 출력 (금액 출력 안 함)
         try:
