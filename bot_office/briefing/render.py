@@ -91,6 +91,12 @@ def _fmt_total(v, cur):
     return "%s %s" % (cur, fmt_need_amount(v, cur))
 
 
+def has_shortage(res):
+    return (res.get("status") != "failed" and not _degraded(res)
+            and any(not _unknown(r) and _cents(r.get("shortage")) > 0
+                    for r in _shown_rows(res.get("rows", []))))
+
+
 def need_all_clear(res):
     """완충 메시지를 보내도 되는가: 모든 계좌 줄의 holding·need 가 확인됐고 (바벨 참고 줄 포함) 전부 충분,
     오늘 값(stale 아님·ok=false 아님·재발행 실패 아님)일 때만 True. 확인할 줄이 하나도 없으면 False."""

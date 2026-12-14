@@ -179,8 +179,6 @@ def main(argv=None, deps=None):
         # 첫 체크 09:10은 09:00 자동환전 반영용.
         if kst.weekday() >= 5 or not (9, 0) <= (kst.hour, kst.minute) <= (15, 0):
             return 0
-        if st.is_sent(today, "need-clear"):
-            return 0
         late = False  # 오후 정시 감시는 지연 전송이 아니다
 
     if not dry and not send_need:
@@ -201,16 +199,20 @@ def main(argv=None, deps=None):
             out["need"] = res_json
             if watch and render.need_all_clear(res):
                 delivery = (deliver("need-clear", render.ALL_CLEAR)
-                            if st.is_sent(today, "need-short") else "skipped")
+                            if st.is_sent(today, "need-short") and not st.is_sent(today, "need-clear")
+                            else "skipped")
+                if delivery == "sent":
+                    st.unmark_sent(today, "need-short")
             else:
-                if watch and not dry:
-                    st.mark_sent(today, "need-short")
                 time_label = kst.strftime("%H:%M") if watch else render.NEED_TIME_LABEL
                 if res["status"] == "failed":
                     text = render.need_failed_message(today, run_id, late, time_label=time_label)
                 else:
                     text = render.need_message(res, today, run_id, late, time_label=time_label)
                 delivery = deliver("need", text)
+                if watch and delivery == "sent" and render.has_shortage(res):
+                    st.mark_sent(today, "need-short")
+                    st.unmark_sent(today, "need-clear")
                 if not watch and not dry:
                     _update_streak(st, today, res, deliver, run_id)
             out["telegram"]["need"] = delivery

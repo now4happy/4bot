@@ -183,6 +183,9 @@ class Vr6Dates(unittest.TestCase):
     def test_between_dates(self):
         self.assertEqual(self.need(next_due="2026-12-21", last_done="2026-12-07"), 0)
 
+    def test_force_between_dates(self):
+        self.assertEqual(self.need(next_due="2026-12-21", last_done="2026-12-07", force=True), 100)
+
     def test_due_or_overdue(self):
         for due in ("2026-12-14", "2026-12-13"):
             self.assertEqual(self.need(next_due=due, last_done="2026-11-30"), 100)
@@ -201,14 +204,29 @@ def _fake_dollar_check(now, info):
                  "krw_need": None, "master": False})
 
 
-def _need_doc(vr6_holding, fanding):
+class SharedDollars(unittest.TestCase):
+    def test_sgov_residual(self):
+        for cash, dca, expected in [(120, 80, 40), (50, 80, 0), (None, 80, None), (120, None, None)]:
+            with self.subTest(cash=cash, dca=dca):
+                lines = _meritz(_need_doc(cash, None, label="3번", dca=dca))
+                self.assertEqual(lines[0]["holding"], cash)
+                self.assertEqual(lines[1]["holding"], expected)
+                self.assertEqual(lines[1]["sufficient"], None if expected is None else False)
+
+
+def _need_doc(vr6_holding, fanding, label="VR6", dca=None):
+    def sgov(now, h, a):
+        if label == "3번":
+            return ob._need_line("USD", h, 70, a, label="SGOV")
+
     with mock.patch.object(ob, "section_dollar_check", _fake_dollar_check), \
          mock.patch.object(ob, "barbell_seed_line", lambda toss, usd: None), \
-         mock.patch.object(ob, "meritz_fetch", lambda: [("VR6", {"USD": True}, None)]), \
+         mock.patch.object(ob, "meritz_fetch", lambda: [(label, {"USD": True}, None)]), \
          mock.patch.object(ob, "_meritz_amount", lambda by, cur, field: vr6_holding), \
          mock.patch.object(ob, "_auto_fx", lambda kind: "off"), \
          mock.patch.object(ob, "_fanding_need", lambda kind, now=None: fanding), \
-         mock.patch.object(ob, "_sgov_need_line", lambda now, h, a: None), \
+         mock.patch.object(ob, "_meritz_dca_need_detail", return_value=(dca, [])), \
+         mock.patch.object(ob, "_sgov_need_line", sgov), \
          mock.patch.object(ob, "kis_balances", lambda: {"USD": 0.0, "KRW": 0.0}), \
          mock.patch.object(ob, "_hantu_need", lambda: 0.0), \
          mock.patch.object(ob, "bithumb_accounts", lambda: {"KRW": {"balance": "10000"}}), \

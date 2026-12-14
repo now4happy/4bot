@@ -58,7 +58,9 @@ def _tok_fp(tok):
 
 
 class MeritzError(RuntimeError):
-    pass
+    def __init__(self, *args, code=None):
+        super().__init__(*args)
+        self.code = code
 
 
 class WarnNeeded(MeritzError):
@@ -246,7 +248,7 @@ class MeritzApi:
             self._refresh_token_after_post_egw()
         if code not in OK_CODES:
             msg = " — ".join(x for x in (d.get("rsp_msg"), d.get("rsp_sub_msg")) if x)
-            raise MeritzError(f"API {code} {msg}".strip())
+            raise MeritzError(f"API {code} {msg}".strip(), code=code)
         return d
 
     # ---------------- 조회 (읽기 전용)

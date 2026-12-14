@@ -1322,7 +1322,7 @@ def _fanding_need(kind, now=None):
         except (KeyError, TypeError, ValueError):
             pass  # 일정이 불명확하면 기존 계획 기준으로 계산
         else:
-            if now.date() < due and now.date() != done:
+            if not st.get("force") and now.date() < due and now.date() != done:
                 return 0.0
     try:
         if kind == "P":
@@ -1687,15 +1687,17 @@ def need_data(now=None):
     accounts = [{"name": "토스", "lines": toss_lines}]
 
     meritz = []
-    est_4 = None
+    sgov_holding = None
     auto_fx_4 = "off"
     for label, by_currency, reason in meritz_fetch():
         est = _meritz_amount(by_currency, "USD", "estm_frcr_amt") if by_currency is not None else None
         auto_fx = ("on" if load(R / "etc/meritz-accum/settings.json", {}).get("auto_fx",{}).get("on",False) else "off") if label == "3번" else _auto_fx(label)
         if label == "3번":
-            est_4 = est
             auto_fx_4 = auto_fx
             dca_total, dca_skipped = _meritz_dca_need_detail(now)
+            # 같은 달러 잔액에서 적립 몫을 먼저 확보한다.
+            if est is not None and dca_total is not None:
+                sgov_holding = max(est - dca_total, 0.0)
             line_3 = _need_line("USD", est, dca_total, auto_fx, label=label)
             if dca_skipped:
                 line_3["skipped"] = dca_skipped
@@ -1707,7 +1709,7 @@ def need_data(now=None):
         else:
             meritz.append(_need_line("USD", est, _fanding_need(label, now),
                                      auto_fx, label=label))
-    sgov_line = _sgov_need_line(now, est_4, auto_fx_4)
+    sgov_line = _sgov_need_line(now, sgov_holding, auto_fx_4)
     if sgov_line is not None:
         meritz.append(sgov_line)
     accounts.append({"name": "메리츠", "lines": meritz})

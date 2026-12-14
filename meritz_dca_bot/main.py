@@ -781,6 +781,7 @@ FX_RESULT_KO = {
     "key_bad": "메리츠 키 확인이 필요합니다",
     "gate_blocked": "실주문 안전장치로 환전하지 않았습니다",
     "already_done": "오늘 이미 환전했습니다",
+    "rejected_limit": "오늘 환전 시도 한도에 도달해 더 시도하지 않습니다.",
     "rejected": "증권사가 환전을 거절했습니다. 거절 시각부터 6분 뒤 다시 시도할 수 있습니다.",
     "master_off": "전체 전원이 꺼져 있습니다",
     "no_price": "환율 시세가 없어 환전하지 않았습니다",
@@ -1153,7 +1154,9 @@ async def polling_loop(client):
 
 
 # FX: only the daytime scheduler calls this; no new timer or US market-status gate.
-FX_KRW_SHORT_WORDS = ("부족", "가능금액", "가능 금액", "예수금", "잔고", "잔액")
+# 정방향 3099: 매도 후 5분 경과 시 매수 가능. 미처리 거절 후 6분을 기다린다.
+FX_COOLDOWN_CODE = "3099"
+FX_MAX_ATTEMPTS = 3  # KST 하루 최초 시도 포함
 FX_KST = ZoneInfo("Asia/Seoul")
 
 def fx_auto_amount(gap):
@@ -1212,7 +1215,11 @@ def _fx_record_path(day):
 def _fx_block_reason(day, now):
     try:
         record = json.loads(_fx_record_path(day).read_text(encoding="utf-8"))
-        if record.get("result") != "rejected_retryable":
+        # 구버전은 문자열로 판정해 코드·횟수가 없으므로 재시도하지 않는다.
+        attempts = record.get("attempts")
+        if (record.get("date_kst") != day or record.get("result") != "rejected_retryable"
+                or record.get("code") != FX_COOLDOWN_CODE
+                or type(attempts) is not int or not 1 <= attempts < FX_MAX_ATTEMPTS):
             return "already_done"
         at = datetime.fromisoformat(record["at"])
         return "rejected" if now - at < timedelta(minutes=6) else None
@@ -1226,17 +1233,20 @@ def _fx_mark(day, result, detail="", *, now):
     """최초 기록은 배타 생성하고, 재시도는 잠금 안에서 거절 시각을 다시 확인한다."""
     p = _fx_record_path(day)
     p.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps({"date_kst": day, "result": result, "detail": detail}, ensure_ascii=False)
+    record = {"date_kst": day, "result": result, "detail": detail, "attempts": 1}
     try:
         with p.open("x", encoding="utf-8") as f:
-            f.write(data)
+            json.dump(record, f, ensure_ascii=False)
     except FileExistsError:
         with p.open("r+", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             if _fx_block_reason(day, now):
                 raise
-            f.write(data)
+            record["attempts"] = json.load(f)["attempts"] + 1
+            f.seek(0)
+            json.dump(record, f, ensure_ascii=False)
             f.truncate()
+    return record["attempts"]
 
 
 async def maybe_auto_fx(client, now=None):
@@ -1295,19 +1305,18 @@ async def maybe_auto_fx(client, now=None):
             _fx_mark(day,"dry_run",str(amount),now=now)
             return "dry_run"
         # Persist before POST. Uncertain network results MUST NOT be retried.
-        _fx_mark(day,"uncertain","before_exchange",now=now)
+        attempts = _fx_mark(day,"uncertain","before_exchange",now=now)
         _fx_mark_last()                                  # v1.4.4: 마지막 환전 시각 (역자동환전 5분 간격 판단용, 실패해도 정방향은 그대로)
         try:
             await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), str(r2.get("exrt_stnd_time") or ""))
         except MeritzError as e:
-            msg = str(e)
-            if not msg.startswith("HTTP ") and "토큰" not in msg and "token" not in msg.lower() and (
-                re.match(r"API 3099\b", msg) or any(w in msg for w in FX_KRW_SHORT_WORDS)
-            ):
+            if e.code == FX_COOLDOWN_CODE:
                 at = now if supplied_now is not None else datetime.now(FX_KST)
-                record = {"date_kst": day, "result": "rejected_retryable", "at": at.isoformat()}
+                record = {"date_kst": day, "code": e.code, "attempts": attempts,
+                          "result": "rejected_retryable" if attempts < FX_MAX_ATTEMPTS else "rejected_limit",
+                          "at": at.isoformat()}
                 _fx_record_path(day).write_text(json.dumps(record), encoding="utf-8")
-                return "rejected"
+                return "rejected" if attempts < FX_MAX_ATTEMPTS else "rejected_limit"
             return "uncertain"
         except Exception:
             return "uncertain"
@@ -1490,7 +1499,7 @@ async def _auto_rfx_core(client, now=None):
         await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), time2, crcd="USD", mnec_clcd="2")
     except MeritzError as e:
         msg = str(e)
-        if msg.startswith("API 3099"):               # 매수 후 5분 안에는 매도 불가 — 증권사가 거절, 돈 안 움직임
+        if e.code == FX_COOLDOWN_CODE:               # 매수 후 5분 안에는 매도 불가 — 증권사가 거절, 돈 안 움직임
             return _rfx_finish(day, "stop", f"매수 직후 5분 안에는 매도할 수 없어요 ({msg})", base)
         return _rfx_finish(day, "uncertain", msg, base)
     except Exception as e:

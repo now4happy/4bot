@@ -74,6 +74,12 @@ class State:
         with open(self._marker(date, kind), "w") as f:
             f.write("sent\n")
 
+    def unmark_sent(self, date, kind):
+        try:
+            os.unlink(self._marker(date, kind))
+        except FileNotFoundError:
+            pass
+
     # 상태 (null_reissue_streak)
     def load_state(self):
         s = read_json(self.state_path, None) or {}
