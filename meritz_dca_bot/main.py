@@ -1172,6 +1172,7 @@ async def polling_loop(client):
 
 # FX: only the daytime scheduler calls this; no new timer or US market-status gate.
 # 정방향 3099: 매도 후 5분 경과 시 매수 가능. 미처리 거절 후 6분을 기다린다.
+# 근거: 2026-12-14 09:00 KST 실제 거절 응답 "API 3099 지금은 환전을 하실 수 없습니다" (환전 미실행 확인).
 FX_COOLDOWN_CODE = "3099"
 FX_MAX_ATTEMPTS = 3  # KST 하루 최초 시도 포함
 FX_KST = ZoneInfo("Asia/Seoul")

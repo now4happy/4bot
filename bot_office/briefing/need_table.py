@@ -1,3 +1,4 @@
+# 배포본 일치: run.py need-watch와 같은 버전으로 함께 배포돼야 한다 (collect refresh 인자).
 # briefing/need_table.py — need.json 읽기 → 재발행 규칙 → 계좌 행 계산
 # need.json 구조 (Q1·Q16, Muse 서버 확인, 키만):
 #   ok(bool), as_of_kst(str), accounts[{name, lines[{label?, currency, holding|null, need|null, sufficient, auto_fx}]}],
