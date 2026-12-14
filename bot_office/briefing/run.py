@@ -177,6 +177,12 @@ def main(argv=None, deps=None):
         return "failed" if late else "pending"
 
     watch = args.stage == "need-watch"
+    if args.stage == "all":
+        # briefing.service 가 옛 ExecStart(run all)로 남아 있어도 평일 감시 창 안에서는
+        # need-watch 와 똑같이 돈다 (마커에 막히지 않고 시간별 재체크). 창 밖 all 은 기존 그대로.
+        _kst = now.astimezone(KST)
+        if _kst.weekday() < 5 and WATCH_START <= (_kst.hour, _kst.minute) <= WATCH_LAST:
+            watch = True
     if watch:
         kst = now.astimezone(KST)
         # 시간별 재체크 (풀이님 결정 2026-12-14): 평일 09:10~15:10 KST 매시간. 15:10 이 마지막 체크다.
