@@ -1,7 +1,7 @@
 {
   "ok": true,
-  "as_of_kst": "2026-12-14 10:17:00",
-  "as_of_et": "2026-12-13 20:17:00",
+  "as_of_kst": "2026-12-14 10:18:00",
+  "as_of_et": "2026-12-13 20:18:00",
   "market_open": true,
   "source": "toss",
   "prices": {
@@ -21,12 +21,12 @@
     "35": 785.76,
     "37": 95,
     "38": 95,
-    "41": 15376.61
+    "41": 15377.64
   },
   "totals": {
-    "api_sum": 51003.83,
+    "api_sum": 51004.86,
     "cash": 24858.5,
-    "total_assets": 70085.87
+    "total_assets": 70086.9
   },
   "market_open_us": false,
   "market_open_kr": true,
@@ -36,50 +36,50 @@
     "api_ex41": 35627.218428,
     "cash": 24858.496128,
     "manual": 19082.041,
-    "krx_total": 15376.611
+    "krx_total": 15377.644
   },
   "krx": {
-    "as_of_kst": "2026-12-14 10:17:00",
+    "as_of_kst": "2026-12-14 10:18:00",
     "stocks": [
       {
         "code": "411060",
         "name": "ACE KRX금현물",
         "qty": 233,
         "avg_price": 29535,
-        "price": 22120,
-        "value_manw": 515.4
+        "price": 22100,
+        "value_manw": 514.93
       },
       {
         "code": "066570",
         "name": "LG전자",
         "qty": 31,
         "avg_price": 166722,
-        "price": 151400,
-        "value_manw": 469.34
+        "price": 151000,
+        "value_manw": 468.1
       },
       {
         "code": "035420",
         "name": "NAVER",
         "qty": 14,
         "avg_price": 194121,
-        "price": 160300,
-        "value_manw": 224.42
+        "price": 160400,
+        "value_manw": 224.56
       },
       {
         "code": "178920",
         "name": "PI첨단소재",
         "qty": 281,
         "avg_price": 18940,
-        "price": 14420,
-        "value_manw": 405.2
+        "price": 14430,
+        "value_manw": 405.48
       },
       {
         "code": "449450",
         "name": "PLUS K방산",
         "qty": 136,
         "avg_price": 43823,
-        "price": 34865,
-        "value_manw": 474.16
+        "price": 34905,
+        "value_manw": 474.71
       },
       {
         "code": "005490",
@@ -94,8 +94,8 @@
         "name": "RISE 200",
         "qty": 57,
         "avg_price": 96933,
-        "price": 80715,
-        "value_manw": 460.08
+        "price": 80700,
+        "value_manw": 459.99
       },
       {
         "code": "475350",
@@ -110,32 +110,32 @@
         "name": "SK하이닉스",
         "qty": 4,
         "avg_price": 1393354,
-        "price": 1216000,
-        "value_manw": 486.4
+        "price": 1218000,
+        "value_manw": 487.2
       },
       {
         "code": "0080Y0",
         "name": "SOL 조선TOP3플러스레버리지",
         "qty": 1370,
         "avg_price": 8089,
-        "price": 3595,
-        "value_manw": 492.51
+        "price": 3585,
+        "value_manw": 491.14
       },
       {
         "code": "462010",
         "name": "TIGER 2차전지소재Fn",
         "qty": 1372,
         "avg_price": 5023,
-        "price": 4465,
-        "value_manw": 612.6
+        "price": 4460,
+        "value_manw": 611.91
       },
       {
         "code": "360750",
         "name": "TIGER 미국S&P500",
         "qty": 251,
         "avg_price": 24271,
-        "price": 23270,
-        "value_manw": 584.08
+        "price": 23265,
+        "value_manw": 583.95
       },
       {
         "code": "371460",
@@ -158,8 +158,8 @@
         "name": "TIGER 코리아휴머노이드로봇산업",
         "qty": 398,
         "avg_price": 8561,
-        "price": 10090,
-        "value_manw": 401.58
+        "price": 10075,
+        "value_manw": 400.99
       },
       {
         "code": "0015G0",
@@ -174,16 +174,16 @@
         "name": "레이크머티리얼즈",
         "qty": 463,
         "avg_price": 13104,
-        "price": 12740,
-        "value_manw": 589.86
+        "price": 12790,
+        "value_manw": 592.18
       },
       {
         "code": "005930",
         "name": "삼성전자",
         "qty": 22,
         "avg_price": 220272,
-        "price": 178400,
-        "value_manw": 392.48
+        "price": 178500,
+        "value_manw": 392.7
       },
       {
         "code": "068270",
@@ -198,8 +198,8 @@
         "name": "에코프로머티",
         "qty": 170,
         "avg_price": 43138,
-        "price": 31700,
-        "value_manw": 538.9
+        "price": 31650,
+        "value_manw": 538.05
       },
       {
         "code": "247540",
@@ -214,8 +214,8 @@
         "name": "오픈엣지테크놀로지",
         "qty": 674,
         "avg_price": 8685,
-        "price": 7660,
-        "value_manw": 516.28
+        "price": 7680,
+        "value_manw": 517.63
       },
       {
         "code": "032820",
@@ -230,16 +230,16 @@
         "name": "이수페타시스",
         "qty": 82,
         "avg_price": 84916,
-        "price": 76600,
-        "value_manw": 628.12
+        "price": 76400,
+        "value_manw": 626.48
       },
       {
         "code": "022100",
         "name": "포스코DX",
         "qty": 249,
         "avg_price": 24125,
-        "price": 24500,
-        "value_manw": 610.05
+        "price": 24550,
+        "value_manw": 611.29
       },
       {
         "code": "352820",
@@ -270,16 +270,16 @@
         "name": "한화시스템",
         "qty": 81,
         "avg_price": 62530,
-        "price": 68100,
-        "value_manw": 551.61
+        "price": 68200,
+        "value_manw": 552.42
       },
       {
         "code": "000720",
         "name": "현대건설",
         "qty": 56,
         "avg_price": 96085,
-        "price": 80100,
-        "value_manw": 448.56
+        "price": 80000,
+        "value_manw": 448
       },
       {
         "code": "005380",
@@ -294,11 +294,11 @@
         "name": "휴젤",
         "qty": 19,
         "avg_price": 217610,
-        "price": 216500,
-        "value_manw": 411.35
+        "price": 217000,
+        "value_manw": 412.3
       }
     ],
-    "total_manw": 15376.61,
+    "total_manw": 15377.64,
     "unavailable": []
   }
 }
