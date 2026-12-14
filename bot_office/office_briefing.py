@@ -1852,11 +1852,11 @@ def send_cash_alarm(text):
 
 
 # ------------------------------------------------------------------ 현금 알람 (서버 자동 점검)
-# Muse 크론(cash-low-alarm-3-0)에서 이전: 정기 실행 때마다 현금 합계를 계산해
+# Muse 크론(cash-low-alarm-3-0)에서 이전: 점검 시각마다 현금 합계를 계산해
 # 기준(천만원 단위 3.0) 이하이면 별도 텔레그램 메시지로 한 번만 알린다.
 # 읽기 전용(주문·환전·시트 쓰기 없음). 금액은 메시지·상태 파일에 남기지 않는다.
 # 끄기: 알람 메시지의 [🔕 현금 알람 끄기] 버튼 (비서가 콜백 처리) 또는 /etc/bot-office/cash_alarm.json {"enabled": false}
-# 점검 시각: 평일 09:05·11:50·16:30 정기 실행 + 08:43·20:00 비서 루프(office_secretary.maybe_cash_alarm_extra) = 하루 5번
+# 점검 시각: 평일 09:10·10:30·11:50·13:10·14:30 하루 5번, 전부 비서 루프(office_secretary.maybe_cash_alarm)가 맡는다
 CASH_ALARM_CFG = R / "etc/bot-office/cash_alarm.json"
 CASH_ALARM_STATE = R / "var/lib/bot-office/cash_alarm_state.json"
 CASH_ALARM_LIMIT = 3.0          # 천만원 단위 기준 (이하이면 알람)
@@ -1975,16 +1975,12 @@ def cash_alarm_check(now=None, send_fn=None, sheet=None, live=None,
 
 
 def scheduled_run(now=None):
-    """평일 정기 실행: 텔레그램 전송 없이 need.json만 발행 + 현금 알람 점검."""
+    """평일 정기 실행: 텔레그램 전송 없이 need.json만 발행. 현금 알람 점검은 비서 루프가 맡는다."""
     now = (now or datetime.now(KST)).astimezone(KST)
     if now.weekday() >= 5:
         print("주말 정기 브리핑 생략 (KST)")
         return
     print("need.json 발행 결과:", write_need_json(now))
-    try:
-        print("현금 알람 점검 결과:", cash_alarm_check(now))
-    except Exception as e:      # 현금 점검이 브리핑 실행을 실패로 만들지 않음
-        print("현금 알람 점검 오류:", type(e).__name__, str(e)[:120], flush=True)
 
 
 if __name__ == "__main__":
@@ -1994,7 +1990,7 @@ if __name__ == "__main__":
         text = section_balances(which=which)
         print(text) if "--print" in sys.argv else send(text)
     elif "--cash-alarm-run" in sys.argv:
-        # 실제 점검·알람 1회 (주말 생략). 비서 루프가 08:43·20:00에 같은 함수를 직접 부른다.
+        # 실제 점검·알람 1회 (주말 생략). 비서 루프가 점검 시각마다 같은 함수를 직접 부른다.
         _now = datetime.now(KST)
         if _now.weekday() >= 5:
             print("주말 현금 알람 점검 생략 (KST)")

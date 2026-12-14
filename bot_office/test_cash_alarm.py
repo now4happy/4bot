@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 사무실 v2.2.9 (2026-12-14): 현금 알람 하루 5번·끄기 버튼 시험 (기존 9개 유지)
+# 사무실 vNEXT (2026-12-14): 현금 알람 점검 09:10~14:30 하루 5번·끄기 버튼 시험
 # 실서버·네트워크·텔레그램 없이 가짜 시트/실시간 값으로만 돈다. 숫자는 전부 자리표시자.
 # 실행: cd bot_office && python3 test_cash_alarm.py -v
 import json
@@ -183,43 +183,51 @@ class CashButtonTest(unittest.TestCase):
                                   "callback_data": "cash:off"}]])
 
 
-class CashExtraScheduleTest(unittest.TestCase):
+class CashAlarmScheduleTest(unittest.TestCase):
     KST = ZoneInfo("Asia/Seoul")
+    TIMES = [(9, 10), (10, 30), (11, 50), (13, 10), (14, 30)]
 
     def at(self, day, hour, minute):
         # 2026-12-14 월요일, 2026-12-19 토요일
         return datetime(2026, 12, day, hour, minute, tzinfo=self.KST)
 
-    def test_extra_times_run_once_each(self):
-        st, calls = {}, []
-        fn = lambda now: calls.append(now) or "ok"   # noqa: E731
-        with mock.patch.object(sec, "save_like", return_value=None):
-            self.assertEqual(
-                sec.maybe_cash_alarm_extra(st, self.at(14, 8, 43), fn), "08:43")
-            self.assertIsNone(
-                sec.maybe_cash_alarm_extra(st, self.at(14, 8, 50), fn))
-            self.assertEqual(
-                sec.maybe_cash_alarm_extra(st, self.at(14, 20, 0), fn), "20:00")
-            self.assertIsNone(
-                sec.maybe_cash_alarm_extra(st, self.at(14, 20, 5), fn))
-        self.assertEqual(len(calls), 2)
+    def test_five_times_all_between_0910_and_1500(self):
+        self.assertEqual(list(sec.CASH_ALARM_TIMES), self.TIMES)
+        for hour, minute in sec.CASH_ALARM_TIMES:
+            self.assertTrue((9, 10) <= (hour, minute) < (15, 0))
 
-    def test_extra_times_weekend_and_outside_window_skip(self):
+    def test_each_time_runs_once(self):
         st, calls = {}, []
         fn = lambda now: calls.append(now) or "ok"   # noqa: E731
         with mock.patch.object(sec, "save_like", return_value=None):
+            for hour, minute in self.TIMES:
+                label = "%02d:%02d" % (hour, minute)
+                self.assertEqual(
+                    sec.maybe_cash_alarm(st, self.at(14, hour, minute), fn), label)
+                self.assertIsNone(
+                    sec.maybe_cash_alarm(st, self.at(14, hour, minute + 5), fn))
+        self.assertEqual(len(calls), 5)
+
+    def test_outside_window_and_weekend_skip(self):
+        st, calls = {}, []
+        fn = lambda now: calls.append(now) or "ok"   # noqa: E731
+        with mock.patch.object(sec, "save_like", return_value=None):
+            for hour, minute in [(8, 43), (9, 5), (16, 30), (20, 0)]:
+                self.assertIsNone(
+                    sec.maybe_cash_alarm(st, self.at(14, hour, minute), fn))
             self.assertIsNone(
-                sec.maybe_cash_alarm_extra(st, self.at(19, 8, 43), fn))   # 토요일
+                sec.maybe_cash_alarm(st, self.at(19, 9, 10), fn))   # 토요일
             self.assertIsNone(
-                sec.maybe_cash_alarm_extra(st, self.at(14, 12, 0), fn))   # 창 밖
-            self.assertIsNone(
-                sec.maybe_cash_alarm_extra(st, self.at(14, 9, 20), fn))   # 창 지남
+                sec.maybe_cash_alarm(st, self.at(14, 12, 30), fn))  # 창 밖
         self.assertEqual(calls, [])
 
-    def test_five_checks_a_day(self):
-        # 브리핑 정기 3번 + 비서 추가 2번 = 하루 5번, 시각 중복 없음
-        briefing_times = {(9, 5), (11, 50), (16, 30)}
-        self.assertEqual(len(briefing_times | set(sec.CASH_EXTRA_TIMES)), 5)
+    def test_briefing_scheduled_run_does_not_check_cash(self):
+        # 09:05·16:30 정기 실행에서 현금 점검을 하지 않는다 (점검은 비서 루프 5번만)
+        with mock.patch.object(ob, "write_need_json", return_value="ok"), \
+                mock.patch.object(ob, "cash_alarm_check") as chk:
+            ob.scheduled_run(self.at(14, 9, 5))
+            ob.scheduled_run(self.at(14, 16, 30))
+        chk.assert_not_called()
 
 
 if __name__ == "__main__":

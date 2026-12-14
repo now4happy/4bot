@@ -328,14 +328,15 @@ def maybe_daily_chart(tg, st, now_kst=None):
 
 
 
-# 현금 알람 추가 점검: 평일 08:43·20:00 KST (브리핑 정기 실행 09:05·11:50·16:30 과 합쳐 하루 5번).
+# 현금 알람 점검: 평일 09:10·10:30·11:50·13:10·14:30 KST 하루 5번 전부 비서 루프가 맡는다.
 # 전용 타이머 유닛은 업데이터가 설치하지 않아 수동 설치가 필요하므로, 항상 도는 비서 루프에 얹는다.
-CASH_EXTRA_TIMES = ((8, 43), (20, 0))
-CASH_EXTRA_WINDOW_MIN = 30
+# 비서가 꺼져 있으면 그날 점검은 빠진다.
+CASH_ALARM_TIMES = ((9, 10), (10, 30), (11, 50), (13, 10), (14, 30))
+CASH_ALARM_WINDOW_MIN = 30
 
 
-def maybe_cash_alarm_extra(st, now_kst=None, check_fn=None):
-    """추가 점검 시각 창(30분) 안에 오늘 그 시각 점검을 아직 안 했으면 1회 실행 → 실행한 시각 문자열 또는 None.
+def maybe_cash_alarm(st, now_kst=None, check_fn=None):
+    """점검 시각 창(30분) 안에 오늘 그 시각 점검을 아직 안 했으면 1회 실행 → 실행한 시각 문자열 또는 None.
     실행 전에 완료로 표시해 루프가 반복 실행하지 않게 한다 (점검 실패 시 다음 점검 시각에 다시)."""
     now_kst = now_kst or datetime.now(KST)
     if now_kst.weekday() >= 5:
@@ -345,18 +346,18 @@ def maybe_cash_alarm_extra(st, now_kst=None, check_fn=None):
     if not isinstance(done, dict) or done.get("date") != today:
         done = {"date": today, "times": []}
         st["cash_extra_done"] = done
-    for hour, minute in CASH_EXTRA_TIMES:
+    for hour, minute in CASH_ALARM_TIMES:
         label = "%02d:%02d" % (hour, minute)
         if label in done["times"]:
             continue
         start = now_kst.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if not (start <= now_kst < start + timedelta(minutes=CASH_EXTRA_WINDOW_MIN)):
+        if not (start <= now_kst < start + timedelta(minutes=CASH_ALARM_WINDOW_MIN)):
             continue
         done["times"].append(label)
         try:
             save_like(STATE, st)
         except Exception as e:
-            print("현금 알람 추가 점검 상태 저장 오류:", type(e).__name__, flush=True)
+            print("현금 알람 점검 상태 저장 오류:", type(e).__name__, flush=True)
         try:
             if check_fn is not None:
                 result = check_fn(now_kst)
@@ -364,9 +365,9 @@ def maybe_cash_alarm_extra(st, now_kst=None, check_fn=None):
                 result = _uscal.cash_alarm_check(now_kst)
             else:
                 result = "unavailable"
-            print("현금 알람 추가 점검", label, "결과:", result, flush=True)
+            print("현금 알람 점검", label, "결과:", result, flush=True)
         except Exception as e:
-            print("현금 알람 추가 점검 오류:", type(e).__name__, flush=True)
+            print("현금 알람 점검 오류:", type(e).__name__, flush=True)
         return label
     return None
 
@@ -390,9 +391,9 @@ def main():
         except Exception as e:
             print("일일 상황판 확인 오류:", type(e).__name__, flush=True)
         try:
-            maybe_cash_alarm_extra(st)   # 현금 알람 하루 5번 중 08:43·20:00 점검
+            maybe_cash_alarm(st)   # 현금 알람 하루 5번 점검 (09:10~14:30)
         except Exception as e:
-            print("현금 알람 추가 점검 확인 오류:", type(e).__name__, flush=True)
+            print("현금 알람 점검 확인 오류:", type(e).__name__, flush=True)
         try:
             q = {"timeout": 5 if waiting else 30, "allowed_updates": json.dumps(["message", "callback_query"])}
             if offset:
