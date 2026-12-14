@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.3.2 · 2026-12-14 12:32 (KST)
+- 파일: office_briefing.py, test_need_krw.py
+- 내용: 브리핑 부족 계산 수정: 한투 필요액 고정 + 원화 반영 (vNEXT)
+- 브랜치: staging
+
 ## v2.3.1 · 2026-12-14 11:06 (KST)
 - 파일: office_briefing.py, office_secretary.py, test_cash_alarm.py
 - 내용: 사무실 vNEXT: 현금 알람 평일 04:00 점검·10:00 발송
