@@ -1,5 +1,10 @@
 # briefing 변경 기록
 
+## v1.0.8 · 2026-12-14 10:40 (KST)
+- 파일: need_table.py, render.py, run.py, state.py
+- 내용: 브리핑 부족 2차 보완: 3099 실제 거절 근거, need_table 함께 배포
+- 브랜치: staging
+
 ## v1.0.7 · 2026-12-14 10:09 (KST)
 - 파일: need_table.py, render.py, run.py
 - 내용: 사무실 vNEXT: 시세 서비스 시트 행 이동 대응 (토스 행 의미 변경 포함)

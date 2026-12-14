@@ -1,4 +1,9 @@
-# 메리츠 적립 변경 기록
+# meritz_sgov.service 변경 기록
+
+## v1.4.9 · 2026-12-14 10:40 (KST)
+- 파일: main.py, meritz_api.py, sgov_service.py, t_core.py
+- 내용: 브리핑 부족 2차 보완: 3099 실제 거절 근거, need_table 함께 배포
+- 브랜치: staging
 
 ## v1.4.8 · 2026-12-14 10:09 (KST)
 - 파일: main.py

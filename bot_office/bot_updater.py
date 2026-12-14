@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 사무실 vNEXT (2026-12-14): 5번 SGOV 독립 서비스 전환
+# 사무실 v2.2.8 (2026-12-14): 5번 SGOV 독립 서비스 전환
 # 사무실 v2.1.9 (2026-12-04): ① 판 24(791f8c6c) 낡은 파일 덮기로 사라진 audit-fix 9-1·9-2 되살림 — CHANGELOG 기록 실패가 커밋·태그·푸시를 막지 않음(write_changelog),
 #   main 푸시가 성공했을 때만 옛 브랜치 삭제·staging 맞춤(push_main_then_staging) ② captures/·live-board 데이터 브랜치를 STATUS.md '대기 중인 업로드'에서도 제외
 # 사무실 v2.0.2 (2026-11-24, 방 P매매 검증): captures/ 데이터 브랜치를 업데이트 대기에서 제외 — 매일 쌓이는 표·검증 데이터 커밋이 "허용되지 않은 파일" 알림으로 반복됨 (captures/p-verify v15, 무시해도 수동 확인 때 다시 뜸). scan()·live_branches()에서 건너뛰고, prune()이 남은 대기 건을 지움.
