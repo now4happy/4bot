@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.3.1 · 2026-12-14 11:06 (KST)
+- 파일: office_briefing.py, office_secretary.py, test_cash_alarm.py
+- 내용: 사무실 vNEXT: 현금 알람 평일 04:00 점검·10:00 발송
+- 브랜치: staging
+
 ## v2.3.0 · 2026-12-14 10:59 (KST)
 - 파일: office_briefing.py, office_secretary.py, test_cash_alarm.py
 - 내용: 사무실 vNEXT: 현금 알람 점검 09:10~14:30 하루 5번
