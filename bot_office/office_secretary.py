@@ -64,7 +64,8 @@ from zoneinfo import ZoneInfo
 R = Path(os.environ.get("OFFICE_ROOT", "/"))
 TELEGRAM_CFG = R / "etc/bot-office/telegram.json"
 STATE = R / "var/lib/bot-office/secretary.json"
-CASH_ALARM_CFG = R / "etc/bot-office/cash_alarm.json"   # 현금 알람 켜기/끄기 (office_briefing.cash_alarm_check 가 읽음)
+CASH_ALARM_CFG = R / "etc/bot-office/cash_alarm.json"   # 현금 알람 켜기/끄기 (office_briefing 이 읽음)
+CASH_ALARM_STATE = R / "var/lib/bot-office/cash_alarm_state.json"   # 현금 알람 보류/알림 상태 (office_briefing 과 공유)
 TELEGRAM_API = os.environ.get("OFFICE_TELEGRAM_API", "https://api.telegram.org")
 SYSTEMCTL = os.environ.get("OFFICE_SYSTEMCTL", "systemctl")
 KST, EST = ZoneInfo("Asia/Seoul"), ZoneInfo("America/New_York")
@@ -203,8 +204,9 @@ CASH_OFF_ROWS = [[{"text": "🔕 현금 알람 끄기", "callback_data": "cash:o
 CASH_ON_ROWS = [[{"text": "🔔 다시 켜기", "callback_data": "cash:on"}]]
 
 
-def set_cash_alarm_enabled(enabled, cfg_path=None):
-    """현금 알람 설정 파일의 enabled 만 바꾸고 나머지 키는 유지 → 성공 여부"""
+def set_cash_alarm_enabled(enabled, cfg_path=None, state_path=None):
+    """현금 알람 설정 파일의 enabled 만 바꾸고 나머지 키는 유지 → 성공 여부.
+    끌 때는 보류(pending) 발송도 취소한다 (04:00 점검 뒤 10:00 발송 전에 꺼도 안 나가게)."""
     cfg_path = cfg_path or CASH_ALARM_CFG
     cfg = load(cfg_path, {})
     if not isinstance(cfg, dict):
@@ -212,10 +214,19 @@ def set_cash_alarm_enabled(enabled, cfg_path=None):
     cfg["enabled"] = bool(enabled)
     try:
         save_like(cfg_path, cfg)
-        return True
     except Exception as e:
         print("현금 알람 설정 저장 실패:", type(e).__name__, flush=True)
         return False
+    if not enabled:
+        try:
+            state_path = state_path or CASH_ALARM_STATE
+            state = load(state_path, {})
+            if isinstance(state, dict) and state.get("pending"):
+                state["pending"] = False
+                save_like(state_path, state)
+        except Exception as e:
+            print("현금 알람 보류 취소 실패:", type(e).__name__, flush=True)
+    return True
 
 
 def handle_callback(tg, st, cb):
@@ -328,16 +339,18 @@ def maybe_daily_chart(tg, st, now_kst=None):
 
 
 
-# 현금 알람 점검: 평일 09:10·10:30·11:50·13:10·14:30 KST 하루 5번 전부 비서 루프가 맡는다.
+# 현금 알람: 평일 04:00 KST 한 번 점검해 기준 이하이면 보류로 저장하고,
+# 같은 날 오전 10:00 KST에 부족한 경우에만 알람을 보낸다. 전부 비서 루프가 맡는다.
 # 전용 타이머 유닛은 업데이터가 설치하지 않아 수동 설치가 필요하므로, 항상 도는 비서 루프에 얹는다.
-# 비서가 꺼져 있으면 그날 점검은 빠진다.
-CASH_ALARM_TIMES = ((9, 10), (10, 30), (11, 50), (13, 10), (14, 30))
+# 비서가 꺼져 있으면 그날 점검/발송은 빠진다.
+CASH_ALARM_JOBS = ((4, 0, "check"), (10, 0, "send"))   # (시, 분, 종류)
 CASH_ALARM_WINDOW_MIN = 30
 
 
 def maybe_cash_alarm(st, now_kst=None, check_fn=None):
-    """점검 시각 창(30분) 안에 오늘 그 시각 점검을 아직 안 했으면 1회 실행 → 실행한 시각 문자열 또는 None.
-    실행 전에 완료로 표시해 루프가 반복 실행하지 않게 한다 (점검 실패 시 다음 점검 시각에 다시)."""
+    """점검(04:00)/발송(10:00) 시각 창(30분) 안에 오늘 그 일을 아직 안 했으면 1회 실행
+    → 실행한 시각 문자열 또는 None. 실행 전에 완료로 표시해 루프가 반복 실행하지 않게 한다.
+    check_fn 을 주면 check_fn(now_kst, kind) 로 부른다 (시험용)."""
     now_kst = now_kst or datetime.now(KST)
     if now_kst.weekday() >= 5:
         return None
@@ -346,7 +359,7 @@ def maybe_cash_alarm(st, now_kst=None, check_fn=None):
     if not isinstance(done, dict) or done.get("date") != today:
         done = {"date": today, "times": []}
         st["cash_extra_done"] = done
-    for hour, minute in CASH_ALARM_TIMES:
+    for hour, minute, kind in CASH_ALARM_JOBS:
         label = "%02d:%02d" % (hour, minute)
         if label in done["times"]:
             continue
@@ -357,17 +370,20 @@ def maybe_cash_alarm(st, now_kst=None, check_fn=None):
         try:
             save_like(STATE, st)
         except Exception as e:
-            print("현금 알람 점검 상태 저장 오류:", type(e).__name__, flush=True)
+            print("현금 알람 상태 저장 오류:", type(e).__name__, flush=True)
         try:
             if check_fn is not None:
-                result = check_fn(now_kst)
-            elif _uscal is not None:
+                result = check_fn(now_kst, kind)
+            elif _uscal is not None and kind == "check":
                 result = _uscal.cash_alarm_check(now_kst)
+            elif _uscal is not None:
+                result = _uscal.cash_alarm_send_pending(now_kst)
             else:
                 result = "unavailable"
-            print("현금 알람 점검", label, "결과:", result, flush=True)
+            print("현금 알람", "점검" if kind == "check" else "발송", label,
+                  "결과:", result, flush=True)
         except Exception as e:
-            print("현금 알람 점검 오류:", type(e).__name__, flush=True)
+            print("현금 알람 오류:", type(e).__name__, flush=True)
         return label
     return None
 
@@ -391,7 +407,7 @@ def main():
         except Exception as e:
             print("일일 상황판 확인 오류:", type(e).__name__, flush=True)
         try:
-            maybe_cash_alarm(st)   # 현금 알람 하루 5번 점검 (09:10~14:30)
+            maybe_cash_alarm(st)   # 현금 알람 평일 04:00 점검·10:00 발송
         except Exception as e:
             print("현금 알람 점검 확인 오류:", type(e).__name__, flush=True)
         try:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # 사무실 v2.2.9 (2026-12-14): 현금 알람 하루 5번(평일 08:43·09:05·11:50·16:30·20:00) + 알람 메시지에 [🔕 현금 알람 끄기] 버튼
 # 사무실 v2.2.8 (2026-12-14): 현금 알람 서버 이전 — 정기 실행 때 현금 합계(시트 수동 + 메리츠·토스·빗썸 실시간)를
-#   계산해 기준 이하이면 별도 텔레그램 알람 1회(중복 방지·회복 초기화, 금액 미표시). 끄기: /etc/bot-office/cash_alarm.json {"enabled": false}
+#   계산해 기준 이하이면 보류로 저장했다가 오전 10시에 별도 텔레그램 알람 1회(중복 방지·회복 초기화, 금액 미표시). 끄기: /etc/bot-office/cash_alarm.json {"enabled": false}
 # 사무실 v2.2.8 (2026-12-14): 5번 SGOV 독립 서비스 전환
 # 사무실 v2.2.2 (2026-12-12): 메리츠 2번(VR6) 필요 달러에 TSLA v29(meritz_tsla) 전략 현금 포함 — 설정·장부 못 읽으면 null(확인 불가)
 # 사무실 v2.1.9 (2026-12-04): 2번 스나이퍼 필요 달러가 계산 불가일 때 need.json 에 0(충분) 대신 null(확인 불가)
@@ -1852,11 +1852,12 @@ def send_cash_alarm(text):
 
 
 # ------------------------------------------------------------------ 현금 알람 (서버 자동 점검)
-# Muse 크론(cash-low-alarm-3-0)에서 이전: 점검 시각마다 현금 합계를 계산해
-# 기준(천만원 단위 3.0) 이하이면 별도 텔레그램 메시지로 한 번만 알린다.
+# Muse 크론(cash-low-alarm-3-0)에서 이전: 평일 04:00 KST 한 번 현금 합계를 계산해
+# 기준(천만원 단위 3.0) 이하이면 보류(pending)로 저장만 하고, 발송은 같은 날 오전 10:00에
+# 별도 텔레그램 메시지로 한 번만 한다. 기준 초과이면 아무 메시지도 보내지 않는다.
 # 읽기 전용(주문·환전·시트 쓰기 없음). 금액은 메시지·상태 파일에 남기지 않는다.
-# 끄기: 알람 메시지의 [🔕 현금 알람 끄기] 버튼 (비서가 콜백 처리) 또는 /etc/bot-office/cash_alarm.json {"enabled": false}
-# 점검 시각: 평일 09:10·10:30·11:50·13:10·14:30 하루 5번, 전부 비서 루프(office_secretary.maybe_cash_alarm)가 맡는다
+# 끄기: 알람 메시지의 [🔕 현금 알람 끄기] 버튼 (비서가 콜백 처리, 보류 발송도 취소) 또는 /etc/bot-office/cash_alarm.json {"enabled": false}
+# 점검·발송 시각은 전부 비서 루프(office_secretary.maybe_cash_alarm)가 맡는다
 CASH_ALARM_CFG = R / "etc/bot-office/cash_alarm.json"
 CASH_ALARM_STATE = R / "var/lib/bot-office/cash_alarm_state.json"
 CASH_ALARM_LIMIT = 3.0          # 천만원 단위 기준 (이하이면 알람)
@@ -1936,11 +1937,16 @@ def _cash_state_save(path, data):
     os.replace(tmp, path)
 
 
-def cash_alarm_check(now=None, send_fn=None, sheet=None, live=None,
-                     state_path=None, cfg=None):
-    """현금 점검 1회. 반환: off|error|alerted|already|recovered|ok
-    기준 이하이면 한 번만 알리고, 기준 위로 회복하면 상태를 초기화한다.
-    시트·계산 실패 시 알리지 않고 상태도 바꾸지 않는다."""
+def _cash_state_load(state_path):
+    state = load(state_path, {})
+    return state if isinstance(state, dict) else {}
+
+
+def cash_alarm_check(now=None, sheet=None, live=None, state_path=None, cfg=None):
+    """현금 점검 1회 (평일 04:00). 발송하지 않는다. 반환: off|error|pending|already|recovered|ok
+    기준 이하이고 아직 안 알렸으면 보류(pending)로 저장해 10:00 발송을 기다린다.
+    기준 위로 회복하면 보류·알림 상태를 초기화한다.
+    시트·계산 실패 시 상태를 바꾸지 않는다 (전날 보류는 유지)."""
     cfg = load(CASH_ALARM_CFG, {}) if cfg is None else cfg
     if isinstance(cfg, dict) and cfg.get("enabled") is False:
         return "off"
@@ -1953,26 +1959,54 @@ def cash_alarm_check(now=None, send_fn=None, sheet=None, live=None,
     except Exception as e:
         print("현금 알람 점검 실패(무발송):", type(e).__name__, str(e)[:120], flush=True)
         return "error"
-    state = load(state_path, {})
-    alerted = bool(state.get("alerted")) if isinstance(state, dict) else False
+    state = _cash_state_load(state_path)
+    alerted = bool(state.get("alerted"))
+    pending = bool(state.get("pending"))
+    today = now.strftime("%Y-%m-%d")
     if total <= CASH_ALARM_LIMIT:
         if alerted:
+            if pending:   # 이미 알린 상태의 보류는 정리
+                _cash_state_save(state_path, {"alerted": True, "pending": False,
+                                              "date": today, "source": "server"})
             return "already"
-        text = "⚠️ 현금 알람\n현금이 정해둔 기준 이하로 떨어졌어. 현금 보충이 필요한지 확인해줘."
-        if not (send_fn or send_cash_alarm)(text):
-            print("현금 알람 전송 실패(다음 실행에 다시 시도)", flush=True)
-            return "error"
-        _cash_state_save(state_path, {"alerted": True,
-                                      "date": now.strftime("%Y-%m-%d"),
-                                      "source": "server"})
-        return "alerted"
-    if alerted:
-        _cash_state_save(state_path, {"alerted": False,
-                                      "date": now.strftime("%Y-%m-%d"),
-                                      "source": "server"})
+        if not pending:
+            _cash_state_save(state_path, {"alerted": False, "pending": True,
+                                          "date": today, "source": "server"})
+        return "pending"
+    if alerted or pending:
+        _cash_state_save(state_path, {"alerted": False, "pending": False,
+                                      "date": today, "source": "server"})
         return "recovered"
     return "ok"
 
+
+def cash_alarm_send_pending(now=None, send_fn=None, state_path=None, cfg=None):
+    """보류된 현금 알람 발송 1회 (평일 10:00). 반환: off|none|already|alerted|error
+    보류가 없으면 아무것도 보내지 않는다. 꺼져 있으면 보류를 취소하고 보내지 않는다.
+    발송 실패 시 보류를 유지해 다음 평일 10:00에 다시 시도한다."""
+    now = (now or datetime.now(KST)).astimezone(KST)
+    state_path = Path(state_path) if state_path else CASH_ALARM_STATE
+    state = _cash_state_load(state_path)
+    if not state.get("pending"):
+        return "none"
+    today = now.strftime("%Y-%m-%d")
+    cfg = load(CASH_ALARM_CFG, {}) if cfg is None else cfg
+    if isinstance(cfg, dict) and cfg.get("enabled") is False:
+        _cash_state_save(state_path, {"alerted": bool(state.get("alerted")),
+                                      "pending": False,
+                                      "date": today, "source": "server"})
+        return "off"
+    if state.get("alerted"):
+        _cash_state_save(state_path, {"alerted": True, "pending": False,
+                                      "date": today, "source": "server"})
+        return "already"
+    text = "⚠️ 현금 알람\n현금이 정해둔 기준 이하로 떨어졌어. 현금 보충이 필요한지 확인해줘."
+    if not (send_fn or send_cash_alarm)(text):
+        print("현금 알람 전송 실패(보류 유지, 다음 평일 10시에 다시 시도)", flush=True)
+        return "error"
+    _cash_state_save(state_path, {"alerted": True, "pending": False,
+                                  "date": today, "source": "server"})
+    return "alerted"
 
 def scheduled_run(now=None):
     """평일 정기 실행: 텔레그램 전송 없이 need.json만 발행. 현금 알람 점검은 비서 루프가 맡는다."""
@@ -1990,12 +2024,19 @@ if __name__ == "__main__":
         text = section_balances(which=which)
         print(text) if "--print" in sys.argv else send(text)
     elif "--cash-alarm-run" in sys.argv:
-        # 실제 점검·알람 1회 (주말 생략). 비서 루프가 점검 시각마다 같은 함수를 직접 부른다.
+        # 실제 점검 1회 (주말 생략, 발송 없음·보류 저장만). 비서 루프가 04:00에 같은 함수를 직접 부른다.
         _now = datetime.now(KST)
         if _now.weekday() >= 5:
             print("주말 현금 알람 점검 생략 (KST)")
         else:
             print("현금 알람 점검 결과:", cash_alarm_check(_now))
+    elif "--cash-alarm-send" in sys.argv:
+        # 보류된 알람 발송 1회 (주말 생략). 비서 루프가 10:00에 같은 함수를 직접 부른다.
+        _now = datetime.now(KST)
+        if _now.weekday() >= 5:
+            print("주말 현금 알람 발송 생략 (KST)")
+        else:
+            print("현금 알람 발송 결과:", cash_alarm_send_pending(_now))
     elif "--cash-check" in sys.argv:
         # 발송·상태 변경 없이 기준 이하 여부만 출력 (금액 출력 안 함)
         try:
