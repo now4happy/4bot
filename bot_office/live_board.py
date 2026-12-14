@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 # ==========================================================
 # FILE: /opt/bot-office/live_board.py   (사무실 v1.7.2)
+# 사무실 vNEXT: 시트 행 이동 대응 — 빗썸 예수금·키움 머니마켓·수동 머리글 행이 생겨 아래 블록이 한 줄씩 밀림.
+#  JSON 행 번호(37=BTC·38=ETH·41=국내주식·43=한투달러화·46~50,54=수동)는 그대로 두고 읽는 칸만 새 행으로 맞춤.
+#  키움 머니마켓(시트 41행)은 키움 예수금(40행)에 합산. 국내주식 정적 폴백은 시트 C42.
+#  토스 행 의미 변경: 34행=예수금(USD, 환율만), 35행=주식(C35=E35 정적), 현금 합계는 시트 B84 식대로.
 # 사무실 v1.7.2 (2026-11-13): 키움 잔고 캡처 + 매매내역 기준 수량 변경 (일본종합상사 416→362, 오픈엣지 917→674, 하이브 26→18; 평단 불변) — v1.6.8 스냅샷 코드 유지해 재적용
 # 사무실 v1.6.8
 # v1.6.8: 스나이퍼 현재가 스냅샷(sniper_snapshot.json)을 live_board 발행이 대신 써준다.
@@ -234,17 +238,22 @@ def num0(values, ref):
 
 # ---------------- 계산 (API 와 분리 · 시트 수식과 같은 식)
 # 행 → (수량 칸, 시세 키) · 시세 키 None = 달러 그대로(환율만)
-QTY_ROWS = {27: "tqqq", 28: "soxl", 29: "soxl", 30: "tqqq", 33: None, 34: "soxl", 35: None}
-STATIC_C = (26, 31, 32, 36, 39, 40, 46, 47, 48, 49, 50, 54)       # 정적 값 (C열) · v1.5.9: 41 뺌 (E41 = KRX 합계)
-STATIC_E = (37, 38, 43)                                                 # v1: 시트 E값 그대로 (BTC·ETH) · 43: 한투 달러화 (E43 = D43×환율)
+QTY_ROWS = {27: "tqqq", 28: "soxl", 29: "soxl", 30: "tqqq", 33: None, 34: None}   # 34: 토스 예수금(USD)
+# JSON 행 번호 → 시트 행 번호 (시트 행 이동 대응 · 화면·합계 정의는 옛 번호 그대로)
+STATIC_C_MAP = {26: 26, 31: 31, 32: 32, 35: 35, 36: 36, 39: 37, 40: 40,   # 39=빗썸 예수금(시트 37행)
+                46: 47, 47: 48, 48: 49, 49: 50, 50: 51, 54: 55}   # 수동 47~51행 + 토스뱅크 55행
+STATIC_E_MAP = {37: 38, 38: 39, 43: 44}   # BTC(시트 38행)·ETH(39행)·한투 달러화(44행, E44 = D44×환율)
+STATIC_C = tuple(STATIC_C_MAP)
+STATIC_E = tuple(STATIC_E_MAP)
 OUT_ROWS = (27, 28, 29, 30, 33, 34, 35, 37, 38)
-KRX_ROW = 41                                                        # E41 국내 주식 = krx 32종목 합계
+KRX_ROW = 41                                                        # JSON 41행 국내 주식 = krx 32종목 합계 (시트 42행)
+KRX_SHEET_ROW = 42
 
 
 def sums(E):
     """반올림 전 부분합 (E41 빼고) → JSON base 칸 · 한국만 열린 분에 시트 없이 합계를 다시 내는 데 씀"""
     return {"api_ex41": sum(E[r] for r in range(26, 41)) + E[43],                 # E42 - E41 = SUM(E26:E40,E43)
-            "cash": sum(E[r] for r in (26, 39, 31, 32, 33, 36, 46, 40, 54, 43)),  # B83 (41행 없음)
+            "cash": sum(E[r] for r in (26, 40, 31, 32, 34, 39, 46, 54, 43)),  # 시트 B84 현금 식 (40에 머니마켓 포함)
             "manual": sum(E[r] for r in (46, 47, 48, 49, 50, 54))}           # E51 = SUM(E46:E50,E54)
 
 
@@ -255,7 +264,7 @@ def totals_from(base, e41):
 
 def _e41(values, e41):
     # KRX 합계가 아직 한 번도 안 나왔을 때만 (배포 직후 미국 장) 시트 C41 정적값 = v1 과 같은 값
-    return float(e41) if e41 is not None else num0(values, f"C{KRX_ROW}")
+    return float(e41) if e41 is not None else num0(values, f"C{KRX_SHEET_ROW}")
 
 
 def compute(values, soxl, tqqq, fx, e41=None):
@@ -264,16 +273,17 @@ def compute(values, soxl, tqqq, fx, e41=None):
         if not isinstance(v, (int, float)) or not v > 0:
             raise LiveError(f"bad_price_{k}")
     px = {"soxl": float(soxl), "tqqq": float(tqqq)}
-    E = {r: num0(values, f"C{r}") for r in STATIC_C}
+    E = {r: num0(values, f"C{STATIC_C_MAP[r]}") for r in STATIC_C}
+    E[40] += num0(values, "C41")   # 키움 머니마켓(시트 41행)은 키움 예수금에 합산
     for r in STATIC_E:
-        E[r] = num0(values, f"E{r}")
+        E[r] = num0(values, f"E{STATIC_E_MAP[r]}")
     for r, key in QTY_ROWS.items():
         q = num(values, f"D{r}")
         if q is None:   # 시트 IF(D="",F,...) 와 같은 폴백: 시트 E값 → 없으면 F값
             fb = num(values, f"E{r}")
             E[r] = fb if fb is not None else num0(values, f"F{r}")
         elif key is None:
-            E[r] = q * fx / 10000 + (num0(values, "C35") if r == 35 else 0.0)
+            E[r] = q * fx / 10000
         else:
             E[r] = q * px[key] * fx / 10000
     E[KRX_ROW] = _e41(values, e41)
@@ -285,9 +295,10 @@ def compute(values, soxl, tqqq, fx, e41=None):
 def compute_sheet_only(values, e41, us_rows=None):
     """한국만 열렸는데 기존 JSON 에 base 가 없을 때 (첫 발행 예외 · 미국 API 안 부름)
     미국 행 = 기존 JSON rows 값 (있으면) → 없으면 시트 E열 값 (시트 자체 폴백과 같은 값)"""
-    E = {r: num0(values, f"C{r}") for r in STATIC_C}
+    E = {r: num0(values, f"C{STATIC_C_MAP[r]}") for r in STATIC_C}
+    E[40] += num0(values, "C41")   # 키움 머니마켓(시트 41행)은 키움 예수금에 합산
     for r in STATIC_E:
-        E[r] = num0(values, f"E{r}")
+        E[r] = num0(values, f"E{STATIC_E_MAP[r]}")
     for r in QTY_ROWS:
         v = (us_rows or {}).get(str(r))
         E[r] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else num0(values, f"E{r}")
