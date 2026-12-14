@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# 사무실 vNEXT (2026-12-14): 부족 계산 — ① 한투 필요액 = SOXL·TQQQ 1회분 합계 그대로 (당일 매수 체결액 frcr_buy_amt_smtl 빼지 않음: 하루 중 흔들림 제거)
+#   ② 자동환전이 켜진 메리츠 계좌(P·VR6·테슬라·4번/SGOV)는 원화 예수금을 매수 적용환율로 달러 환산해 보유에 더함 — 원화·환율 조회 실패면 달러만 (확인 불가 아님)
+#   ③ 테슬라 보유 = (VR6 자동환전 켜짐) 달러+원화−VR6 필요 / (테슬라 자동환전만) max(달러−VR6 필요,0)+원화 — 원화는 한 번만 셈. 토스·한투·빗썸은 자동환전이 없어 그대로
 # 사무실 v2.2.9 (2026-12-14): 현금 알람 하루 5번(평일 08:43·09:05·11:50·16:30·20:00) + 알람 메시지에 [🔕 현금 알람 끄기] 버튼
 # 사무실 v2.2.8 (2026-12-14): 현금 알람 서버 이전 — 정기 실행 때 현금 합계(시트 수동 + 메리츠·토스·빗썸 실시간)를
 #   계산해 기준 이하이면 보류로 저장했다가 오전 10시에 별도 텔레그램 알람 1회(중복 방지·회복 초기화, 금액 미표시). 끄기: /etc/bot-office/cash_alarm.json {"enabled": false}
@@ -271,7 +274,7 @@ def kis_balances():
                 field = "dnca_tot_amt" if currency == "KRW" else "frcr_dncl_amt_2"
                 result[currency] = balance_value(rows[0].get(field))
                 if currency == "USD":
-                    # 당일 매수 체결액 — 한투 need에서 제외용.
+                    # 당일 매수 체결액 — 참고용. vNEXT부터 한투 need 계산에 쓰지 않는다 (하루 중 흔들림).
                     result["USD_BUY_TODAY"] = balance_value(rows[0].get("frcr_buy_amt_smtl"))
             except Exception:
                 # Isolate KRW/USD failures and never expose authenticated URLs or keys.
@@ -359,14 +362,9 @@ def _meritz_brief_token_cache(label, shared_token, keys_path):
     return private
 
 
-def meritz_fetch():
-    """메리츠 P·VR6 별도 외화잔고 조회 (읽기 전용) [MERITZ_BAL_V4].
-    → [(label, by_currency dict | None, 실패 사유 | None)] · 계좌/통화 합산 금지."""
-    here = str(Path(__file__).resolve().parent)
-    if here not in sys.path:
-        sys.path.insert(0, here)
-    result = []
-    accounts = (
+def _meritz_accounts():
+    """메리츠 계좌 (이름, 키 경로, 공유 토큰 경로). 계좌번호·키 내용은 적지 않는다."""
+    return (
         ("P", R / "etc/bot-office/meritz.json",
          R / "var/lib/bot-office/fanding/meritz_token.json"),
         ("VR6", R / "etc/bot-office/meritz_vr6.json",
@@ -374,7 +372,57 @@ def meritz_fetch():
         ("3번", R / "etc/meritz-accum/meritz_keys.json",
          R / "var/lib/meritz-dca/meritz_token.json"),
     )
-    for label, keys_path, shared_token in accounts:
+
+
+def _meritz_krw_usd(label, rate_cache=None):
+    """자동환전이 켜진 메리츠 계좌의 원화 예수금을 달러로 환산 (읽기 전용 · 환전 안 함).
+    원화 = meritz_client.krw_cash() (GET /accounts/v1/me/deposit, data.tfam),
+    환율 = meritz_client.fx_applied_rate() 의 원화→달러 매수 적용환율(tltr_aply_byrt) — 자동환전(fanding_trade.auto_fx_execute)과 같은 조회.
+    환율은 rate_cache(dict)에 한 번 받아 다른 계좌에도 쓴다 (계좌마다 같은 공시 환율).
+    어떤 실패든 None — 호출하는 쪽은 달러만으로 계산한다 (확인 불가로 만들지 않음). 금액·키·토큰은 찍지 않는다."""
+    try:
+        acc = next(a for a in _meritz_accounts() if a[0] == label)
+        _, keys_path, shared_token = acc
+        if not keys_path.is_file():
+            return None
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import meritz_client
+        m = meritz_client.Meritz(keys_path, token_cache=_meritz_brief_token_cache(label, shared_token, keys_path))
+        krw = _need_number(m.krw_cash())
+        if krw is None or krw < 0:
+            raise ValueError("원화 값 이상")
+        if krw == 0:
+            return 0.0
+        cache = rate_cache if isinstance(rate_cache, dict) else {}
+        rate = cache.get("rate")
+        if rate is None:
+            rate = _need_number(m.fx_applied_rate().get("rate"))
+            if rate is None or rate <= 0:
+                raise ValueError("환율 값 이상")
+            cache["rate"] = rate
+        return math.floor(krw / rate * 100) / 100.0        # 센트 아래 버림 (보유를 크게 잡지 않음)
+    except Exception as e:
+        print("[MERITZ_KRW] %s: 원화 반영 안 함 — %s" % (label, type(e).__name__), file=sys.stderr, flush=True)
+        return None
+
+
+def _with_krw(line, krw_usd):
+    """원화 환산액을 보유에 더한 줄이면 krw_usd 키로 남긴다 (렌더러는 읽지 않음 · 형식 불변)."""
+    if krw_usd:
+        line["krw_usd"] = round(krw_usd, 2)
+    return line
+
+
+def meritz_fetch():
+    """메리츠 P·VR6 별도 외화잔고 조회 (읽기 전용) [MERITZ_BAL_V4].
+    → [(label, by_currency dict | None, 실패 사유 | None)] · 계좌/통화 합산 금지."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    result = []
+    for label, keys_path, shared_token in _meritz_accounts():
         try:
             if not keys_path.is_file():
                 result.append((label, None, "계좌 키 없음"))
@@ -1419,13 +1467,35 @@ def _tsla_need():
         return None
 
 
-def _tsla_line(est, vr6_need):
-    """VR6 필요액을 먼저 배정한 뒤 남은 달러와 전략 현금을 비교한다."""
+def _tsla_auto_fx():
+    cfg = load(R / TSLA_CFG, None)
+    return "on" if isinstance(cfg, dict) and cfg.get("auto_fx_enabled") else "off"
+
+
+def _tsla_line(est, vr6_need, krw_usd=None, vr6_fx="off"):
+    """VR6 필요액을 먼저 배정한 뒤 남은 달러(+원화 환산)와 전략 현금을 비교한다.
+    원화(krw_usd, 같은 2번 계좌)는 한 번만 센다:
+      · VR6 자동환전 켜짐 → VR6 줄 보유에 원화가 이미 들어가 있으므로 테슬라 보유 = max(달러 + 원화 − VR6 필요, 0)
+        (VR6 자동환전은 VR6 + 테슬라 부족을 함께 바꾼다 — fanding_vr6.auto_fx_core)
+      · 테슬라 자동환전만 켜짐 → VR6 는 원화를 못 쓰므로 테슬라 보유 = max(달러 − VR6 필요, 0) + 원화
+      · 둘 다 꺼짐 → 원화 안 셈 (기존과 같음)
+    원화 조회 실패(None)는 0 으로 보고 달러만으로 계산한다."""
     cfg = load(R / TSLA_CFG, None)
     need = _tsla_need() if isinstance(cfg, dict) else None
-    holding = None if est is None or vr6_need is None else max(est - vr6_need, 0.0)
-    auto_fx = "on" if isinstance(cfg, dict) and cfg.get("auto_fx_enabled") else "off"
-    return _need_line("USD", holding, need, auto_fx, label="테슬라")
+    auto_fx = _tsla_auto_fx()
+    krw = krw_usd or 0.0
+    used_krw = 0.0
+    if est is None or vr6_need is None:
+        holding = None
+    elif vr6_fx == "on":
+        holding = max(est + krw - vr6_need, 0.0)
+        used_krw = krw
+    elif auto_fx == "on":
+        holding = max(est - vr6_need, 0.0) + krw
+        used_krw = krw
+    else:
+        holding = max(est - vr6_need, 0.0)
+    return _with_krw(_need_line("USD", holding, need, auto_fx, label="테슬라"), used_krw)
 
 
 def _bithumb_need(now, accounts):
@@ -1643,40 +1713,48 @@ def need_data(now=None):
     meritz = []
     sgov_holding = None
     auto_fx_4 = "off"
+    sgov_krw = None
+    rate_cache = {}
     for label, by_currency, reason in meritz_fetch():
         est = _meritz_amount(by_currency, "USD", "estm_frcr_amt") if by_currency is not None else None
         auto_fx = ("on" if load(R / "etc/meritz-accum/settings.json", {}).get("auto_fx",{}).get("on",False) else "off") if label == "3번" else _auto_fx(label)
+        # 원화는 자동환전이 켜진 계좌만 보유에 넣는다 (꺼짐·unknown 이면 원화는 사람이 바꿔야 하므로 넣지 않음).
+        # VR6 는 테슬라 자동환전이 켜져 있어도 원화를 읽는다 (테슬라 줄에만 더함).
+        want_krw = est is not None and (auto_fx == "on" or (label == "VR6" and _tsla_auto_fx() == "on"))
+        krw_usd = _meritz_krw_usd(label, rate_cache) if want_krw else None
+        own_krw = (krw_usd or 0.0) if auto_fx == "on" else 0.0
+        est_fx = est + own_krw if est is not None else None
         if label == "3번":
             auto_fx_4 = auto_fx
             dca_total, dca_skipped = _meritz_dca_need_detail(now)
             # 같은 달러 잔액에서 적립 몫을 먼저 확보한다.
-            if est is not None and dca_total is not None:
-                sgov_holding = max(est - dca_total, 0.0)
-            line_3 = _need_line("USD", est, dca_total, auto_fx, label=label)
+            if est_fx is not None and dca_total is not None:
+                sgov_holding = max(est_fx - dca_total, 0.0)
+                sgov_krw = own_krw
+            line_3 = _with_krw(_need_line("USD", est_fx, dca_total, auto_fx, label=label), own_krw)
             if dca_skipped:
                 line_3["skipped"] = dca_skipped
             meritz.append(line_3)
         elif label == "VR6":
             vr6_need = _fanding_need(label, now)
-            meritz.append(_need_line("USD", est, vr6_need, auto_fx, label=label))
-            meritz.append(_tsla_line(est, vr6_need))
+            meritz.append(_with_krw(_need_line("USD", est_fx, vr6_need, auto_fx, label=label), own_krw))
+            meritz.append(_tsla_line(est, vr6_need, krw_usd, auto_fx))
         else:
-            meritz.append(_need_line("USD", est, _fanding_need(label, now),
-                                     auto_fx, label=label))
+            meritz.append(_with_krw(_need_line("USD", est_fx, _fanding_need(label, now),
+                                               auto_fx, label=label), own_krw))
     sgov_line = _sgov_need_line(now, sgov_holding, auto_fx_4)
     if sgov_line is not None:
-        meritz.append(sgov_line)
+        meritz.append(_with_krw(sgov_line, sgov_krw))
     accounts.append({"name": "메리츠", "lines": meritz})
 
     try:
         kis = kis_balances()
     except Exception:
         kis = {}
+    # vNEXT: 1회분 합계 그대로. 당일 매수 체결액(frcr_buy_amt_smtl)을 빼면 KST 하루 중에 그 값이
+    # (전날 미국장 체결분이 당일로 잡혔다 빠지며) 바뀌어 필요액이 흔들렸다. 브리핑 실행 시각(평일 KST 낮 08:00~16:30)은
+    # 미국 정규장 전이라, 전날 체결분은 이미 보유 달러에서 빠져 있고 오늘 밤 장은 1회분 전액이 필요하다.
     hantu_need = _hantu_need()
-    today_buy = kis.get("USD_BUY_TODAY")
-    if hantu_need is not None and today_buy is not None:
-        # 당일 이미 산 금액은 제외 (VR6 체결 제외 방식과 동일, 실패 시 전액 폴백).
-        hantu_need = max(0.0, hantu_need - today_buy)
     accounts.append({"name": "한투", "lines": [
         _need_line("USD", kis.get("USD"), hantu_need, "unavailable"),
         _need_line("KRW", kis.get("KRW"), None, "unavailable")]})
