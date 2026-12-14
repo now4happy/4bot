@@ -1,5 +1,5 @@
 # briefing/run.py — 진입점: python3 -m briefing.run [need|all|need-watch] [--force] [--dry]
-# 브리핑 vNEXT (2026-12-14): need-watch 시간별 재체크 — 부족이면 매시간, 완충 1회 후 그날 종료, 15:10 마지막.
+# 브리핑 v1.0.9 (2026-12-14): need-watch 시간별 재체크 — 부족이면 매시간, 완충 1회 후 그날 종료, 15:10 마지막.
 # 한 번 실행이 briefing_latest.json 을 만든다 (설계 6절). 보내는 건 필요 달러(need·streak 알림)뿐이다.
 # 포트폴리오 전환 브리핑은 2026-11-26에 삭제됐다 (풀이님 결정: 메시지 중단 + 코드 삭제).
 # 텔레그램 방: 필요 달러 = paths.telegram_need_cfg (새 봇·새 전용 방). 9번 설정(paths.telegram_cfg)은

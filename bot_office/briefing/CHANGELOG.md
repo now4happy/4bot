@@ -1,5 +1,10 @@
 # briefing 변경 기록
 
+## v1.0.9 · 2026-12-14 11:25 (KST)
+- 파일: need_table.py, render.py, run.py, state.py
+- 내용: 브리핑 부족 3차: all도 감시 창 안에서는 need-watch로 (마커 차단 해제)
+- 브랜치: staging
+
 ## v1.0.8 · 2026-12-14 10:40 (KST)
 - 파일: need_table.py, render.py, run.py, state.py
 - 내용: 브리핑 부족 2차 보완: 3099 실제 거절 근거, need_table 함께 배포
