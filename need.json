@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "as_of_kst": "2026-12-15 13:10:01",
+  "as_of_kst": "2026-12-15 16:30:01",
   "accounts": [
     {
       "name": "토스",
@@ -8,7 +8,7 @@
         {
           "currency": "USD",
           "holding": 8657.47,
-          "need": 779.87,
+          "need": 788.4,
           "sufficient": true,
           "auto_fx": "unavailable"
         },
@@ -27,47 +27,47 @@
         {
           "label": "P",
           "currency": "USD",
-          "holding": 3597.64,
+          "holding": 3589.14,
           "need": 885.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 2712.2
+          "krw_usd": 2703.7
         },
         {
           "label": "VR6",
           "currency": "USD",
-          "holding": 5722.08,
+          "holding": 5707.3099999999995,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 4718.27
+          "krw_usd": 4703.5
         },
         {
           "label": "테슬라",
           "currency": "USD",
-          "holding": 5722.08,
+          "holding": 5707.3099999999995,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "off",
-          "krw_usd": 4718.27
+          "krw_usd": 4703.5
         },
         {
           "label": "3번",
           "currency": "USD",
-          "holding": 77635.23,
+          "holding": 77394.67,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 76835.65
+          "krw_usd": 76595.09
         },
         {
           "label": "SGOV 12/15",
           "currency": "USD",
-          "holding": 77635.23,
+          "holding": 77394.67,
           "need": 722.6885,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 76835.65
+          "krw_usd": 76595.09
         }
       ]
     },
@@ -103,6 +103,6 @@
       ]
     }
   ],
-  "total_need_usd": 3902.7985,
+  "total_need_usd": 3911.3284999999996,
   "total_need_krw": 60000.0
 }
