@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.3.3 · 2026-12-15 12:28 (KST)
+- 파일: office_briefing.py, test_hantu_orderable.py, test_need_krw.py, test_tsla_need.py
+- 내용: briefing: 한투 보유를 주문가능 원금으로, 필요액에 수수료 버퍼 반영 (vNEXT)
+- 브랜치: staging
+
 ## v2.3.2 · 2026-12-14 12:32 (KST)
 - 파일: office_briefing.py, test_need_krw.py
 - 내용: 브리핑 부족 계산 수정: 한투 필요액 고정 + 원화 반영 (vNEXT)
