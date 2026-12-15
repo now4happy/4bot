@@ -1,5 +1,7 @@
 # =====================================================================
-# FILE: meritz_dca_bot/t_core.py   (MERITZ_DCA v1.4.9)
+# FILE: meritz_dca_bot/t_core.py   (MERITZ_DCA vNEXT)
+# vNEXT (2026-12-15): 표시 이름 정리 — BOT_TITLE '6번 메리츠 적립' → '5번 SGOV'. HUB_NAME 은 그대로 둠
+#   (SGOV 서비스 허브 이름은 main.hub_name() 이 '5번 SGOV' 로 따로 줌 · 구 meritz_dca 하트비트 이름과 겹치지 않게). 매매·주문·환전 변경 없음
 # v1.4.9 (2026-12-14): SGOV 독립 서비스 버전
 # v1.4.4 (2026-12-02): 판 75 — BOT_VERSION + auto_rfx_cfg/auto_rfx_on (역자동환전 설정 읽기, 키 없으면 꺼짐). 매매·주문·환전 판단 변경 없음
 # v1.3.10 (2026-11-28): 판 65 — bridge 요청 목록 ts 정렬 오류 수정 (정렬 키만. 검증·거부 사유·요청 처리 그대로)
@@ -43,8 +45,8 @@ from dca_engine import DcaConfigManager
 
 # (수정: 2026-12-04, dca-bugs): int_buy_qty 가 금액이 1주 값의 정확한 배수일 때 1주 적게 뜨던 부동소수점 오차 수정
 BOT_VERSION = "v1.4.9"
-BOT_TITLE = "6번 메리츠 적립"
-HUB_NAME = "6번 메리츠 적립"
+BOT_TITLE = "5번 SGOV"
+HUB_NAME = "6번 메리츠 적립"   # 구 meritz_dca 전용 (서버 HUB_BOT_NAMES 미확인이라 그대로). SGOV 는 main.hub_name()
 KST_TZ, EST_TZ = ZoneInfo("Asia/Seoul"), ZoneInfo("America/New_York")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 

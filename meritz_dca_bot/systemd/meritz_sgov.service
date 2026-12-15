@@ -1,0 +1,19 @@
+# MERITZ_DCA v1.4.9 — 수동 설치 전 기존 유닛의 실행 사용자·파이썬·환경 확인
+[Unit]
+Description=Meritz SGOV
+Wants=network-online.target
+After=network-online.target meritz_dca.service
+Conflicts=meritz_dca.service
+
+[Service]
+Type=simple
+User=gieokkim
+WorkingDirectory=/home/gieokkim/meritz_dca_bot
+Environment=MERITZ_DCA_SETTINGS=/etc/meritz-accum/settings.json
+ExecStart=/usr/bin/python3 -u /home/gieokkim/meritz_dca_bot/sgov_service.py
+Restart=on-failure
+RestartPreventExitStatus=75
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
