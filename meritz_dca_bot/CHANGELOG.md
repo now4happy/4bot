@@ -1,4 +1,9 @@
-# meritz_sgov.service 변경 기록
+# 5번 SGOV 변경 기록
+
+## v1.5.0 · 2026-12-15 13:25 (KST)
+- 파일: t_core.py
+- 내용: SGOV 후속 정리: 시험·서비스 원본 등록, 표시 이름 5번 SGOV로 정리 (vNEXT)
+- 브랜치: staging
 
 ## v1.4.9 · 2026-12-14 10:40 (KST)
 - 파일: main.py, meritz_api.py, sgov_service.py, t_core.py
