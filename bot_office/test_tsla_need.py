@@ -227,7 +227,7 @@ def _need_doc(vr6_holding, fanding, label="VR6", dca=None):
          mock.patch.object(ob, "_fanding_need", lambda kind, now=None: fanding), \
          mock.patch.object(ob, "_meritz_dca_need_detail", return_value=(dca, [])), \
          mock.patch.object(ob, "_sgov_need_line", sgov), \
-         mock.patch.object(ob, "kis_balances", lambda: {"USD": 0.0, "KRW": 0.0}), \
+         mock.patch.object(ob, "kis_balances", lambda: {"USD": 0.0, "USD_ORDERABLE": 0.0, "KRW": 0.0}), \
          mock.patch.object(ob, "_hantu_need", lambda: 0.0), \
          mock.patch.object(ob, "bithumb_accounts", lambda: {"KRW": {"balance": "10000"}}), \
          mock.patch.object(ob, "_bithumb_need", lambda now, accs: 0.0):

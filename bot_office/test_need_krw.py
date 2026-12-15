@@ -1,4 +1,5 @@
 # 브리핑 부족 계산 시험 — 한투 필요액 고정 · 자동환전 계좌 원화 반영(테슬라·VR6·P·4번/SGOV) (v2.3.2 2026-12-14)
+# vNEXT (2026-12-15): 한투 보유 = USD_ORDERABLE(주문가능 원금), 필요 = 1회분 ÷ 수수료 버퍼 — 한투 줄 기대값만 맞춤
 # 방: 테슬라 v29 백테스트·메리츠 페이퍼 방
 # 실서버·실계좌·네트워크·텔레그램 없이 가짜 폴더(R 바꿔치기)와 가짜 메리츠 클라이언트로만 돈다. 숫자는 전부 자리표시자.
 # 실행: cd bot_office && python3 -m unittest test_need_krw -v
@@ -77,7 +78,7 @@ def _need_doc(root, accounts, krw=None, fx=None, fanding=None, kis=None, hantu=0
          mock.patch.object(ob, "_fanding_need", lambda kind, now=None: fanding.get(kind, 0.0)), \
          mock.patch.object(ob, "_meritz_dca_need_detail", return_value=(dca, [])), \
          mock.patch.object(ob, "_sgov_need_line", sgov), \
-         mock.patch.object(ob, "kis_balances", lambda: kis if kis is not None else {"USD": 0.0, "KRW": 0.0}), \
+         mock.patch.object(ob, "kis_balances", lambda: kis if kis is not None else {"USD": 0.0, "USD_ORDERABLE": 0.0, "KRW": 0.0}), \
          mock.patch.object(ob, "_hantu_need", lambda: hantu), \
          mock.patch.object(ob, "bithumb_accounts", lambda: {"KRW": {"balance": "10000"}}), \
          mock.patch.object(ob, "_bithumb_need", lambda now, accs: 0.0):
@@ -114,25 +115,29 @@ class HantuNeedFixed(unittest.TestCase):
         return _lines(_need_doc(self.r, {}, kis=kis, hantu=672.0), "한투")[0]
 
     def test_need_does_not_move_with_today_buy(self):
-        # 아침(체결액 616)과 낮(555.20)에 필요액이 같아야 한다 — 1회분 합계 그대로
-        morning = self.hantu({"USD": 700.0, "KRW": 0.0, "USD_BUY_TODAY": 616.0})
-        noon = self.hantu({"USD": 700.0, "KRW": 0.0, "USD_BUY_TODAY": 555.20})
-        self.assertEqual(morning["need"], 672.0)
-        self.assertEqual(noon["need"], 672.0)
+        # 필요액은 1회분 합계(÷ 수수료 버퍼) 고정 — 아침·낮 보유가 달라도 필요액은 같다 (체결액을 필요액에서 빼지 않음)
+        want = ob.hantu_need_with_buffer(672.0)
+        morning = self.hantu({"USD": 700.0, "USD_ORDERABLE": 700.0, "KRW": 0.0})
+        noon = self.hantu({"USD": 700.0, "USD_ORDERABLE": 690.0, "KRW": 0.0})
+        self.assertEqual(morning["need"], want)
+        self.assertEqual(noon["need"], want)
         self.assertTrue(morning["sufficient"])
         self.assertTrue(noon["sufficient"])
 
-    def test_today_buy_missing_same_need(self):
-        self.assertEqual(self.hantu({"USD": 100.0, "KRW": 0.0})["need"], 672.0)
+    def test_orderable_missing_is_unknown(self):
+        # 주문가능 원금을 못 구하면 예수금이 있어도 보유는 확인 불가 — 예수금으로 폴백하지 않음
+        line = self.hantu({"USD": 100000.0, "USD_ORDERABLE": None, "KRW": 0.0})
+        self.assertIsNone(line["holding"])
+        self.assertIsNone(line["sufficient"])
 
     def test_hantu_krw_not_added(self):
         # 한투는 자동환전이 없다 — 원화를 보유에 넣지 않는다
-        line = self.hantu({"USD": 100.0, "KRW": 5_000_000.0, "USD_BUY_TODAY": 0.0})
+        line = self.hantu({"USD": 100.0, "USD_ORDERABLE": 100.0, "KRW": 5_000_000.0})
         self.assertEqual(line["holding"], 100.0)
         self.assertFalse(line["sufficient"])
 
     def test_hantu_unknown_stays_unknown(self):
-        line = _lines(_need_doc(self.r, {}, kis={"USD": 100.0, "KRW": 0.0}, hantu=None), "한투")[0]
+        line = _lines(_need_doc(self.r, {}, kis={"USD": 100.0, "USD_ORDERABLE": 100.0, "KRW": 0.0}, hantu=None), "한투")[0]
         self.assertIsNone(line["need"])
 
 

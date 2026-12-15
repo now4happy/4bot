@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# 사무실 vNEXT (2026-12-15): 한투 부족 계산 보유 = 주문가능 원금(frcr_dncl_amt_2 + frcr_sll_amt_smtl − frcr_buy_amt_smtl, 음수 0),
+#   필요 = (1회분 합계 + 2센트) ÷ 한투 봇 수수료 버퍼 0.9945 (센트 올림 · 부족액 = 그대로 환전하면 봇이 SOXL·TQQQ 1회분을 모두 배정하는 금액)
+#   (외화예수금은 미결제 매수대금이 결제 때 빠져 환전 효과를 가림) · 항목 없음/숫자 아님 = 확인 불가(None), 예수금 폴백 없음
+#   · 잔액 표시는 예수금(USD)과 주문가능(USD_ORDERABLE)을 나눠 표시 · 참고용 USD_BUY_TODAY 삭제 · 필요액 고정·원화 반영 그대로
 # 사무실 v2.3.2 (2026-12-14): 부족 계산 — ① 한투 필요액 = SOXL·TQQQ 1회분 합계 그대로 (당일 매수 체결액 frcr_buy_amt_smtl 빼지 않음: 하루 중 흔들림 제거)
 #   ② 자동환전이 켜진 메리츠 계좌(P·VR6·테슬라·4번/SGOV)는 원화 예수금을 매수 적용환율로 달러 환산해 보유에 더함 — 원화·환율 조회 실패면 달러만 (확인 불가 아님)
 #   ③ 테슬라 보유 = (VR6 자동환전 켜짐) 달러+원화−VR6 필요 / (테슬라 자동환전만) max(달러−VR6 필요,0)+원화 — 원화는 한 번만 셈. 토스·한투·빗썸은 자동환전이 없어 그대로
@@ -232,8 +236,54 @@ def bithumb_price(coin):
 
 
 # ------------------------------------------------------------------ 한국투자: 기존 봇 토큰으로 GET 조회만
+# 한투 봇(hantu_laoer/kis_order_engine.py get_account_balance)이 주문가능 원금에 곱하는 수수료 버퍼.
+# 봇은 원금 × 버퍼(센트 아래 버림)를 1회분과 비교해, V14 종목은 모자라면 그 종목 배정을 0으로 한다 (scheduler_core.get_budget_allocation).
+HANTU_FEE_BUFFER = 0.9945
+
+
+def kis_usd_orderable(row):
+    """CTRP6504R output2 USD 행 → 주문가능 원금 = 외화예수금 + 미결제 매도대금 − 미결제 매수대금 (음수면 0).
+    한투 봇 get_account_balance()와 같은 식 (버퍼 곱하기 전). 세 항목 중 하나라도 없거나 숫자가 아니면 None.
+    주의: 식 값이 음수(미결제 매수 > 예수금 + 미결제 매도)면 0 으로 자른다. 이때 부족액(= 필요 − 0)만큼 환전해도
+    원금은 필요 + (음수분) 이라 '부족액만큼 환전하면 산다'가 보장되지 않는다 (음수분만큼 더 필요).
+    또 봇은 현금이 0 이하이면 ovrs_ord_psbl_amt 로 대신 읽는다 — 이 경우 봇 현금은 이 식과 다를 수 있다."""
+    try:
+        deposit = balance_value(row.get("frcr_dncl_amt_2"))
+        sold = balance_value(row.get("frcr_sll_amt_smtl"))
+        bought = balance_value(row.get("frcr_buy_amt_smtl"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    # 세 항목은 센트 단위 금액이라 합을 센트로 반올림한다 (256.02 − 56.02 = 199.99999999999997 같은 부동소수 꼬리 제거:
+    # 꼬리가 남으면 필요와 센트까지 같은데도 '부족 0.00…'으로 판정된다). 봇 쪽 꼬리는 필요액 여유 2센트가 흡수한다.
+    return max(0.0, round(deposit + sold - bought, 2))
+
+
+# 봇은 SOXL → TQQQ 순서로 free_cash >= 1회분 을 부동소수로 차례 비교한다 (scheduler_core.get_budget_allocation).
+# 봇 현금이 1회분 합계와 센트까지 같으면 free − SOXL 이 TQQQ 보다 1e-13 작게 나와 TQQQ 배정이 0 이 될 수 있다.
+# 또 봇은 예수금 + 매도 − 매수를 부동소수로 다시 더하므로 (256.02 − 56.02 = 199.99999999999997) 센트 경계에서
+# floor(× 0.9945) 가 1센트 떨어질 수 있다 (최대 1센트: 세 필드 오차 ≤ 수 ulp ≪ 0.01).
+# 그래서 봇 현금 목표를 1회분 합계(센트 올림) + 2센트로 잡는다: floor 손실 1센트 뒤에도 1센트가 남아 순차 비교가 깨지지 않는다.
+# (시뮬레이션·시험: 1센트는 실패 조합 있음, 2센트는 실패 0)
+HANTU_NEED_MARGIN_CENTS = 2
+
+
+def hantu_need_with_buffer(need):
+    """부족 계산용 한투 필요액 = (1회분 합계 센트 올림 + 2센트) ÷ 수수료 버퍼, 센트 올림.
+    한투 봇은 주문가능 원금 × 0.9945 (센트 버림)를 1회분과 비교하므로, 원금이 이 값 이상이어야 오늘 밤 1회분이 모두 배정된다.
+    → 부족액(필요 − 주문가능 원금) = 그대로 환전하면 1회분을 살 수 있는 금액. need 가 None 이면 None."""
+    value = _need_number(need)
+    if value is None:
+        return None
+    cents = math.ceil(round(max(0.0, value) * 100, 6))
+    if cents <= 0:
+        return 0.0                  # 1회분이 없으면 필요도 0 (여유 센트를 붙이지 않음)
+    cents += HANTU_NEED_MARGIN_CENTS
+    return math.ceil(round(cents / HANTU_FEE_BUFFER, 6)) / 100.0
+
+
 def kis_balances():
-    result = {"KRW": None, "USD": None}
+    """한투 잔고 (읽기 전용). KRW·USD = 예수금(표시용), USD_ORDERABLE = 주문가능 원금(부족 계산용). 실패는 None."""
+    result = {"KRW": None, "USD": None, "USD_ORDERABLE": None}
     try:
         env = read_env(Path(os.environ.get("BRIEF_KIS_ENV", str(HOME / ".env"))))
         key, secret, cano = (os.environ.get(k) or env.get(k, "") for k in ("APP_KEY", "APP_SECRET", "CANO"))
@@ -271,11 +321,17 @@ def kis_balances():
                     rows = [row for row in rows if isinstance(row, dict) and row.get("crcy_cd") == "USD"]
                 if len(rows) != 1 or not isinstance(rows[0], dict):
                     continue
-                field = "dnca_tot_amt" if currency == "KRW" else "frcr_dncl_amt_2"
-                result[currency] = balance_value(rows[0].get(field))
-                if currency == "USD":
-                    # 당일 매수 체결액 — 참고용. vNEXT부터 한투 need 계산에 쓰지 않는다 (하루 중 흔들림).
-                    result["USD_BUY_TODAY"] = balance_value(rows[0].get("frcr_buy_amt_smtl"))
+                if currency == "KRW":
+                    result["KRW"] = balance_value(rows[0].get("dnca_tot_amt"))
+                    continue
+                # USD = 외화예수금(frcr_dncl_amt_2) — 표시용. 미결제 매수대금이 결제 전까지 안 빠진 값이라 부족 계산에 쓰지 않는다.
+                # USD_ORDERABLE = 주문가능 원금 — 부족 계산용. 항목 하나라도 없거나 숫자가 아니면 None (예수금으로 폴백하지 않음).
+                row = rows[0]
+                try:
+                    result["USD"] = balance_value(row.get("frcr_dncl_amt_2"))
+                except ValueError:
+                    pass
+                result["USD_ORDERABLE"] = kis_usd_orderable(row)
             except Exception:
                 # Isolate KRW/USD failures and never expose authenticated URLs or keys.
                 continue
@@ -288,7 +344,8 @@ def balance_lines(kis, usd, krw_toss, krw_b):
     def amount(value, currency):
         return money(value, currency) if value is not None else "조회 불가"
     return ["💰 <b>통합 잔액 · 계좌별 조회</b>",
-            f"🏦 한국투자 예수금: {amount(kis.get('KRW'), 'KRW')} / {amount(kis.get('USD'), 'USD')}",
+            f"🏦 한국투자 예수금: {amount(kis.get('KRW'), 'KRW')} / {amount(kis.get('USD'), 'USD')}"
+            f" · USD 주문가능 {amount(kis.get('USD_ORDERABLE'), 'USD')}",
             f"🔷 토스 조회 계좌 · 현금 주문가능금액: {amount(krw_toss, 'KRW')} / {amount(usd, 'USD')}",
             f"🪙 빗썸 사용가능 원화: {amount(krw_b, 'KRW')}",
             "ℹ️ RP 미포함",
@@ -525,10 +582,11 @@ def section_balances(now=None, which="all"):
         try:
             kis = kis_balances()
         except Exception:
-            kis = {"KRW": None, "USD": None}
+            kis = {"KRW": None, "USD": None, "USD_ORDERABLE": None}
         usd = money(kis.get("USD"), "USD") if kis.get("USD") is not None else "조회 불가"
+        orderable = money(kis.get("USD_ORDERABLE"), "USD") if kis.get("USD_ORDERABLE") is not None else "조회 불가"
         krw = money(kis.get("KRW"), "KRW") if kis.get("KRW") is not None else "조회 불가"
-        out.append(f"🏦 한국투자 | USD {usd} · KRW {krw}")
+        out.append(f"🏦 한국투자 | USD 예수금 {usd} · 주문가능 {orderable} · KRW 예수금 {krw}")
 
     if which in ("bithumb", "all"):
         try:
@@ -1751,12 +1809,14 @@ def need_data(now=None):
         kis = kis_balances()
     except Exception:
         kis = {}
-    # v2.3.2: 1회분 합계 그대로. 당일 매수 체결액(frcr_buy_amt_smtl)을 빼면 KST 하루 중에 그 값이
-    # (전날 미국장 체결분이 당일로 잡혔다 빠지며) 바뀌어 필요액이 흔들렸다. 브리핑 실행 시각(평일 KST 낮 08:00~16:30)은
-    # 미국 정규장 전이라, 전날 체결분은 이미 보유 달러에서 빠져 있고 오늘 밤 장은 1회분 전액이 필요하다.
-    hantu_need = _hantu_need()
+    # v2.3.2: 필요액 = 1회분 합계 그대로 (체결액을 필요액에서 빼지 않음).
+    # vNEXT: 보유 = 주문가능 원금(예수금 + 미결제 매도 − 미결제 매수). 외화예수금(frcr_dncl_amt_2)은 전날 밤
+    # 매수대금이 다음 날 낮 결제 때 한꺼번에 빠지므로 보유로 쓰면 환전과 결제가 겹친 시간대에 부족이 환전액만큼
+    # 줄지 않는다 (2026-12-15 사고). 예수금은 표시에만 쓴다.
+    # 필요 = (1회분 합계 + 2센트) ÷ 한투 봇 수수료 버퍼 (봇이 원금 × 0.9945 로 1회분을 차례 배정하므로) — 체결액은 빼지 않음.
+    hantu_need = hantu_need_with_buffer(_hantu_need())
     accounts.append({"name": "한투", "lines": [
-        _need_line("USD", kis.get("USD"), hantu_need, "unavailable"),
+        _need_line("USD", kis.get("USD_ORDERABLE"), hantu_need, "unavailable"),
         _need_line("KRW", kis.get("KRW"), None, "unavailable")]})
 
     try:
