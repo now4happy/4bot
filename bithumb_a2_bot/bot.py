@@ -91,7 +91,8 @@ from order_machine import (OPEN_STATES, TERMINAL_STATES,  # noqa: E402
 from live_recovery import (BALANCE_FAIL_LIMIT, LOOKUP_FAIL_LIMIT,  # noqa: E402
                            MAX_EXIT_ORDERS, TERMINAL_OK, Recovery,
                            complete_exit, exit_quantity, owned_tolerance)
-from reconcile import qty_tolerance_for, reconcile  # noqa: E402
+from reconcile import (FLOAT_SLACK, over_tolerance,  # noqa: E402
+                       qty_tolerance_for, reconcile)
 from shared_krw import (SharedKrw, SharedLedgerError,  # noqa: E402
                         other_coin)
 from state import StateStore  # noqa: E402
@@ -980,7 +981,8 @@ class Bot:
         )
         mismatch = False
         if state_is_live and accounts_ok and exchange_qty is not None:
-            if abs(state_qty - exchange_qty) > tol:
+            if over_tolerance(state_qty - exchange_qty, tol,
+                              state_qty, exchange_qty):
                 mismatch = True
         elif not state_is_live and accounts_ok and exchange_qty is not None:
             if exchange_qty > CLEAN_START_DUST:
@@ -2030,7 +2032,9 @@ class Bot:
         if filled is None or paper is None or paper <= 0.0:
             off = True
         else:
-            off = abs(filled - paper) > qty_tolerance_for(self.coin, paper)
+            off = over_tolerance(filled - paper,
+                                 qty_tolerance_for(self.coin, paper),
+                                 filled, paper)
         if off:
             self._manual('entry_ledger_mismatch',
                          'cancelled entry filled %s vs paper %s; '
@@ -2059,8 +2063,10 @@ class Bot:
                      exchange_uuid=order.get('exchange_uuid'))
         except Exception:
             pass
-        if filled <= 0 or (avg is not None and abs(filled - fill['qty'])
-                           > qty_tolerance_for(self.coin, fill['qty'])):
+        if filled <= 0 or (avg is not None and over_tolerance(
+                filled - fill['qty'],
+                qty_tolerance_for(self.coin, fill['qty']),
+                filled, fill['qty'])):
             self.recovery.flag_manual('entry_ledger_mismatch')
             self._halt_live('ledger_mismatch', 'reconcile_mismatch',
                             'real fill differs from paper fill')
@@ -2262,19 +2268,44 @@ class Bot:
             self._halt_mismatch_once('exit', {'reason': 'accounts_unavailable'})
             return
         avail, locked = _holding_split(accounts, self.coin)
-        tol = owned_tolerance(self.coin, owned)
-        if locked > tol:
+        # vNEXT (BTC tolerance R1): the tolerance of a running exit comes
+        # from the quantity the exit started with (target_qty, kept in
+        # pending.json), not from the shrinking remainder.
+        tol = self._exit_tolerance(ex, owned)
+        if over_tolerance(locked, tol, locked, owned):
             rec.flag_exit('locked_balance')
             self._manual('exit_locked_balance', 'locked=%s' % locked)
             return
+        if (locked > owned_tolerance(self.coin, 0.0)
+                and rec.flag_exit('locked_wait')):
+            # Inside the tolerance: no manual hold, the locked part is
+            # never sold, and completion (F) waits until it is released.
+            self._alert('exit_waiting_locked',
+                        'locked=%.8f tolerance=%.8f basis=%.8f; not sold; '
+                        'the exit completes once it is released'
+                        % (locked, tol, self._exit_basis(ex, owned)))
         qty, excess = exit_quantity(owned, avail, tol)
         if excess:
             self._manual('excess_holding',
                          'exchange holds more than bot-owned; not sold')
         ref = self._exit_reference_price(ex)
-        if qty <= 0:
+        if floor_qty(qty) <= 0:
+            # Nothing orderable (float noise below 1e-8 is not dust).
+            # R1b: a bot-owned remainder at or above min order that the
+            # exchange does not show as available keeps the exit pending
+            # (as before); say so once instead of waiting silently.
+            if (locked <= owned_tolerance(self.coin, 0.0)
+                    and owned > owned_tolerance(self.coin, owned)
+                    and not self._below_min_order(owned, ref)
+                    and rec.flag_exit('remainder_unavailable')):
+                self._alert('exit_waiting_remainder',
+                            'bot-owned remainder %.8f, exchange available '
+                            '%.8f locked %.8f: nothing to sell; the exit '
+                            'stays pending (no new entries) until the '
+                            'balance shows it or a person decides'
+                            % (owned, avail, locked))
             return
-        if qty * ref < self.cfg['min_order']:
+        if self._below_min_order(qty, ref):
             if rec.flag_exit('dust'):
                 self._alert('dust_held', 'exit remainder below min order: '
                             + str(qty) + ' ' + self.coin + ' (manual)')
@@ -2313,6 +2344,87 @@ class Bot:
             return
         # UNKNOWN or open: resolved on the next poll, never re-sent.
 
+    def _exit_basis(self, ex, owned):
+        """vNEXT (BTC tolerance R1): the quantity a running exit started
+        with (target_qty in pending.json, so it survives a restart and
+        goes away with clear_exit). One fixed number per exit: split fills
+        and remainder orders never add to it. Falls back to the current
+        bot-owned quantity when the record has no usable value."""
+        basis = _real_number(ex.get('target_qty')) if isinstance(ex, dict) else None
+        if basis is None or basis < 0.0:
+            basis = max(float(owned), 0.0)
+        return basis
+
+    def _exit_tolerance(self, ex, owned):
+        """Quantity tolerance of a running exit: the approved
+        max(1e-6, 0.1%) of the exit's starting quantity."""
+        return owned_tolerance(self.coin, self._exit_basis(ex, owned))
+
+    def _below_min_order(self, qty, ref):
+        """vNEXT (R2): True when the order this quantity would become
+        (floored to 1e-8, as _drive_exit_step sends it) is below
+        min_order. Completion (C, dust) and the remainder order use this
+        same test, so a remainder is either sold or closed, never both
+        refused. Float rounding only is ignored: a notional of exactly
+        min_order (4e-05 x 125,000,000 computed as 4999.999999999796)
+        is not below it."""
+        q = floor_qty(max(float(qty), 0.0))
+        notional = q * float(ref)
+        limit = float(self.cfg['min_order'])
+        return notional < limit - FLOAT_SLACK * max(limit, abs(notional))
+
+    def _residual_over(self, owned, tol, ex):
+        """vNEXT (R2): the ledger residual is over the exit tolerance
+        (float rounding ignored, see reconcile.over_tolerance)."""
+        return owned > tol and over_tolerance(owned, tol, owned,
+                                              self._exit_basis(ex, owned))
+
+    def _report_exit_residual(self, owned, tol, basis, ex_qty, over=None):
+        """vNEXT (BTC tolerance R1): never close an exit quietly with a
+        gap. Log and alert what the ledger and the exchange still hold.
+
+        - ledger residual inside the tolerance: written off by
+          reset_cycle (the alert says how much);
+        - ledger residual outside it (dust below min order): kept in the
+          ledger, not written off (unchanged behaviour);
+        - coins left on the exchange: not sold (not bot-owned, or locked,
+          or below min order). The next balance check compares them with
+          a zero ledger (tolerance 1e-6), so entries stay halted until a
+          person decides."""
+        floor = owned_tolerance(self.coin, 0.0)
+        exch = _real_number(ex_qty)
+        parts = []
+        if over is None:
+            over = owned > tol and over_tolerance(owned, tol, owned, basis)
+        if over:
+            parts.append('ledger residual %.8f kept (outside tolerance '
+                         '%.8f, basis %.8f; not written off)'
+                         % (owned, tol, basis))
+        elif abs(owned) > 1e-12:
+            parts.append('ledger residual %.8f written off (below min '
+                         'order; inside tolerance %.8f, basis %.8f)'
+                         % (owned, tol, basis))
+        if exch is None:
+            parts.append('exchange quantity unknown')
+        elif exch > floor and over_tolerance(exch, floor, exch):
+            parts.append('exchange still holds %.8f: not sold; the next '
+                         'balance check uses a zero ledger (tolerance '
+                         '%.8f) and halts entries until a person decides'
+                         % (exch, floor))
+        elif floor_qty(max(exch, 0.0)) > 0.0:
+            # vNEXT (R2): at most 1e-6 is left (e.g. 0.0000005 after an
+            # exit of 0.1 with 0.1000005 on the exchange). Shown too; the
+            # next balance check still passes. Float noise below 1e-8 is
+            # not a residual (no empty alert on a clean exit).
+            parts.append('exchange still holds %.8f: not sold; within the '
+                         'zero-ledger tolerance %.8f, the next balance '
+                         'check passes' % (exch, floor))
+        if not parts:
+            return
+        detail = '; '.join(parts)
+        print('exit residual: ' + detail)
+        self._alert('exit_residual', detail)
+
     def _try_complete_exit(self):
         """2.3 completion A~G. Provisional definitions: see VERIFY.md."""
         rec = self.recovery
@@ -2321,7 +2433,7 @@ class Bot:
         booked = all(rec.has_order(lid) and rec.data['ledger']['orders'][lid]
                      ['booked_terminal'] for lid in ex['local_ids'])
         owned = rec.owned_qty()
-        tol = owned_tolerance(self.coin, owned)
+        tol = self._exit_tolerance(ex, owned)
         ref = self._exit_reference_price(ex)
         accounts = self._exchange_accounts()
         avail, locked = _holding_split(accounts, self.coin) if accounts else (0.0, 0.0)
@@ -2330,7 +2442,8 @@ class Bot:
         if accounts:
             recon_ok, recon_detail = self._reconcile_now(
                 self.engine.cash, self.engine.qty)
-        is_dust = owned > tol and owned * ref < self.cfg['min_order']
+        over = self._residual_over(owned, tol, ex)
+        is_dust = over and self._below_min_order(owned, ref)
         ex_qty = (recon_detail.get('exchange_qty')
                   if isinstance(recon_detail, dict) else None)
         recon_reason = (recon_detail.get('reason')
@@ -2344,19 +2457,42 @@ class Bot:
             and recon_reason == 'qty_mismatch'
             and isinstance(ex_qty, (int, float))
             and not isinstance(ex_qty, bool)
-            and abs(float(ex_qty) - owned) <= tol
+            and not over_tolerance(float(ex_qty) - owned, tol,
+                                   float(ex_qty), owned)
             and isinstance(krw_diff, (int, float))
             and not isinstance(krw_diff, bool)
             and isinstance(krw_tol, (int, float))
             and not isinstance(krw_tol, bool)
             and abs(float(krw_diff)) <= float(krw_tol)
         )
+        # vNEXT (BTC tolerance R1): the balance check against the engine
+        # passes when the coin gap is inside the exit tolerance (basis =
+        # the exit's starting quantity) and KRW is inside its own
+        # unchanged tolerance. The residual is shown in exit_residual.
+        qty_diff = (recon_detail.get('qty_diff')
+                    if isinstance(recon_detail, dict) else None)
+        tol_ok = (
+            recon_reason == 'qty_mismatch'
+            and _real_number(qty_diff) is not None
+            and not over_tolerance(float(qty_diff), tol,
+                                   ex_qty if _real_number(ex_qty) is not None
+                                   else 0.0,
+                                   self.engine.qty)
+            and _real_number(krw_diff) is not None
+            and _real_number(krw_tol) is not None
+            and abs(float(krw_diff)) <= float(krw_tol)
+        )
         checks = {
             'A': bool(orders) and all(isinstance(o, dict) and o.get('state') in
                                       TERMINAL_OK for o in orders),
             'B': bool(orders) and booked,
-            'C': owned <= tol or owned * ref < self.cfg['min_order'],
-            'D': recon_ok or dust_ok,
+            # R1b: C is the rule of 2724ef47 (tolerance of the remainder
+            # itself, or dust below min order). A remainder at or above
+            # min order is never closed by the exit-start tolerance: it is
+            # sold with a remainder order, or the exit waits as before.
+            'C': (owned <= owned_tolerance(self.coin, owned)
+                  or self._below_min_order(owned, ref)),
+            'D': recon_ok or dust_ok or tol_ok,
             'E': bool(accounts) and not rec.data['manual'],
             'F': locked <= owned_tolerance(self.coin, 0.0),
             'G': self.engine.position is None and abs(self.engine.qty) < 1e-12,
@@ -2364,13 +2500,15 @@ class Bot:
         ok, missing = complete_exit(checks)
         if not ok:
             return False
+        basis = self._exit_basis(ex, owned)
         rec.clear_exit()
-        if owned <= tol:
+        if not over:
             rec.reset_cycle()  # 3.3: drift reset only when flat
         self._alert('exit_completed', '%s %s avg=%s%s' % (
             ex['kind'], ex['exit_id'],
             format(int(round(ref)), ',') if ref else '?',
-            '' if owned <= tol else ' (dust left)'))
+            ' (dust left)' if over else ''))
+        self._report_exit_residual(owned, tol, basis, ex_qty, over)
         self.pending_events.append({'time': datetime.utcnow(),
                                     'event': 'exit_completed',
                                     'side': 'ask', 'notional': 0,

@@ -40,7 +40,7 @@ import math
 import os
 
 from order_machine import TERMINAL_STATES
-from reconcile import qty_tolerance_for
+from reconcile import over_tolerance, qty_tolerance_for
 
 DRIFT_RATE = 0.005
 DRIFT_FLOOR = 5000.0
@@ -431,7 +431,9 @@ def exit_quantity(owned, avail, tol):
     """4.1: sell min(available, bot-owned). Returns (qty, excess).
     excess = exchange holds more than the bot owns (4.3): never sold."""
     qty = min(avail, owned)
-    excess = avail - owned > tol
+    # vNEXT (R2): exactly the tolerance is not excess (float rounding).
+    excess = avail > owned and over_tolerance(avail - owned, tol,
+                                              avail, owned)
     return max(qty, 0.0), excess
 
 

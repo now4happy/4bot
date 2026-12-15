@@ -65,6 +65,9 @@ LABELS = {
     'no_real_exit': '실물 없는 청산 신호',
     'exit_stopped_holding': '청산 멈춤 (코인 보유 중)',
     'bootstrap_short': '지표 준비 데이터 부족',
+    'exit_waiting_locked': '청산 대기 (잠긴 수량)',
+    'exit_residual': '청산 잔량 정리',
+    'exit_waiting_remainder': '청산 대기 (팔 잔량 없음)',
 }
 
 # One plain line under the headline: what it means / what happens next.
@@ -105,6 +108,13 @@ CONSEQUENCES = {
                             '사람이 확인하기 전에는 팔지 않아. 1시간마다 다시 알려줘.',
     'bootstrap_short': '지표 준비용 과거 시세를 목표만큼 받지 못했어. '
                        '최소 기준은 넘어서 그대로 시작했어.',
+    'exit_waiting_locked': '거래소에 잠긴 수량이 허용오차 안에서 남아 있어. '
+                           '잠긴 수량은 팔지 않고, 풀리면 청산을 끝내.',
+    'exit_residual': '청산을 끝내면서 장부와 계좌의 작은 차이(허용오차 안)를 '
+                     '정리했어. 숫자는 아래에 있어.',
+    'exit_waiting_remainder': '봇 장부에는 팔 수량이 남았는데 계좌에 쓸 수 있는 '
+                              '수량이 없어. 청산을 끝내지 않고 기다려. '
+                              '확인이 필요해.',
 }
 
 

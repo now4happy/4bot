@@ -13,7 +13,8 @@ get_accounts() call).
 
 - The coin quantity (`coin`, default BTC) must match the exchange total (balance + locked)
   within qty_tolerance. Default: qty_tolerance_for(coin, local_qty) --
-  BTC 1e-6; other coins max(1e-6, 0.1% of the ledger quantity).
+  max(1e-6, 0.1% of the ledger quantity) for every coin (BTC included
+  since vNEXT 2026-12-14, owner-approved; BTC was a flat 1e-6).
 - KRW rarely matches exactly (fees, slippage), so the KRW tolerance
   defaults to max(500 KRW, 0.5% of local cash). This is an initial
   value; see VERIFY.md section 10.
@@ -34,6 +35,7 @@ get_accounts() call).
 
 
 import math
+import sys
 
 from numeric_guard import NumericError, account_amounts, finite
 
@@ -62,11 +64,32 @@ QTY_TOLERANCE_ABS = 1e-6
 QTY_TOLERANCE_REL = 0.001
 
 
+# vNEXT (R2): float rounding only. A difference that is exactly the
+# tolerance (e.g. 0.00203203 - 0.00203 = 2.0300000000000873e-06 against
+# 2.03e-06) must not count as over it. The margin is 8 machine epsilons
+# of the quantity the numbers come from: the operands given, and the
+# ledger quantity behind the tolerance (tol / QTY_TOLERANCE_REL). That
+# is at most 8 x 2.2e-16 / 0.001 = 1.8e-12 of the tolerance itself: it
+# never widens the tolerance by a real amount (0.1% x (1 + 1e-10) is
+# still over).
+FLOAT_SLACK = 8 * sys.float_info.epsilon
+
+
+def over_tolerance(diff, tol, *scale):
+    """abs(diff) > tol for coin quantities, ignoring float rounding only
+    (see FLOAT_SLACK). `scale` are the operands the difference was
+    computed from."""
+    tol = float(tol)
+    size = max([abs(tol) / QTY_TOLERANCE_REL]
+               + [abs(float(x)) for x in scale])
+    return abs(float(diff)) > tol + FLOAT_SLACK * size
+
+
 def qty_tolerance_for(coin, qty):
-    """Allowed gap between a ledger quantity and the exchange quantity.
-    BTC keeps the absolute 1e-6."""
-    if coin == 'BTC':
-        return QTY_TOLERANCE_ABS
+    """Allowed gap between a ledger quantity and the exchange quantity:
+    max(1e-6, 0.1% of the quantity), the same for every coin. vNEXT
+    (2026-12-14, owner-approved): BTC no longer keeps a flat 1e-6.
+    `coin` stays in the signature for the callers."""
     return max(QTY_TOLERANCE_ABS, abs(float(qty)) * QTY_TOLERANCE_REL)
 
 
@@ -117,7 +140,7 @@ def reconcile(local_cash, local_qty, exchange_accounts,
     if not (math.isfinite(krw_diff) and math.isfinite(qty_diff)):
         detail['reason'] = 'accounts_unparseable'
         return False, detail
-    if abs(qty_diff) > qty_tolerance:
+    if over_tolerance(qty_diff, qty_tolerance, exchange_qty, local_qty):
         detail['reason'] = 'qty_mismatch'
         return False, detail
     if abs(krw_diff) > krw_tolerance:
