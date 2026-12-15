@@ -431,7 +431,7 @@ def exit_quantity(owned, avail, tol):
     """4.1: sell min(available, bot-owned). Returns (qty, excess).
     excess = exchange holds more than the bot owns (4.3): never sold."""
     qty = min(avail, owned)
-    # vNEXT (R2): exactly the tolerance is not excess (float rounding).
+    # v1.1.7 (R2): exactly the tolerance is not excess (float rounding).
     excess = avail > owned and over_tolerance(avail - owned, tol,
                                               avail, owned)
     return max(qty, 0.0), excess

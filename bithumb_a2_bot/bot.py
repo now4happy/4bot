@@ -2268,7 +2268,7 @@ class Bot:
             self._halt_mismatch_once('exit', {'reason': 'accounts_unavailable'})
             return
         avail, locked = _holding_split(accounts, self.coin)
-        # vNEXT (BTC tolerance R1): the tolerance of a running exit comes
+        # v1.1.7 (BTC tolerance R1): the tolerance of a running exit comes
         # from the quantity the exit started with (target_qty, kept in
         # pending.json), not from the shrinking remainder.
         tol = self._exit_tolerance(ex, owned)
@@ -2345,7 +2345,7 @@ class Bot:
         # UNKNOWN or open: resolved on the next poll, never re-sent.
 
     def _exit_basis(self, ex, owned):
-        """vNEXT (BTC tolerance R1): the quantity a running exit started
+        """v1.1.7 (BTC tolerance R1): the quantity a running exit started
         with (target_qty in pending.json, so it survives a restart and
         goes away with clear_exit). One fixed number per exit: split fills
         and remainder orders never add to it. Falls back to the current
@@ -2361,7 +2361,7 @@ class Bot:
         return owned_tolerance(self.coin, self._exit_basis(ex, owned))
 
     def _below_min_order(self, qty, ref):
-        """vNEXT (R2): True when the order this quantity would become
+        """v1.1.7 (R2): True when the order this quantity would become
         (floored to 1e-8, as _drive_exit_step sends it) is below
         min_order. Completion (C, dust) and the remainder order use this
         same test, so a remainder is either sold or closed, never both
@@ -2374,13 +2374,13 @@ class Bot:
         return notional < limit - FLOAT_SLACK * max(limit, abs(notional))
 
     def _residual_over(self, owned, tol, ex):
-        """vNEXT (R2): the ledger residual is over the exit tolerance
+        """v1.1.7 (R2): the ledger residual is over the exit tolerance
         (float rounding ignored, see reconcile.over_tolerance)."""
         return owned > tol and over_tolerance(owned, tol, owned,
                                               self._exit_basis(ex, owned))
 
     def _report_exit_residual(self, owned, tol, basis, ex_qty, over=None):
-        """vNEXT (BTC tolerance R1): never close an exit quietly with a
+        """v1.1.7 (BTC tolerance R1): never close an exit quietly with a
         gap. Log and alert what the ledger and the exchange still hold.
 
         - ledger residual inside the tolerance: written off by
@@ -2412,7 +2412,7 @@ class Bot:
                          '%.8f) and halts entries until a person decides'
                          % (exch, floor))
         elif floor_qty(max(exch, 0.0)) > 0.0:
-            # vNEXT (R2): at most 1e-6 is left (e.g. 0.0000005 after an
+            # v1.1.7 (R2): at most 1e-6 is left (e.g. 0.0000005 after an
             # exit of 0.1 with 0.1000005 on the exchange). Shown too; the
             # next balance check still passes. Float noise below 1e-8 is
             # not a residual (no empty alert on a clean exit).
@@ -2465,7 +2465,7 @@ class Bot:
             and not isinstance(krw_tol, bool)
             and abs(float(krw_diff)) <= float(krw_tol)
         )
-        # vNEXT (BTC tolerance R1): the balance check against the engine
+        # v1.1.7 (BTC tolerance R1): the balance check against the engine
         # passes when the coin gap is inside the exit tolerance (basis =
         # the exit's starting quantity) and KRW is inside its own
         # unchanged tolerance. The residual is shown in exit_residual.

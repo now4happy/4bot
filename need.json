@@ -1,14 +1,14 @@
 {
   "ok": true,
-  "as_of_kst": "2026-12-14 16:30:01",
+  "as_of_kst": "2026-12-15 10:10:01",
   "accounts": [
     {
       "name": "토스",
       "lines": [
         {
           "currency": "USD",
-          "holding": 9749.87,
-          "need": 788.4,
+          "holding": 8657.47,
+          "need": 784.39,
           "sufficient": true,
           "auto_fx": "unavailable"
         },
@@ -27,47 +27,47 @@
         {
           "label": "P",
           "currency": "USD",
-          "holding": 4402.389999999999,
-          "need": 776.4,
+          "holding": 3614.57,
+          "need": 885.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 3395.24
+          "krw_usd": 2729.13
         },
         {
           "label": "VR6",
           "currency": "USD",
-          "holding": 5729.44,
+          "holding": 5726.06,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 645.75
+          "krw_usd": 642.25
         },
         {
           "label": "테슬라",
           "currency": "USD",
-          "holding": 5729.44,
+          "holding": 5726.06,
           "need": 5000.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 645.75
+          "krw_usd": 642.25
         },
         {
           "label": "3번",
           "currency": "USD",
-          "holding": 79242.51,
+          "holding": 78115.09,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 78418.58
+          "krw_usd": 77315.51
         },
         {
-          "label": "SGOV 12/14",
+          "label": "SGOV 12/15",
           "currency": "USD",
-          "holding": 79242.51,
-          "need": 742.6084999999999,
+          "holding": 78115.09,
+          "need": 722.6885,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 78418.58
+          "krw_usd": 77315.51
         }
       ]
     },
@@ -76,14 +76,14 @@
       "lines": [
         {
           "currency": "USD",
-          "holding": 893.15,
+          "holding": 957.95,
           "need": 1506.875,
           "sufficient": false,
           "auto_fx": "unavailable"
         },
         {
           "currency": "KRW",
-          "holding": 327959.0,
+          "holding": 1069393.0,
           "need": null,
           "sufficient": null,
           "auto_fx": "unavailable"
@@ -103,6 +103,6 @@
       ]
     }
   ],
-  "total_need_usd": 8814.283500000001,
+  "total_need_usd": 8898.9535,
   "total_need_krw": 60000.0
 }

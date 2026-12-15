@@ -3,7 +3,7 @@
 > ⚠️ 이 파일은 업데이트 비서가 자동으로 씁니다. **손으로 고치지 마세요** (고쳐도 다음 기록 때 덮어씀).
 > 규칙·설명은 START.md · docs/handoff/ · 작업 기록은 docs/log/ 에 새 파일로.
 
-- 갱신: 2026-12-14 21:16 (KST) · 계기: 업데이트 적용 (staging: a2: 매매로직 점검 수정 (돈 결정 없는 항목, 지피티 검증 2회차 통과) (vNEXT))
+- 갱신: 2026-12-15 10:15 (KST) · 계기: 업데이트 적용 (staging: a2: BTC 수량 허용오차를 ETH 규칙 max(1e-6, 장부 0.1%)으로 통일 (vNEXT))
 
 ## 봇별 현재 상태
 
@@ -14,7 +14,7 @@
 | 3번 토스 적립 | `toss_dca` | ⚪ 꺼짐 | - | - | - |
 | 4번 빗썸 적립 | `bithumb_bot` | ⚪ 꺼짐 | v4.4.2 | 2026-11-26 15:26 | 판 54 (빗썸 v4.4.2): 자산 상황판을 📡 [빗썸 레이더] 형식으로 바꿈 |
 | 5번 사무실 비서 | `bot-office` | ⚪ 꺼짐 | v2.3.2 | 2026-12-14 12:32 | 브리핑 부족 계산 수정: 한투 필요액 고정 + 원화 반영 (vNEXT) |
-| 10번 빗썸 A2 켈트너 | `bithumb_a2_bot` | 🟢 실행 중 (12-14 21:16 KST부터) | v1.1.6 | 2026-12-14 21:16 | a2: 매매로직 점검 수정 (돈 결정 없는 항목, 지피티 검증 2회차 통과) (vNEXT) |
+| 10번 빗썸 A2 켈트너 | `bithumb_a2_bot` | 🟢 실행 중 (12-15 10:15 KST부터) | v1.1.7 | 2026-12-15 10:15 | a2: BTC 수량 허용오차를 ETH 규칙 max(1e-6, 장부 0.1%)으로 통일 (vNEXT) |
 | 메리츠 SOXL 하이브리드모드 | `meritz_laoer` | 🟢 실행 중 (12-10 13:02 KST부터) | v1.6.6 | 2026-12-09 15:48 | 판79: 암살자 모의 결산 발송 막음 (orig_sniper/assassin_plugin.py, CHANGE |
 | 메리츠 적립(구) | `meritz_dca` | ⚪ 꺼짐 | - | - | - |
 | 5번 SGOV | `meritz_sgov` | 🟢 실행 중 (12-14 10:42 KST부터) | v1.4.9 | 2026-12-14 10:40 | 브리핑 부족 2차 보완: 3099 실제 거절 근거, need_table 함께 배포 |
@@ -26,10 +26,11 @@
 - 사무실 터널 `bot-office-tunnel`: ⚪ 꺼짐
 - 6번 업데이트 비서 `bot-updater`: 🟢 실행 중 (12-14 10:40 KST부터)
 - 실패 상태로 남은 서비스·타이머: 없음
-- 디스크 사용: 74% (남은 5.4GB)
+- 디스크 사용: 76% (남은 5.0GB)
 
 ## 최근 적용 10건
 
+- 2026-12-15 10:15 · 10번 빗썸 A2 켈트너 v1.1.7 · alerts.py, bot.py, live_recovery.py, reconcile.py · a2: BTC 수량 허용오차를 ETH 규칙 max(1e-6, 장부 0.1%)으로 통일 (vNEXT)
 - 2026-12-14 21:16 · 10번 빗썸 A2 켈트너 v1.1.6 · a2_panel.py, alerts.py, bithumb_api.py, bootstrap_rest.py, b · a2: 매매로직 점검 수정 (돈 결정 없는 항목, 지피티 검증 2회차 통과) (vNEXT)
 - 2026-12-14 12:32 · 5번 사무실 비서 v2.3.2 · office_briefing.py, test_need_krw.py · 브리핑 부족 계산 수정: 한투 필요액 고정 + 원화 반영 (vNEXT)
 - 2026-12-14 11:06 · 5번 사무실 비서 v2.3.1 · office_briefing.py, office_secretary.py, test_cash_alarm.py · 사무실 vNEXT: 현금 알람 평일 04:00 점검·10:00 발송
@@ -39,7 +40,6 @@
 - 2026-12-14 10:40 · 5번 SGOV v1.4.9 · main.py, meritz_api.py, sgov_service.py, t_core.py · 브리핑 부족 2차 보완: 3099 실제 거절 근거, need_table 함께 배포
 - 2026-12-14 10:09 · 5번 사무실 비서 v2.2.7 · live_board.py, office_briefing.py, test_tsla_need.py · 사무실 vNEXT: 시세 서비스 시트 행 이동 대응 (토스 행 의미 변경 포함)
 - 2026-12-14 10:09 · 5번 SGOV v1.4.8 · main.py · 사무실 vNEXT: 시세 서비스 시트 행 이동 대응 (토스 행 의미 변경 포함)
-- 2026-12-14 08:33 · 5번 사무실 비서 v2.2.6 · asset_board.py, test_asset_board.py · 사무실 vNEXT: 자산 도넛 시트 범위 한 줄 이동 (머리글 제외)
 
 ## 대기 중인 업로드 (아직 승인 안 됨)
 

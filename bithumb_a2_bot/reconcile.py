@@ -14,7 +14,7 @@ get_accounts() call).
 - The coin quantity (`coin`, default BTC) must match the exchange total (balance + locked)
   within qty_tolerance. Default: qty_tolerance_for(coin, local_qty) --
   max(1e-6, 0.1% of the ledger quantity) for every coin (BTC included
-  since vNEXT 2026-12-14, owner-approved; BTC was a flat 1e-6).
+  since v1.1.7 2026-12-14, owner-approved; BTC was a flat 1e-6).
 - KRW rarely matches exactly (fees, slippage), so the KRW tolerance
   defaults to max(500 KRW, 0.5% of local cash). This is an initial
   value; see VERIFY.md section 10.
@@ -64,7 +64,7 @@ QTY_TOLERANCE_ABS = 1e-6
 QTY_TOLERANCE_REL = 0.001
 
 
-# vNEXT (R2): float rounding only. A difference that is exactly the
+# v1.1.7 (R2): float rounding only. A difference that is exactly the
 # tolerance (e.g. 0.00203203 - 0.00203 = 2.0300000000000873e-06 against
 # 2.03e-06) must not count as over it. The margin is 8 machine epsilons
 # of the quantity the numbers come from: the operands given, and the
@@ -87,7 +87,7 @@ def over_tolerance(diff, tol, *scale):
 
 def qty_tolerance_for(coin, qty):
     """Allowed gap between a ledger quantity and the exchange quantity:
-    max(1e-6, 0.1% of the quantity), the same for every coin. vNEXT
+    max(1e-6, 0.1% of the quantity), the same for every coin. v1.1.7
     (2026-12-14, owner-approved): BTC no longer keeps a flat 1e-6.
     `coin` stays in the signature for the callers."""
     return max(QTY_TOLERANCE_ABS, abs(float(qty)) * QTY_TOLERANCE_REL)

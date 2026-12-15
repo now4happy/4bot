@@ -1,5 +1,10 @@
 # 10번 빗썸 A2 켈트너 변경 기록
 
+## v1.1.7 · 2026-12-15 10:15 (KST)
+- 파일: alerts.py, bot.py, live_recovery.py, reconcile.py
+- 내용: a2: BTC 수량 허용오차를 ETH 규칙 max(1e-6, 장부 0.1%)으로 통일 (vNEXT)
+- 브랜치: staging
+
 ## vNEXT · 2026-12-14 (KST) · BTC 수량 허용오차 통일
 - 파일: reconcile.py, live_recovery.py, bot.py, alerts.py, README.md
 - 내용: BTC 수량 허용오차를 절대값 1e-6에서 ETH와 같은 max(1e-6, 장부 수량의 0.1%)로 바꿨다 (소유자 승인 2026-12-15 전달분).
