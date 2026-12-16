@@ -1,14 +1,14 @@
 {
   "ok": true,
-  "as_of_kst": "2026-12-16 11:50:02",
+  "as_of_kst": "2026-12-16 16:30:02",
   "accounts": [
     {
       "name": "토스",
       "lines": [
         {
           "currency": "USD",
-          "holding": 7587.63,
-          "need": 778.61,
+          "holding": 8698.64,
+          "need": 780.87,
           "sufficient": true,
           "auto_fx": "unavailable"
         },
@@ -27,47 +27,47 @@
         {
           "label": "P",
           "currency": "USD",
-          "holding": 3564.03,
+          "holding": 3573.16,
           "need": 879.9,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 2678.53
+          "krw_usd": 2687.66
         },
         {
           "label": "VR6",
           "currency": "USD",
-          "holding": 5663.57,
+          "holding": 5679.45,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 4659.69
+          "krw_usd": 4675.57
         },
         {
           "label": "테슬라",
           "currency": "USD",
-          "holding": 5663.57,
+          "holding": 5679.45,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "off",
-          "krw_usd": 4659.69
+          "krw_usd": 4675.57
         },
         {
           "label": "3번",
           "currency": "USD",
-          "holding": 76681.24,
+          "holding": 76939.87000000001,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 75881.61
+          "krw_usd": 76140.24
         },
         {
           "label": "SGOV 12/16",
           "currency": "USD",
-          "holding": 76681.24,
+          "holding": 76939.87000000001,
           "need": 722.6885,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 75881.61
+          "krw_usd": 76140.24
         }
       ]
     },
@@ -103,6 +103,6 @@
       ]
     }
   ],
-  "total_need_usd": 3896.4385,
+  "total_need_usd": 3898.6984999999995,
   "total_need_krw": 60000.0
 }
