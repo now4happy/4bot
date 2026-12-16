@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.3.4 · 2026-12-16 11:00 (KST)
+- 파일: meritz_client.py, office_briefing.py, test_meritz_brief_token.py
+- 내용: 장부 18 메리츠 브리핑 토큰 발급 시각 보존 및 정기 조회 시간 제한
+- 브랜치: staging
+
 ## v2.3.3 · 2026-12-15 12:28 (KST)
 - 파일: office_briefing.py, test_hantu_orderable.py, test_need_krw.py, test_tsla_need.py
 - 내용: briefing: 한투 보유를 주문가능 원금으로, 필요액에 수수료 버퍼 반영 (vNEXT)
