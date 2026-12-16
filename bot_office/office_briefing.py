@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# 사무실 v2.3.4 (2026-12-16): 공유 토큰 발급 시각 보존, 정기 실행 메리츠 조회 시간 제한
 # 사무실 v2.3.3 (2026-12-15): 한투 부족 계산 보유 = 주문가능 원금(frcr_dncl_amt_2 + frcr_sll_amt_smtl − frcr_buy_amt_smtl, 음수 0),
 #   필요 = (1회분 합계 + 2센트) ÷ 한투 봇 수수료 버퍼 0.9945 (센트 올림 · 부족액 = 그대로 환전하면 봇이 SOXL·TQQQ 1회분을 모두 배정하는 금액)
 #   (외화예수금은 미결제 매수대금이 결제 때 빠져 환전 효과를 가림) · 항목 없음/숫자 아님 = 확인 불가(None), 예수금 폴백 없음
@@ -392,7 +393,11 @@ def _meritz_brief_token_cache(label, shared_token, keys_path):
 
     # 기존 팬딩 유효 토큰을 전용 캐시에 복사해서 재발급을 줄인다. 원본에는 쓰지 않는다.
     try:
-        saved = json.loads(Path(shared_token).read_text(encoding="utf-8"))
+        with Path(shared_token).open(encoding="utf-8") as source:
+            saved = json.load(source)
+            issued_at = saved.get("issued_at")
+            if issued_at is None:
+                issued_at = os.fstat(source.fileno()).st_mtime
         key_data = json.loads(Path(keys_path).read_text(encoding="utf-8"))
         prefix = key_data["app_key"].strip()[:6]
         exp = float(saved["exp"])
@@ -405,11 +410,14 @@ def _meritz_brief_token_cache(label, shared_token, keys_path):
             local_exp = float(local.get("exp", 0))
         except (TypeError, ValueError, AttributeError):
             local_exp = 0
-        if exp > local_exp:
+        if exp > local_exp or (exp == local_exp and isinstance(local, dict)
+                               and local.get("token") == saved["token"]
+                               and local.get("issued_at") is None):
             fd, tmp = tempfile.mkstemp(prefix="token_", dir=str(base))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump({"token": saved["token"], "exp": exp, "key": prefix}, f)
+                    json.dump({"token": saved["token"], "exp": exp, "key": prefix,
+                               "issued_at": issued_at}, f)
                 os.replace(tmp, private)
             finally:
                 if os.path.exists(tmp):
@@ -2152,7 +2160,13 @@ def scheduled_run(now=None):
     if now.weekday() >= 5:
         print("주말 정기 브리핑 생략 (KST)")
         return
-    print("need.json 발행 결과:", write_need_json(now))
+    # 모든 계좌에 같은 마감 시각을 적용하고 나머지 조회·파일 발행에 30초를 남긴다.
+    from meritz_client import get_deadline
+    scope = get_deadline.set(time.monotonic() + 90)
+    try:
+        print("need.json 발행 결과:", write_need_json(now))
+    finally:
+        get_deadline.reset(scope)
 
 
 if __name__ == "__main__":

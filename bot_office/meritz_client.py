@@ -19,6 +19,7 @@
 #  - 토큰은 만료 전까지 /var/lib/bot-office/fanding/meritz_token.json 에 두고 재사용
 # ==========================================================
 import hashlib, json, logging, math, os, time, urllib.error, urllib.parse, urllib.request, uuid
+from contextvars import ContextVar
 from pathlib import Path
 
 R = Path(os.environ.get("OFFICE_ROOT", "/"))
@@ -48,6 +49,26 @@ def _tok_fp(tok):
 
 class MeritzError(RuntimeError):
     pass
+
+
+# 정기 브리핑에서만 설정. 일반 클라이언트의 재시도 정책은 유지한다.
+get_deadline = ContextVar("meritz_get_deadline", default=None)
+
+
+def _remaining_timeout(seconds):
+    deadline = get_deadline.get()
+    if deadline is None:
+        return seconds
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise MeritzError("브리핑 메리츠 조회 시간 소진")
+    return min(seconds, remaining)
+
+
+def _retry_sleep(delay):
+    if _remaining_timeout(delay + 20) < delay + 20:
+        raise MeritzError("브리핑 메리츠 재시도 시간 부족")
+    time.sleep(delay)
 
 
 def _mac():
@@ -90,7 +111,7 @@ class Meritz:
         req = urllib.request.Request(BASE + "/oauth2/token", data=body, method="POST",
                                      headers={"content-type": "application/x-www-form-urlencoded"})
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with urllib.request.urlopen(req, timeout=_remaining_timeout(15)) as r:
                 d = json.load(r)
         except urllib.error.HTTPError as e:
             raise MeritzError(f"토큰 발급 실패 HTTP {e.code}: {e.read()[:200].decode('utf-8', 'replace')}")
@@ -159,7 +180,7 @@ class Meritz:
                     wait = TOKEN_FRESH_MIN_INTERVAL - (time.time() - ia)
                     if wait > 0:
                         logging.warning(f"메리츠 토큰 {fp} 나이가 재발급 간격({TOKEN_FRESH_MIN_INTERVAL}초)에 닿을 때까지 {int(wait) + 1}초 더 기다림")
-                        time.sleep(wait + 1)
+                        _retry_sleep(wait + 1)
                 try:
                     self.token(fresh=True)
                 except Exception as e:                          # 재발급 실패(HTTP·연결) — 원래 EGW 오류를 그대로 올림 (조회 재시도뿐이라 안전)
@@ -173,7 +194,7 @@ class Meritz:
                 tried = fp_new
             for delay in TOKEN_RETRY_DELAYS:
                 n += 1
-                time.sleep(delay)
+                _retry_sleep(delay)
                 try:
                     r = self._call(method, path, query, body, _retry=False)
                     logging.warning(f"메리츠 토큰 오류 복구 — 재시도 {n}회째 성공 · 토큰 지문 {self._token_meta()[1]} · 첫 EGW 뒤 {int(time.time() - t0)}초")
@@ -195,7 +216,7 @@ class Meritz:
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, headers=h, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=_remaining_timeout(20) if method == "GET" else 20) as r:
                 d = json.load(r)
         except urllib.error.HTTPError as e:   # 메리츠는 오류를 HTTP 500 + 본문으로 보냄
             try:
@@ -206,7 +227,7 @@ class Meritz:
         if code in ("EGW00121", "EGW00123") and _retry and method == "GET":   # 토큰 만료 — 조회만 재시도. POST는 자동 재전송 안 함 (판 68, 세라핀 검토: EGW가 업무 처리 전 거절이라는 공식 보장 없음)
             return self._retry_get_after_egw(method, path, query, body, code, tok)   # 판 74: 재시도 본체 (1단계 판 66 그대로 + 2단계 재발급 1회)
         if code == "EGW00200" and _retry and method == "GET":   # 초당 한도 (주문은 다시 보내지 않음)
-            time.sleep(1.2)
+            _retry_sleep(1.2)
             return self._call(method, path, query, body, _retry=False)
         if code in ("EGW00121", "EGW00123") and method == "POST":   # 판 69: POST 거절 때 오래된 캐시 토큰만 갱신함 (재전송 없음 — 원래 오류를 그대로 올림)
             self._refresh_token_after_post_egw()
