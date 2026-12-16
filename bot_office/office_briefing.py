@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 사무실 vNEXT (2026-12-16): 한투 부족 추적 — 보유 구성(예수금·미결제 매도·미결제 매수 = holding_parts)과
+# 사무실 v2.3.5 (2026-12-16): 한투 부족 추적 — 보유 구성(예수금·미결제 매도·미결제 매수 = holding_parts)과
 #   필요 구성(종목별 1회분·reverse 여부·합계 = need_parts)을 계산 (기록 전용: 보유·필요·부족 계산은 그대로).
 #   공개 need.json 에는 넣지 않는다 (Muse 결정 2026-12-16). briefing 재발행(--print + 환경변수 BRIEFING_TRACE=1)
 #   stdout 의 "_trace" 키로만 내보내고, briefing.run 이 need.json 을 쓰기 전에 떼어 비공개 스냅샷(need_runs/)에만 남긴다.
@@ -1900,7 +1900,7 @@ def need_data(now=None, trace=None):
     hantu_portion_total = _hantu_need()
     hantu_need = hantu_need_with_buffer(hantu_portion_total)
     hantu_usd = _need_line("USD", kis.get("USD_ORDERABLE"), hantu_need, "unavailable")
-    # vNEXT: 추적 기록은 trace 로만 (2026-12-16 09:10→10:10 부족 차이를 구성 항목이 없어 확정하지 못함).
+    # v2.3.5: 추적 기록은 trace 로만 (2026-12-16 09:10→10:10 부족 차이를 구성 항목이 없어 확정하지 못함).
     # need.json 줄(hantu_usd)은 그대로다 — 공개 저장소에 올라가므로 구성 금액을 넣지 않는다. 실패해도 줄은 그대로 나간다.
     if isinstance(trace, dict):
         try:

@@ -1,6 +1,6 @@
 # briefing/run.py — 진입점: python3 -m briefing.run [need|all|need-watch] [--force] [--dry]
 # 브리핑 v1.0.9 (2026-12-14): need-watch 시간별 재체크 — 부족이면 매시간, 완충 1회 후 그날 종료, 15:10 마지막.
-# 브리핑 vNEXT (2026-12-16): 계산한 실행마다 need_runs/ 스냅샷 1개 (need.json 원본·계산 결과·보낸 글자). 저장·정리 실패는 발송과 무관.
+# 브리핑 v1.1.0 (2026-12-16): 계산한 실행마다 need_runs/ 스냅샷 1개 (need.json 원본·계산 결과·보낸 글자). 저장·정리 실패는 발송과 무관.
 #   재발행은 BRIEFING_TRACE=1 로 실행해 stdout 의 "_trace"(한투 보유·필요 구성)를 받고, need.json 에 쓰기 전에 뗀다.
 #   구성 금액은 비공개 스냅샷에만 남는다 (need.json 은 업데이터가 공개 저장소에 올림 — Muse 결정 2026-12-16).
 # 한 번 실행이 briefing_latest.json 을 만든다 (설계 6절). 보내는 건 필요 달러(need·streak 알림)뿐이다.

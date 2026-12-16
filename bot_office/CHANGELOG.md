@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.3.5 · 2026-12-16 15:24 (KST)
+- 파일: office_briefing.py
+- 내용: briefing: 한투 부족 추적 — 구성은 비공개 스냅샷에만, 실행별 스냅샷, USD 센트 표시 (vNEXT)
+- 브랜치: staging
+
 ## v2.3.4 · 2026-12-16 11:00 (KST)
 - 파일: meritz_client.py, office_briefing.py, test_meritz_brief_token.py
 - 내용: 장부 18 메리츠 브리핑 토큰 발급 시각 보존 및 정기 조회 시간 제한

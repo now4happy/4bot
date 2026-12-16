@@ -1,5 +1,10 @@
 # briefing 변경 기록
 
+## v1.1.0 · 2026-12-16 15:24 (KST)
+- 파일: need_table.py, render.py, run.py, state.py
+- 내용: briefing: 한투 부족 추적 — 구성은 비공개 스냅샷에만, 실행별 스냅샷, USD 센트 표시 (vNEXT)
+- 브랜치: staging
+
 ## v1.0.9 · 2026-12-14 11:25 (KST)
 - 파일: need_table.py, render.py, run.py, state.py
 - 내용: 브리핑 부족 3차: all도 감시 창 안에서는 need-watch로 (마커 차단 해제)

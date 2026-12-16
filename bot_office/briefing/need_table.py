@@ -1,6 +1,6 @@
 # 배포본 일치: run.py need-watch와 같은 버전으로 함께 배포돼야 한다 (collect refresh 인자).
 # 브리핑 v1.0.9 (2026-12-14): need-watch 시간별 재체크와 함께 배포.
-# 브리핑 vNEXT (2026-12-16): collect 결과에 계산에 쓴 need.json 원본(need_raw)과 재발행 추적 기록(trace)을 함께 돌려준다
+# 브리핑 v1.1.0 (2026-12-16): collect 결과에 계산에 쓴 need.json 원본(need_raw)과 재발행 추적 기록(trace)을 함께 돌려준다
 #   (실행별 스냅샷용, 판정·메시지 불변. trace 는 재발행이 성공해 그 결과 파일을 다시 읽었을 때만).
 # briefing/need_table.py — need.json 읽기 → 재발행 규칙 → 계좌 행 계산
 # need.json 구조 (Q1·Q16, Muse 서버 확인, 키만):
