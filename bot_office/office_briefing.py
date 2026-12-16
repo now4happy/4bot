@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# 사무실 vNEXT (2026-12-16): 한투 부족 추적 — 보유 구성(예수금·미결제 매도·미결제 매수 = holding_parts)과
+#   필요 구성(종목별 1회분·reverse 여부·합계 = need_parts)을 계산 (기록 전용: 보유·필요·부족 계산은 그대로).
+#   공개 need.json 에는 넣지 않는다 (Muse 결정 2026-12-16). briefing 재발행(--print + 환경변수 BRIEFING_TRACE=1)
+#   stdout 의 "_trace" 키로만 내보내고, briefing.run 이 need.json 을 쓰기 전에 떼어 비공개 스냅샷(need_runs/)에만 남긴다.
 # 사무실 v2.3.4 (2026-12-16): 공유 토큰 발급 시각 보존, 정기 실행 메리츠 조회 시간 제한
 # 사무실 v2.3.3 (2026-12-15): 한투 부족 계산 보유 = 주문가능 원금(frcr_dncl_amt_2 + frcr_sll_amt_smtl − frcr_buy_amt_smtl, 음수 0),
 #   필요 = (1회분 합계 + 2센트) ÷ 한투 봇 수수료 버퍼 0.9945 (센트 올림 · 부족액 = 그대로 환전하면 봇이 SOXL·TQQQ 1회분을 모두 배정하는 금액)
@@ -282,9 +286,23 @@ def hantu_need_with_buffer(need):
     return math.ceil(round(cents / HANTU_FEE_BUFFER, 6)) / 100.0
 
 
+def kis_usd_parts(row):
+    """주문가능 원금의 구성 항목 3개 (추적 기록용, 계산에는 안 씀). 항목별로 숫자가 아니면 그 항목만 None.
+    deposit = frcr_dncl_amt_2, unsettled_sell = frcr_sll_amt_smtl, unsettled_buy = frcr_buy_amt_smtl."""
+    out = {}
+    for key, field in (("deposit", "frcr_dncl_amt_2"), ("unsettled_sell", "frcr_sll_amt_smtl"),
+                       ("unsettled_buy", "frcr_buy_amt_smtl")):
+        try:
+            out[key] = balance_value(row.get(field))
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            out[key] = None
+    return out
+
+
 def kis_balances():
-    """한투 잔고 (읽기 전용). KRW·USD = 예수금(표시용), USD_ORDERABLE = 주문가능 원금(부족 계산용). 실패는 None."""
-    result = {"KRW": None, "USD": None, "USD_ORDERABLE": None}
+    """한투 잔고 (읽기 전용). KRW·USD = 예수금(표시용), USD_ORDERABLE = 주문가능 원금(부족 계산용). 실패는 None.
+    USD_PARTS = 주문가능 원금 구성 항목 (need.json 추적 기록용, 계산에는 안 씀)."""
+    result = {"KRW": None, "USD": None, "USD_ORDERABLE": None, "USD_PARTS": None}
     try:
         env = read_env(Path(os.environ.get("BRIEF_KIS_ENV", str(HOME / ".env"))))
         key, secret, cano = (os.environ.get(k) or env.get(k, "") for k in ("APP_KEY", "APP_SECRET", "CANO"))
@@ -333,6 +351,10 @@ def kis_balances():
                 except ValueError:
                     pass
                 result["USD_ORDERABLE"] = kis_usd_orderable(row)
+                try:
+                    result["USD_PARTS"] = kis_usd_parts(row)
+                except Exception:
+                    result["USD_PARTS"] = None          # 추적 기록 실패는 잔고 조회에 영향을 주지 않는다
             except Exception:
                 # Isolate KRW/USD failures and never expose authenticated URLs or keys.
                 continue
@@ -1375,8 +1397,17 @@ def section_server_care():
         lines.append("🚨 실패한 서비스: 조회 실패")
     return lines
 
+# 마지막 _hantu_need() 호출의 종목별 1회분 구성 (need.json 추적 기록용). need_data 가 호출 직전에 비우고 직후에 읽는다.
+# 같은 파일 읽기 한 번에서 합계와 구성을 함께 얻기 위해서다 (따로 읽으면 그 사이 설정이 바뀌어 둘이 어긋날 수 있다).
+_HANTU_NEED_PARTS = None
+
+
 def _hantu_need():
-    """한투 1회분 2종 합계. 파일 조회 실패와 정상적인 설정 기본값을 구분한다."""
+    """한투 1회분 2종 합계. 파일 조회 실패와 정상적인 설정 기본값을 구분한다.
+    종목별 구성 {"SOXL": {"portion", "reverse"}, ...} 은 _HANTU_NEED_PARTS 에 남긴다 (계산에는 안 씀)."""
+    global _HANTU_NEED_PARTS
+    _HANTU_NEED_PARTS = None
+    parts = {}
     data = HOME / "hantu_laoer/data"
     missing = object()
     seed = load(data / "seed_config.json", missing)
@@ -1399,9 +1430,44 @@ def _hantu_need():
                 raise ValueError("invalid portion")
             total += portion
             valid += 1
+            parts[ticker] = {"portion": portion, "reverse": bool(rev.get("is_active", False))}
         except (TypeError, ValueError, ZeroDivisionError):
+            parts[ticker] = None             # 이 종목은 합계에서 빠졌다 (읽기 실패)
             continue
+    _HANTU_NEED_PARTS = parts
     return total if valid else None
+
+
+def _finite_or_none(v):
+    """need.json 에 쓸 숫자 (allow_nan=False 라 nan·inf 가 들어가면 need.json 전체가 실패한다)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v) if math.isfinite(v) else None
+
+
+def hantu_trace_fields(usd_parts, need_parts, portion_total):
+    """한투 USD 줄 추적 기록 (보유 구성·필요 구성). 계산·판정에는 쓰지 않는다. 실패하면 빈 dict (줄은 그대로).
+    holding_parts: 예수금 + 미결제 매도 − 미결제 매수 (센트 반올림, 음수 0) = holding.
+    need_parts: 종목별 1회분과 reverse 여부, 1회분 합계 (need = 합계에 2센트 여유와 수수료 버퍼를 붙인 값)."""
+    out = {}
+    try:
+        if isinstance(usd_parts, dict):
+            out["holding_parts"] = {k: _finite_or_none(usd_parts.get(k))
+                                    for k in ("deposit", "unsettled_sell", "unsettled_buy")}
+    except Exception:
+        out.pop("holding_parts", None)
+    try:
+        if isinstance(need_parts, dict):
+            tickers = {}
+            for t in ("SOXL", "TQQQ"):
+                p = need_parts.get(t)
+                tickers[t] = ({"portion": _finite_or_none(p.get("portion")), "reverse": bool(p.get("reverse"))}
+                              if isinstance(p, dict) else None)
+            out["need_parts"] = {"tickers": tickers, "portion_total": _finite_or_none(portion_total),
+                                 "fee_buffer": HANTU_FEE_BUFFER, "margin_cents": HANTU_NEED_MARGIN_CENTS}
+    except Exception:
+        out.pop("need_parts", None)
+    return out
 
 
 def _fanding_state(kind, path):
@@ -1757,8 +1823,15 @@ def _sgov_need_line(now, holding, auto_fx):
     return _need_line("USD", holding, amount, auto_fx, label="SGOV " + due.strftime("%m/%d"))
 
 
-def need_data(now=None):
-    """오늘 매수 예정 합계·보유 현금·자동환전 상태 (읽기 전용)."""
+# 재발행 stdout 에 추적 기록("_trace")을 붙이라는 표시. briefing.run.reissue_cmd 만 켠다 (need.json 에는 절대 안 들어감).
+TRACE_ENV = "BRIEFING_TRACE"
+TRACE_KEY = "_trace"
+
+
+def need_data(now=None, trace=None):
+    """오늘 매수 예정 합계·보유 현금·자동환전 상태 (읽기 전용).
+    trace 에 dict 를 넘기면 한투 USD 줄 구성(holding_parts·need_parts)을 trace["hantu_usd"] 에 채운다.
+    반환값(= need.json 내용)에는 구성 항목을 넣지 않는다."""
     now = (now or datetime.now(KST)).astimezone(KST)
     info = {}
     section_dollar_check(now, info)  # 토스 계산식·원장 읽기 변경 없음
@@ -1822,9 +1895,20 @@ def need_data(now=None):
     # 매수대금이 다음 날 낮 결제 때 한꺼번에 빠지므로 보유로 쓰면 환전과 결제가 겹친 시간대에 부족이 환전액만큼
     # 줄지 않는다 (2026-12-15 사고). 예수금은 표시에만 쓴다.
     # 필요 = (1회분 합계 + 2센트) ÷ 한투 봇 수수료 버퍼 (봇이 원금 × 0.9945 로 1회분을 차례 배정하므로) — 체결액은 빼지 않음.
-    hantu_need = hantu_need_with_buffer(_hantu_need())
+    global _HANTU_NEED_PARTS
+    _HANTU_NEED_PARTS = None
+    hantu_portion_total = _hantu_need()
+    hantu_need = hantu_need_with_buffer(hantu_portion_total)
+    hantu_usd = _need_line("USD", kis.get("USD_ORDERABLE"), hantu_need, "unavailable")
+    # vNEXT: 추적 기록은 trace 로만 (2026-12-16 09:10→10:10 부족 차이를 구성 항목이 없어 확정하지 못함).
+    # need.json 줄(hantu_usd)은 그대로다 — 공개 저장소에 올라가므로 구성 금액을 넣지 않는다. 실패해도 줄은 그대로 나간다.
+    if isinstance(trace, dict):
+        try:
+            trace["hantu_usd"] = hantu_trace_fields(kis.get("USD_PARTS"), _HANTU_NEED_PARTS, hantu_portion_total)
+        except Exception:
+            trace.pop("hantu_usd", None)
     accounts.append({"name": "한투", "lines": [
-        _need_line("USD", kis.get("USD_ORDERABLE"), hantu_need, "unavailable"),
+        hantu_usd,
         _need_line("KRW", kis.get("KRW"), None, "unavailable")]})
 
     try:
@@ -1846,6 +1930,21 @@ def need_data(now=None):
     if not calendar_known(now.date()):      # audit-fix 8-3: 휴장일 표 범위 밖 → 휴장일을 모르고 계산했음을 알림 (값은 그대로, 키만 추가)
         out["warnings"] = [f"미국 휴장일 표(US_CLOSED)에 {now.year}년이 없어 평일을 모두 거래일로 계산했어요 — 휴장일 표 갱신 필요"]
     return out
+
+
+def need_print_text(now=None, env=None):
+    """--print 출력 (briefing 재발행이 읽음). 환경변수 BRIEFING_TRACE=1 일 때만 "_trace" 키(한투 구성)를 붙인다.
+    briefing.run 은 need.json 을 쓰기 전에 이 키를 뗀다. 추적 기록이 JSON 으로 안 되면(nan 등) 키 없이 낸다."""
+    env = os.environ if env is None else env
+    trace = {} if env.get(TRACE_ENV) == "1" else None
+    data = need_data(now, trace=trace)
+    text = json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2)
+    if trace:
+        try:
+            text = json.dumps({**data, TRACE_KEY: trace}, ensure_ascii=False, allow_nan=False, indent=2)
+        except (TypeError, ValueError):
+            pass                     # 추적 기록 실패는 재발행에 영향을 주지 않는다
+    return text
 
 
 def write_need_json(now=None):
@@ -2197,6 +2296,6 @@ if __name__ == "__main__":
         except Exception as e:
             print("현금 점검 실패:", type(e).__name__, str(e)[:120])
     elif "--print" in sys.argv:
-        print(json.dumps(need_data(), ensure_ascii=False, allow_nan=False, indent=2))
+        print(need_print_text())
     else:
         scheduled_run()

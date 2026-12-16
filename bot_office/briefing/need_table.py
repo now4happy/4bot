@@ -1,5 +1,7 @@
 # 배포본 일치: run.py need-watch와 같은 버전으로 함께 배포돼야 한다 (collect refresh 인자).
 # 브리핑 v1.0.9 (2026-12-14): need-watch 시간별 재체크와 함께 배포.
+# 브리핑 vNEXT (2026-12-16): collect 결과에 계산에 쓴 need.json 원본(need_raw)과 재발행 추적 기록(trace)을 함께 돌려준다
+#   (실행별 스냅샷용, 판정·메시지 불변. trace 는 재발행이 성공해 그 결과 파일을 다시 읽었을 때만).
 # briefing/need_table.py — need.json 읽기 → 재발행 규칙 → 계좌 행 계산
 # need.json 구조 (Q1·Q16, Muse 서버 확인, 키만):
 #   ok(bool), as_of_kst(str), accounts[{name, lines[{label?, currency, holding|null, need|null, sufficient, auto_fx}]}],
@@ -199,6 +201,7 @@ def collect(cfg, today_kst, need_path, reissue_fn, sleep=time.sleep, dry=False,
     null0 = (data is not None) and has_null_holding(data)
     reissued, reissue_ok = False, None
     causes = []
+    trace = None
     if refresh or err or stale0 or null0:
         reissued = True
         if dry:
@@ -214,6 +217,7 @@ def collect(cfg, today_kst, need_path, reissue_fn, sleep=time.sleep, dry=False,
                 d2, e2 = load_need(need_path)
                 if d2 is not None:
                     data, err = d2, None
+                    trace = getattr(result, "trace", None)
                 elif refresh or data is None:
                     data, err = None, e2
             else:
@@ -231,7 +235,7 @@ def collect(cfg, today_kst, need_path, reissue_fn, sleep=time.sleep, dry=False,
     status = "ok"
     if unavailable or stale or data.get("ok") is False or (reissued and reissue_ok is False):
         status = "degraded"
-    return {**extra, "status": status, "error": None, "as_of": data.get("as_of_kst"), "stale": stale,
+    return {**extra, "need_raw": data, "trace": trace, "status": status, "error": None, "as_of": data.get("as_of_kst"), "stale": stale,
             "reissued": reissued, "reissue_ok": reissue_ok,
             "null_cause": bool(null0), "rows": rows, "totals": totals, "notes": notes,
             "unavailable": unavailable}

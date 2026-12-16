@@ -1,5 +1,8 @@
 # briefing/run.py — 진입점: python3 -m briefing.run [need|all|need-watch] [--force] [--dry]
 # 브리핑 v1.0.9 (2026-12-14): need-watch 시간별 재체크 — 부족이면 매시간, 완충 1회 후 그날 종료, 15:10 마지막.
+# 브리핑 vNEXT (2026-12-16): 계산한 실행마다 need_runs/ 스냅샷 1개 (need.json 원본·계산 결과·보낸 글자). 저장·정리 실패는 발송과 무관.
+#   재발행은 BRIEFING_TRACE=1 로 실행해 stdout 의 "_trace"(한투 보유·필요 구성)를 받고, need.json 에 쓰기 전에 뗀다.
+#   구성 금액은 비공개 스냅샷에만 남는다 (need.json 은 업데이터가 공개 저장소에 올림 — Muse 결정 2026-12-16).
 # 한 번 실행이 briefing_latest.json 을 만든다 (설계 6절). 보내는 건 필요 달러(need·streak 알림)뿐이다.
 # 포트폴리오 전환 브리핑은 2026-11-26에 삭제됐다 (풀이님 결정: 메시지 중단 + 코드 삭제).
 # 텔레그램 방: 필요 달러 = paths.telegram_need_cfg (새 봇·새 전용 방). 9번 설정(paths.telegram_cfg)은
@@ -46,12 +49,18 @@ WATCH_LAST = (15, 10)     # need-watch 마지막 체크 15:10 KST (풀이님 결
 FANDING_PREFIX = "[FANDING_NEED]"      # office_briefing._fanding_state 가 stderr 에 남기는 원인 줄 머리말
 
 
-class ReissueResult(tuple):
-    """(ok, 실패 이유) 2-튜플 그대로 (풀기·비교 호환) + 진단용 fanding_causes (원인 줄 목록)."""
+TRACE_ENV = "BRIEFING_TRACE"     # office_briefing.TRACE_ENV 와 같은 이름 (재발행에만 켠다)
+TRACE_KEY = "_trace"             # office_briefing.TRACE_KEY — need.json 에 쓰기 전에 반드시 뗀다
 
-    def __new__(cls, ok, msg, fanding_causes=None):
+
+class ReissueResult(tuple):
+    """(ok, 실패 이유) 2-튜플 그대로 (풀기·비교 호환) + 진단용 fanding_causes (원인 줄 목록)
+    + trace (재발행 stdout 에서 뗀 추적 기록, 스냅샷 전용 · need.json 에는 없음)."""
+
+    def __new__(cls, ok, msg, fanding_causes=None, trace=None):
         self = super().__new__(cls, (ok, msg))
         self.fanding_causes = list(fanding_causes or [])
+        self.trace = trace if isinstance(trace, dict) else None
         return self
 
 
@@ -76,24 +85,30 @@ def reissue_cmd(cfg, need_path):
     stderr 의 [FANDING_NEED] 줄은 .fanding_causes 에 담는다 (진단용, need.json 에는 안 넣음)."""
     rc = cfg.get("reissue", {})
     try:
-        r = subprocess.run(rc["cmd"], capture_output=True, timeout=rc.get("timeout_sec", 120))
+        r = subprocess.run(rc["cmd"], capture_output=True, timeout=rc.get("timeout_sec", 120),
+                           env=dict(os.environ, **{TRACE_ENV: "1"}))
     except subprocess.TimeoutExpired as e:
         return ReissueResult(False, "시간초과", fanding_cause_lines(e.stderr))
     except Exception as e:
         return ReissueResult(False, type(e).__name__)
     causes = fanding_cause_lines(r.stderr)
-    ok, msg = _apply_reissue_output(r, need_path)
-    return ReissueResult(ok, msg, causes)
+    sink = {}
+    ok, msg = _apply_reissue_output(r, need_path, sink)
+    return ReissueResult(ok, msg, causes, trace=sink.get("trace") if ok else None)
 
 
-def _apply_reissue_output(r, need_path):
-    """재발행 프로세스 결과를 검증해 need.json 에 쓴다. 반환: (ok, 실패 이유)."""
+def _apply_reissue_output(r, need_path, sink=None):
+    """재발행 프로세스 결과를 검증해 need.json 에 쓴다. 반환: (ok, 실패 이유).
+    stdout 의 "_trace"(추적 기록)는 쓰기 전에 떼어 sink["trace"] 에만 담는다 — need.json 에는 절대 쓰지 않는다."""
     if r.returncode != 0:
         return False, "종료코드 %s (실행 권한·경로 확인 필요)" % r.returncode
     try:
         data = json.loads(r.stdout.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         return False, "--print 출력이 올바른 JSON 아님"
+    trace = data.pop(TRACE_KEY, None) if isinstance(data, dict) else None
+    if sink is not None and isinstance(trace, dict):
+        sink["trace"] = trace
     bad = need_table.validate_need(data)
     if bad:
         return False, "--print 출력 %s" % bad
@@ -213,11 +228,12 @@ def main(argv=None, deps=None):
             if res.get("fanding_causes"):      # 원인이 있을 때만 (진단용, 메시지에는 안 보임)
                 res_json["fanding_causes"] = res["fanding_causes"]
             out["need"] = res_json
+            text = None
             if watch and render.need_all_clear(res):
                 # 전부 확인됐고 전부 충분 → '오늘 계좌 완충' 1회. need-clear 마커로 그날 이후 실행을 막는다.
                 # 확인 불가 줄·stale·재발행 실패는 need_all_clear 가 False 라 여기 오지 않는다 (기존 규칙).
-                delivery = deliver("need-clear", render.need_message(res, today, run_id, late,
-                                                                    time_label=kst.strftime("%H:%M")))
+                text = render.need_message(res, today, run_id, late, time_label=kst.strftime("%H:%M"))
+                delivery = deliver("need-clear", text)
             else:
                 time_label = kst.strftime("%H:%M") if watch else render.NEED_TIME_LABEL
                 if res["status"] == "failed":
@@ -230,6 +246,8 @@ def main(argv=None, deps=None):
                 if not watch and not dry:
                     _update_streak(st, today, res, deliver, run_id)
             out["telegram"]["need"] = delivery
+            if not dry:
+                _save_run_snapshot(st, now, gen, run_id, args.stage, res, res_json, text, delivery)
         except Exception as e:
             out["need"] = {"status": "failed", "error": "예외: %s" % type(e).__name__,
                            "run_id": run_id, "generated_at": gen}
@@ -246,6 +264,23 @@ def main(argv=None, deps=None):
             print("latest 저장 실패: %r" % e, file=sys.stderr)
             exit_code = 1
     return exit_code
+
+
+def _save_run_snapshot(st, now, gen, run_id, stage, res, res_json, text, delivery):
+    """실행별 스냅샷 저장 + 오래된 스냅샷 정리. 어떤 실패도 밖으로 내보내지 않는다 (메시지는 이미 나갔고, 종료코드도 그대로).
+    내용: 계산에 쓴 need.json 원본, 추적 기록 trace(한투 holding_parts·need_parts — 이 실행의 재발행이 성공했을 때만),
+    계산 결과, 보낸 글자, 전송 상태. 스냅샷은 비공개(~/briefing_state, git 제외)다."""
+    try:
+        snap = {"schema_version": 1, "run_id": run_id, "generated_at": gen, "stage": stage,
+                "delivery": delivery, "message": text, "result": res_json, "need_json": res.get("need_raw"),
+                "trace": res.get("trace")}
+        st.save_snapshot(snap, gen, run_id)
+    except Exception as e:
+        print("스냅샷 저장 실패(발송과 무관): %s" % type(e).__name__, file=sys.stderr)
+    try:
+        st.prune_snapshots(now.strftime("%Y-%m-%d"))
+    except Exception as e:
+        print("스냅샷 정리 실패(발송과 무관): %s" % type(e).__name__, file=sys.stderr)
 
 
 def _update_streak(st, today, res, deliver, run_id):

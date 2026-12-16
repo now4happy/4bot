@@ -1,4 +1,6 @@
 # briefing/render.py — JSON → 텔레그램 글자 (HTML).
+# 브리핑 vNEXT (2026-12-16): USD 부족액을 정수 올림 대신 센트까지 표시 (센트 올림 — 실제 부족액과 같고, 적게 보이지 않음).
+#   합계는 줄마다 표시한 센트 금액의 합이라 줄과 합계 산수가 맞는다. 줄 모양(레이더 형식)은 그대로.
 # 브리핑 v1.0.9 (2026-12-14): need-watch 시간별 재체크와 함께 배포.
 # 필요 달러(부족 금액) 메시지: 토스 스나이퍼 레이더 형식 (판53, 풀이님 결정 2026-11-26).
 #   pre 표를 버리고 일반 글자 + 굵은 글씨 (풀이님 결정 2026-11-25, 시안 02_render_sian_readable.md) → 2026-11-26 레이더 형식으로 바꿈.
@@ -81,11 +83,22 @@ def _cents(v):
     return round(v or 0.0, 2)
 
 
+def usd_cents_up(v):
+    """USD 금액 → 센트 정수 (센트 올림, 부동소수 꼬리 4321.120000000002 는 지움). 부족을 적게 보이지 않게 올린다."""
+    return int(math.ceil(round((v or 0.0) * 100, 6)))
+
+
 def fmt_need_amount(v, cur):
-    """필요 달러 메시지 전용 금액: USD 는 정수 (올림 — 부족을 적게 보이지 않게, 1달러 미만 부족도 1), KRW 등은 fmt_num 그대로."""
+    """필요 달러 메시지 전용 금액: USD 는 센트까지 (센트 올림 — 실제 부족액, 적게 보이지 않음), KRW 등은 fmt_num 그대로.
+    (vNEXT 전에는 USD 를 정수 달러로 올려 보여서 환전액과 산수가 안 맞아 보였다.)"""
     if cur == "USD":
-        return "{:,d}".format(int(math.ceil(_cents(v))))
+        return "{:,.2f}".format(usd_cents_up(v) / 100.0)
     return fmt_num(v, cur)
+
+
+def _shown_amount(v, cur):
+    """합계에 더할 값 = 줄에 보인 금액 (USD 는 센트 올림 값). 줄 합과 합계가 센트까지 맞게 한다."""
+    return usd_cents_up(v) / 100.0 if cur == "USD" else v
 
 
 def _fmt_total(v, cur):
@@ -139,7 +152,7 @@ def need_message(res, date_kst, run_id, late=False, *, time_label=NEED_TIME_LABE
             n_unknown += 1
         elif _cents(r.get("shortage")) > 0:
             short_lines.append("· %s %s 부족" % (label, _fmt_total(r["shortage"], cur)))
-            totals[cur] = totals.get(cur, 0.0) + r["shortage"]
+            totals[cur] = totals.get(cur, 0.0) + _shown_amount(r["shortage"], cur)
             n_short += 1
         else:
             continue
