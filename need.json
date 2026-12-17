@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "as_of_kst": "2026-12-17 09:10:01",
+  "as_of_kst": "2026-12-17 16:30:01",
   "accounts": [
     {
       "name": "토스",
@@ -27,47 +27,47 @@
         {
           "label": "P",
           "currency": "USD",
-          "holding": 4454.4400000000005,
+          "holding": 4463.43,
           "need": 1025.7,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 2687.44
+          "krw_usd": 3436.43
         },
         {
           "label": "VR6",
           "currency": "USD",
-          "holding": 5679.139999999999,
+          "holding": 5689.38,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 4675.19
+          "krw_usd": 4685.43
         },
         {
           "label": "테슬라",
           "currency": "USD",
-          "holding": 5679.139999999999,
+          "holding": 5689.38,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "off",
-          "krw_usd": 4675.19
+          "krw_usd": 4685.43
         },
         {
           "label": "3번",
           "currency": "USD",
-          "holding": 76933.5,
+          "holding": 77100.26,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 76133.82
+          "krw_usd": 76300.58
         },
         {
           "label": "SGOV 12/17",
           "currency": "USD",
-          "holding": 76933.5,
+          "holding": 77100.26,
           "need": 722.6885,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 76133.82
+          "krw_usd": 76300.58
         }
       ]
     },
@@ -76,14 +76,14 @@
       "lines": [
         {
           "currency": "USD",
-          "holding": 213.92,
+          "holding": 1529.93,
           "need": 1515.24,
-          "sufficient": false,
+          "sufficient": true,
           "auto_fx": "unavailable"
         },
         {
           "currency": "KRW",
-          "holding": 373581.0,
+          "holding": 1377682.0,
           "need": null,
           "sufficient": null,
           "auto_fx": "unavailable"
