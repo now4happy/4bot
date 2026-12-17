@@ -1,5 +1,6 @@
 # =====================================================================
-# FILE: meritz_dca_bot/sgov.py   (MERITZ_DCA v1.1.0)
+# FILE: meritz_dca_bot/sgov.py   (MERITZ_DCA vNEXT)
+# vNEXT (2026-12-17): 건너뜀 알림·미리보기 관문 (a)/(b) 줄에 ✅ 통과 / ⛔ 걸림 표시, proceed3 다음 회차 안내 한 줄 (표시만. 판단·수량·주문·환전·장부 그대로)
 # (수정: 2026-12-04, dca-bugs): buy_plan 수량이 정확한 배수(트렌치금액에서 1주)인 경우 부동소수점 오차 수정
 # v1.4.7 (2026-12-05): 판 76 — SGOV 매수·이월 로그를 6번 방 대신 bridge 알림 파일로 (비서봇이 5번 방으로 보냄, 문구 그대로). 실전(live)만 bridge로, 모의는 6번 보고 그대로.
 # v1.3.8 (2026-12-01): 판 66 — 관문 (a) 환율 자료: FRED 기본 + 야후 자동 폴백. FRED 요청의 meritz-dca User-Agent 제거(requests 기본값), 한 번에 한 출처의 전체 시계열만 사용(이어붙이지 않음),
@@ -491,11 +492,14 @@ def _kst_day():
 
 
 def _gate_txt(gi, g, x, months=36):
-    a = f"(a) 적용환율 {gi['rate']:.2f} {'<' if g['a_ok'] else '≥'} {int(months)}개월 평균 {gi['avg']:.2f}" if gi.get("rate") and gi.get("avg") \
-        else (f"(a) 두 환율 자료의 판정이 다름 ({g['a_why']}) → 안전하게 건너뜀" if g["a_why"] == "source_disagree"
-              else f"(a) 자료 없음 ({g['a_why']}) → 안전하게 건너뜀")
-    b = f"(b) 7일 전 대비 {gi['jump']:+.2f}% ({'기준 미만' if g['b_ok'] else f'{x:g}% 이상'}, {gi.get('jump_basis')})" if gi.get("jump") is not None \
-        else "(b) 7일 전 환율 없음 → 건너뜀"
+    # 표시만: 어느 관문이 통과/걸림인지 줄 맨 앞에 붙임 (판단 식은 eval_gates 그대로)
+    a_mark = "✅ 통과" if g["a_ok"] else "⛔ 걸림"
+    b_mark = "✅ 통과" if g["b_ok"] else "⛔ 걸림"
+    a = f"(a) {a_mark} — 적용환율 {gi['rate']:.2f} {'<' if g['a_ok'] else '≥'} {int(months)}개월 평균 {gi['avg']:.2f}" if gi.get("rate") and gi.get("avg") \
+        else (f"(a) {a_mark} — 두 환율 자료의 판정이 다름 ({g['a_why']}) → 안전하게 건너뜀" if g["a_why"] == "source_disagree"
+              else f"(a) {a_mark} — 자료 없음 ({g['a_why']}) → 안전하게 건너뜀")
+    b = f"(b) {b_mark} — 7일 전 대비 {gi['jump']:+.2f}% (기준 {x:g}% {'미만' if g['b_ok'] else '이상'}, {gi.get('jump_basis')})" if gi.get("jump") is not None \
+        else f"(b) {b_mark} — 7일 전 환율 없음 → 건너뜀"
     return a, b
 
 
@@ -562,6 +566,8 @@ async def sgov_step(client, order_fn, today_str: str, live: bool) -> dict:
                    f"• 이 회차는 맨 뒤로 붙였습니다 (전체 {sg['tranches_total']}회). 다음 회차에 몰아 사지 않습니다.\n"
                    f"• 다음 예정일: {sg['next_due_date']} (미국 동부) · 연속 건너뜀 {sg['skip_streak']}회")
             if sg.get("review_hold"): msg += "\n3회 연속 → 재점검 대기로 멈춤 (SGOV 메뉴에서 '재점검 완료')"
+            elif sg.get("skip_cap_mode") == "proceed3" and int(_f(sg.get("skip_streak_b"))) >= 2:
+                msg += "\n• 다음 회차는 (a)만 통과하면 (b)에 걸려도 삽니다 (3회째 규칙)."
             _alert("skip", today_str, msg)
             return out
         # ---- 관문 통과 → (ii) 이 회차 달러를 먼저 예약

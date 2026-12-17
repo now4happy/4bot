@@ -204,3 +204,27 @@ class DeploymentTests(unittest.TestCase):
             files = ["meritz_dca_bot/" + f for f in ("sgov_service.py", "test_sgov_service.py", "systemd/meritz_sgov.service")]
             self.assertEqual(updater.classify(files), ({unit: files[:1]}, []))
         self.assertIn((updater.NAMES[unit], unit), briefing.UNITS)
+
+
+class GateTextTests(unittest.TestCase):
+    def test_a_pass_b_fail(self):
+        gi = {"rate": 1353.75, "avg": 1404.74, "jump": 2.50, "jump_basis": "meritz"}
+        g = app.SG.eval_gates(gi, 1.5)
+        a, b = app.SG._gate_txt(gi, g, 1.5, 36)
+        self.assertEqual(a, "(a) ✅ 통과 — 적용환율 1353.75 < 36개월 평균 1404.74")
+        self.assertEqual(b, "(b) ⛔ 걸림 — 7일 전 대비 +2.50% (기준 1.5% 이상, meritz)")
+
+    def test_both_pass(self):
+        gi = {"rate": 1342.60, "avg": 1403.07, "jump": 0.65, "jump_basis": "meritz"}
+        g = app.SG.eval_gates(gi, 1.5)
+        a, b = app.SG._gate_txt(gi, g, 1.5, 36)
+        self.assertIn("(a) ✅ 통과", a)
+        self.assertIn("(b) ✅ 통과", b)
+        self.assertIn("기준 1.5% 미만", b)
+
+    def test_missing_data_is_fail(self):
+        gi = {"rate": None, "avg": None, "jump": None, "jump_basis": None, "avg_why": "history_stale"}
+        g = app.SG.eval_gates(gi, 1.5)
+        a, b = app.SG._gate_txt(gi, g, 1.5, 36)
+        self.assertIn("(a) ⛔ 걸림", a)
+        self.assertIn("(b) ⛔ 걸림", b)
