@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "as_of_kst": "2026-12-18 09:10:00",
+  "as_of_kst": "2026-12-18 16:30:00",
   "accounts": [
     {
       "name": "토스",
@@ -27,47 +27,47 @@
         {
           "label": "P",
           "currency": "USD",
-          "holding": 5562.3,
+          "holding": 5545.3,
           "need": 1030.56,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 3461.46
+          "krw_usd": 3444.46
         },
         {
           "label": "VR6",
           "currency": "USD",
-          "holding": 5723.57,
+          "holding": 5700.389999999999,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 4719.55
+          "krw_usd": 4696.37
         },
         {
           "label": "테슬라",
           "currency": "USD",
-          "holding": 5723.57,
+          "holding": 5700.389999999999,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 4719.55
+          "krw_usd": 4696.37
         },
         {
           "label": "3번",
           "currency": "USD",
-          "holding": 76951.22,
+          "holding": 76573.75,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 76856.11
+          "krw_usd": 76478.64
         },
         {
           "label": "SGOV 12/18",
           "currency": "USD",
-          "holding": 76951.22,
+          "holding": 76573.75,
           "need": 702.534,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 76856.11
+          "krw_usd": 76478.64
         }
       ]
     },
@@ -76,14 +76,14 @@
       "lines": [
         {
           "currency": "USD",
-          "holding": 597.66,
+          "holding": 1601.92,
           "need": 1515.24,
-          "sufficient": false,
+          "sufficient": true,
           "auto_fx": "unavailable"
         },
         {
           "currency": "KRW",
-          "holding": 1377682.0,
+          "holding": 37752.0,
           "need": null,
           "sufficient": null,
           "auto_fx": "unavailable"
