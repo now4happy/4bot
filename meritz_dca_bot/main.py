@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # =====================================================================
-# FILE: meritz_dca_bot/main.py   (MERITZ_DCA v1.4.9)
+# FILE: meritz_dca_bot/main.py   (MERITZ_DCA vNEXT)
+# vNEXT (2026-12-19): 자동환전 실패·불확실 시 bridge 알림(→ 5번 방) 즉시 발송. 환전 판단·재시도 규칙 변경 없음
 # v1.4.9 (2026-12-14): SGOV 전용 실행 경로와 두 진입점 공용 잠금
 # (수정: 2026-12-04, dca-bugs): 휴장일 미진행 알람 오동작 수정 · 분배금 입력 숫자로 기록하던 것 거부
 # v1.4.7 (2026-12-05): 판 76 — SGOV 매수·체결 알림을 6번 방에서 bridge(→ 5번 방)로 이동 + 알림 파일 주기 정리(오래된 알림 재발송 방지). 매매·주문·장부·환전 판단 변경 없음
@@ -1268,6 +1269,34 @@ def _fx_mark(day, result, detail="", *, now):
     return record["attempts"]
 
 
+FX_FAIL_REASONS = {
+    "no_price": "환전 금액을 계산할 시세를 못 받았습니다",
+    "krw_short": "원화 잔고가 부족합니다",
+    "rate_changed": "환율이 조회 사이에 크게 바뀌어 멈췄습니다",
+    "rate_error": "적용환율을 제대로 못 받았습니다",
+    "uncertain": "환전 결과가 불확실합니다 (이중 환전을 막으려고 오늘은 다시 시도하지 않습니다)",
+    "rejected_limit": "증권사가 환전을 계속 거절해 오늘 시도를 멈췄습니다",
+    "error": "자동환전 중 오류가 났습니다",
+}
+
+
+def _fx_fail_alert(day, reason, need=None, amount=None, extra=""):
+    """자동환전 실패 → bridge 알림(→ 5번 방). 같은 날 같은 문구는 bridge 가 한 번만 보냄.
+    알림 실패가 환전 판단을 막지 않음 (예외를 밖으로 내지 않음)."""
+    try:
+        retry = reason in ("rate_error", "error")
+        lines = [f"⚠️ [SGOV 자동환전 실패 — {'다시 시도합니다' if retry else '오늘 환전 안 됨'}]",
+                 f"• 이유: {FX_FAIL_REASONS.get(reason, reason)}"]
+        if need is not None:
+            lines.append(f"• 필요 ${float(need):,.2f}" + (f" · 환전 시도 ${float(amount):,.2f}" if amount is not None else ""))
+        if extra:
+            lines.append(f"• {extra}")
+        lines.append("• 오늘 밤 SGOV 매수는 달러가 모자라면 미뤄집니다. 메리츠 앱에서 환전됐는지 확인해 주세요.")
+        BR.write_alert(BR.bridge_dir(SETTINGS), "fx_failed", day, "\n".join(lines))
+    except Exception as e:
+        RL.err("fx_fail_alert", e, event_type="external_call", reason=reason)
+
+
 async def maybe_auto_fx(client, now=None):
     """Daytime-only FX decision. Dry-run NEVER calls fx_exchange."""
     supplied_now = now
@@ -1295,6 +1324,7 @@ async def maybe_auto_fx(client, now=None):
                 return "us_holiday"
             _fx_mark(day,"no_price",str(e),now=now)
             RL.ev("decision","auto_fx","skipped","no_price",actor="scheduler",level="WARN",symbol=str(e))
+            _fx_fail_alert(day, "no_price")
             return "no_price"
         usd = Decimal(str(await asyncio.to_thread(client.api.usd_estimated)))
         amount = fx_auto_amount(Decimal(str(need))-usd)
@@ -1307,17 +1337,22 @@ async def maybe_auto_fx(client, now=None):
             return "no_gap"
         r1 = await asyncio.to_thread(client.api.fx_applied_rate)
         rate1 = Decimal(str(r1["rate"]))
-        if not rate1.is_finite() or rate1 <= 0: return "rate_error"
+        if not rate1.is_finite() or rate1 <= 0:
+            _fx_fail_alert(day, "rate_error", need)
+            return "rate_error"
         try: krw = Decimal(str(await asyncio.to_thread(client.api.krw_cash)))
         except Exception: krw = None
         krw_need = amount * rate1
         if krw is not None and krw < krw_need:
             _fx_mark(day,"stop","krw_short",now=now)
+            _fx_fail_alert(day, "krw_short", need, amount,
+                           f"필요 원화 {float(krw_need):,.0f}원 · 보유 원화 {float(krw):,.0f}원")
             return "krw_short"
         r2 = await asyncio.to_thread(client.api.fx_applied_rate)
         rate2 = Decimal(str(r2["rate"]))
         if not rate2.is_finite() or rate2 <= 0 or abs(rate2-rate1)/rate1 >= Decimal("0.01"):
             _fx_mark(day,"stop","rate_changed",now=now)
+            _fx_fail_alert(day, "rate_changed", need, amount)
             return "rate_changed"
         RL.ev("decision","auto_fx","ok","dry_run" if RUN.get("dry") else "live",actor="scheduler",need_usd=need,amount_usd=float(amount),rate=float(rate2),krw_required=float(amount*rate2))
         if RUN.get("dry"):
@@ -1335,9 +1370,13 @@ async def maybe_auto_fx(client, now=None):
                           "result": "rejected_retryable" if attempts < FX_MAX_ATTEMPTS else "rejected_limit",
                           "at": at.isoformat()}
                 _fx_record_path(day).write_text(json.dumps(record), encoding="utf-8")
+                if attempts >= FX_MAX_ATTEMPTS:
+                    _fx_fail_alert(day, "rejected_limit", need, amount)
                 return "rejected" if attempts < FX_MAX_ATTEMPTS else "rejected_limit"
+            _fx_fail_alert(day, "uncertain", need, amount)
             return "uncertain"
         except Exception:
+            _fx_fail_alert(day, "uncertain", need, amount)
             return "uncertain"
         _fx_record_path(day).write_text(json.dumps({"date_kst":day,"result":"ok"}),encoding="utf-8")
         return "ok"
@@ -1345,6 +1384,7 @@ async def maybe_auto_fx(client, now=None):
         return _fx_block_reason(day, now) or "already_done"
     except Exception as e:
         RL.err("auto_fx",e,event_type="decision")
+        _fx_fail_alert(day, "error", extra=f"오류 종류: {type(e).__name__}")
         return "error"
 
 # ---------------------------------------------------------------- v1.4.4 판 75: 역자동환전 (달러 → 원화, 하루 1번)

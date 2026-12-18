@@ -228,3 +228,51 @@ class GateTextTests(unittest.TestCase):
         a, b = app.SG._gate_txt(gi, g, 1.5, 36)
         self.assertIn("(a) ⛔ 걸림", a)
         self.assertIn("(b) ⛔ 걸림", b)
+
+
+class FxFailAlertTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = Mock()
+        self.cfg = {"is_master_active": True, "stocks": {}}
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for p in (patch.dict(app.RUN, dry=False, gate=[], sgov_only=True, key_ok=True),
+                  patch.dict(app.SETTINGS, {"enabled": True, "auto_fx": {"on": True},
+                                            "state_dir": self.tmp.name}, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.stub(app.DcaConfigManager, "load").return_value = self.cfg
+        self.stub(app, "kr_fx_day").return_value = True
+        self.stub(app, "live_gate").return_value = None
+        self.stub(app, "dca_fx_plan").return_value = 772.79
+        self.alert = self.stub(app.BR, "write_alert")
+        self.client.api.usd_estimated.return_value = 95.11
+        self.client.api.fx_applied_rate.return_value = {"rate": 1338.6, "exrt_stnd_time": "090000"}
+        self.client.api.krw_cash.return_value = 5000000
+        self.now = app.datetime(2026, 12, 18, 9, 0, tzinfo=app.FX_KST)
+
+    def stub(self, obj, name):
+        p = patch.object(obj, name)
+        self.addCleanup(p.stop)
+        return p.start()
+
+    async def test_uncertain_alerts(self):
+        self.client.api.fx_exchange.side_effect = RuntimeError("boom")
+        self.assertEqual(await app.maybe_auto_fx(self.client, now=self.now), "uncertain")
+        self.alert.assert_called_once()
+        kind, day, text = self.alert.call_args.args[1:]
+        self.assertEqual((kind, day), ("fx_failed", "2026-12-18"))
+        self.assertIn("자동환전 실패", text)
+        self.assertIn("불확실", text)
+        self.assertIn("$772.79", text)
+
+    async def test_krw_short_alerts(self):
+        self.client.api.krw_cash.return_value = 1000
+        self.assertEqual(await app.maybe_auto_fx(self.client, now=self.now), "krw_short")
+        self.alert.assert_called_once()
+        self.assertIn("원화 잔고가 부족", self.alert.call_args.args[3])
+        self.client.api.fx_exchange.assert_not_called()
+
+    async def test_success_no_alert(self):
+        self.assertEqual(await app.maybe_auto_fx(self.client, now=self.now), "ok")
+        self.alert.assert_not_called()
