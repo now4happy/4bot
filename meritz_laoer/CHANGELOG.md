@@ -1,5 +1,10 @@
 # 메리츠 SOXL 하이브리드모드 변경 기록
 
+## v1.6.7 · 2026-12-18 (KST)
+- main.py v2.30.1 장부 #38. 매도 전 series/peak 및 sub/day 저장 중 OS 오류는 기록하고 메모리로 판단을 계속한다.
+- 매도 시도 기록 실패 시 해당 주문 차단을 유지한다. 상태·주문 기록·암살자 모의 지표 오류를 구분해 하루 한 번씩 알린다.
+- 매매 조건과 BOT_VERSION은 유지한다.
+
 ## v1.6.6 · 2026-12-09 15:48 (KST)
 - 파일: assassin_plugin.py
 - 내용: 판79: 암살자 모의 결산 발송 막음 (orig_sniper/assassin_plugin.py, CHANGELOG v1.6.6)
