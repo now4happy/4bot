@@ -211,6 +211,9 @@ def tg(method, **params):
  
 def say(text, rows=None, keyboard=None):
     p = {"chat_id": CFG.get("chat_id"), "text": text[:3900], "parse_mode": "HTML", "disable_web_page_preview": True}
+    if rows:  # deployment_control 등에서 보내는 이전 승인 버튼도 제외
+        rows = [[b for b in row if not b.get("callback_data", "").startswith("up:")] for row in rows]
+        rows = [row for row in rows if row]
     if rows:
         p["reply_markup"] = {"inline_keyboard": rows}
     elif keyboard:   # 채팅창 아래에 계속 떠 있는 버튼
@@ -324,23 +327,32 @@ def scan(st, force=False):
     st["fetch_err"] = ""
     main_ahead_notice(st)
     rc, refs = git("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/remotes/origin")
-    live = {}   # 지금 GitHub에 실제로 있고 아직 반영 안 된 브랜치 → 최신 SHA
+    if rc:
+        return say("⚠️ 원격 브랜치 확인 실패로 적용을 보류합니다.")
+    live = {}
     for line in refs.splitlines():
         ref, sha = line.split()
-        br = ref.split("/", 1)[1] if "/" in ref else ref
-        if br in ("main", "HEAD") or ref == "origin":
+        br = ref.removeprefix("origin/")
+        if br in ("main", "HEAD", "origin") or skip_branch(br):
             continue
-        if skip_branch(br):
-            continue   # 데이터 보관 브랜치(captures/·live-board)는 업데이트 대기가 아님
-        if git("merge-base", "--is-ancestor", sha, "HEAD")[0] == 0:
-            continue   # 이미 반영된 브랜치
-        live[br] = sha
-        seen = st.setdefault("seen", {})
-        if seen.get(br) == sha and not force:
-            continue
-        seen[br] = sha
-        offer(st, br, sha)
+        rc, _ = git("merge-base", "--is-ancestor", sha, "HEAD")
+        if rc not in (0, 1):
+            return say("⚠️ 반영 여부 확인 실패로 적용을 보류합니다.")
+        if rc == 1:
+            live[br] = sha
     prune(st, live)
+    sha = live.get("staging")
+    if not sha:
+        st.pop("auto_sha", None)
+        return False
+    if force or st.get("auto_sha") != sha:
+        offer(st, "staging", sha)
+        key = sha[:12]
+        result = apply(st, key)
+        if result != "retry":
+            st["auto_sha"] = sha
+            st["offers"].pop(key, None)
+    return True
 
 
 def main_ahead_notice(st):
@@ -360,7 +372,7 @@ def main_ahead_notice(st):
         "▫️ 수정: " + esc(" / ".join(subj.splitlines()) or "-") + "\n"
         "▫️ 파일: " + esc(", ".join(fs[:6]) + (" 외" if len(fs) > 6 else "")) + "\n"
         "▫️ 이대로면 충돌 정리·STATUS 기록이 멈춥니다.\n"
-        "→ GitHub 에서 <b>main 기준 새 브랜치</b>를 만들면 업데이트 알림이 뜹니다. 그 알림을 ✅ 승인하면 서버와 main 이 다시 같아집니다.")
+        "→ 최신 main 변경을 staging에 포함해 주세요.")
 
 
 def prune(st, live):
@@ -485,54 +497,12 @@ def _bot_version(sha, files):
     return ""
 
 
-def show_pending_or_none(st, before):
-    """v2.4.0 수동 '업데이트' 확인 결과: 새 알림이 없을 때(before = 확인 전 대기 건수), 처리 안 한 업데이트가 남아 있으면 '없음' 대신 다시 보여줌 (브랜치·커밋·판 번호), 정말 없을 때만 '없음'"""
-    if len(st.get("offers", {})) != before:
-        return
-    pend = list(st.get("offers", {}).values())
-    if pend:
-        say(f"📌 아직 처리하지 않은 업데이트가 {len(pend)}건 있어요. 아래에서 ✅/❌ 를 눌러 주세요.")
-        for o in pend:
-            offer(st, o.get("branch", ""), o.get("sha", ""))
-    else:
-        say("✅ 새로 올라온 수정이 없습니다.")
-
-
 def offer(st, br, sha):
-    _, files = git("diff", "--name-only", f"HEAD...{sha}")
-    files = [f for f in files.splitlines() if f.strip()]
-    units, bad = classify(files)
-    _, log = git("log", "--format=%an · %s", f"HEAD..{sha}", "-n", "5")
-    key = sha[:12]
-    st.setdefault("offers", {})[key] = {"branch": br, "sha": sha, "at": time.time()}
-    head = pan_head(log, _bot_version(sha, files))
-    bots = ", ".join(NAMES.get(u, u) for u, fs in units.items() if fs) or "봇 코드 없음(문서만)"
-    warn = ("\n⛔ <b>허용되지 않은 파일</b>: " + esc(", ".join(bad[:5])) + " → 이 업데이트는 적용할 수 없습니다") if bad else ""
-    try:
-        reverts = revert_check(sha, files)
-    except Exception as e:
-        print("되돌림 감지 실패:", type(e).__name__, e, flush=True); reverts = []
-    if reverts:
-        warn += ("\n\n🚨 <b>덮어쓰기 의심</b> (예전 파일을 기준으로 고친 것 같아요)\n" + "\n".join(reverts[:6])
-                 + ("\n…외 " + str(len(reverts) - 6) + "건" if len(reverts) > 6 else "")
-                 + "\n→ 최신 main 파일을 받아 다시 고쳐 올리는 걸 추천해요. 알고 올린 거면 그대로 승인해도 돼요.")
-        st["offers"][key]["reverts"] = len(reverts)
-    rows = [[{"text": "🔍 바뀐 내용 보기", "callback_data": f"df:{key}"}, {"text": "❌ 무시", "callback_data": f"ig:{key}"}]]
-    if UC:
-        rows.append([{"text": "🧹 이전 변경·충돌 정리", "callback_data": "cp:" + key}])
-    if not bad:
-        rows.insert(0, [{"text": "⚠️ 알고 있음 · 그래도 업데이트" if reverts else "✅ 업데이트", "callback_data": f"up:{key}"}])
-    gated = {u for u in DC.UNITS.values() if units.get(u) and gate_installed(u)}   # 차단 부품이 설치된 봇만 일시중지 버튼
-    if not bad and gated:
-        rows.append([{'text':'⏸ 이번 업데이트 대상 전체 중지 대기','callback_data':'pa:'+key},
-                     {'text':'▶️ 이번 대상 거래 재개','callback_data':'ra:'+key}])
-    for number, unit in DC.UNITS.items():
-        if unit in gated:
-            rows.append([{ "text": "⏸ " + NAMES[unit] + " 비울 때 일시중지", "callback_data": "ps:" + key + ":" + number}])
-    say(f"{head}\n📦 <b>[업데이트 비서] 새 수정이 올라왔어요</b>\n▫️ 대상: {esc(bots)}\n▫️ 브랜치: <code>{esc(br)}</code> · 커밋 <code>{esc(sha[:12])}</code>\n"
-        f"▫️ 파일: {esc(', '.join(files[:8]))}{' 외' if len(files) > 8 else ''}\n▫️ 내용:\n{esc(log[:600])}{warn}\n\n"
-        "✅를 누르면 매매 중인지 확인 → 적용 → 재시작 확인(실패 시 자동 복구) → 버전 기록 → GitHub main 업로드까지 진행합니다.", rows)
- 
+    key = sha[:12] if br == "staging" else "b" + sha[:12]
+    offers = st.setdefault("offers", {})
+    if offers.get(key, {}).get("sha") != sha or offers[key]["branch"] != br:
+        offers[key] = {"branch": br, "sha": sha, "at": time.time()}
+
  
 # ---------------------------------------------------------------- STATUS.md (자동 현재 상태)
 STATUS_FILE = "STATUS.md"
@@ -608,7 +578,7 @@ def build_status(reason):
     L += ["", "## 최근 적용 10건", ""]
     for w, name, v, f, t in sorted(recent, reverse=True)[:10]:
         L.append(f"- {w} · {name} {v} · {_cell(f)[:60]} · {_cell(t)[:60]}")
-    L += ["", "## 대기 중인 업로드 (아직 승인 안 됨)", ""]
+    L += ["", "## 대기 중인 업로드 (미반영)", ""]
     _, refs = git("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/remotes/origin")
     pend = []
     for line in refs.splitlines():
@@ -623,7 +593,7 @@ def build_status(reason):
     L += ["", "## AI·사람 작업 순서 (요약)", "",
           "1. 이 파일과 START.md 를 먼저 읽는다. 위 표가 서버의 실제 상태다 (다른 문서의 '현재 상태'보다 우선).",
           "2. 고칠 파일은 **main 의 최신본**을 받아서 고친다 (기억·예전 대화의 파일로 고치지 않는다).",
-          "3. 고친 파일은 staging 에 올리고 6. Update 에서 승인한다. 예전 파일로 덮어쓰면 승인 알림에 🚨 경고가 뜬다.",
+          "3. 고친 파일은 staging 에 올리고 자동 적용 결과를 확인한다.",
           "4. 작업 기록은 docs/log/날짜_AI이름_작업.md 새 파일로 남긴다 (공용 문서를 여럿이 고치지 않는다).", ""]
     return "\n".join(L)
 
@@ -983,7 +953,7 @@ def push_main_then_staging(tags, br, local, held, git_fn=None):
         return rc, out, False
     if br != "staging" and not local and not held:
         g("push", "-q", "origin", "--delete", br)
-    rc_s, _ = g("push", "-q", "-f", "origin", "HEAD:staging")   # 다음 수정은 항상 최신 main 기준 staging 에서
+    rc_s, _ = g("push", "-q", "origin", "HEAD:staging")  # 검사 후 추가된 커밋 보호
     return rc, out, rc_s == 0
 
 
@@ -992,11 +962,22 @@ def apply(st, key):
     if not o:
         return say("⚠️ 이 업데이트 정보를 찾지 못했습니다. GitHub에 다시 올리면 새로 알려 드려요.")
     br, sha = o["branch"], o["sha"]
-    git("fetch", "-q", "origin")
+    if br != "staging":
+        return
+    def defer(message):
+        if not o.get("waiting"):
+            say(message)
+        o["waiting"] = True
+        st.pop("auto_sha", None)
+        return "retry"
+    if git("fetch", "-q", "--prune", "origin")[0]:
+        return defer("⚠️ staging 확인 실패로 다음 검사까지 보류합니다.")
     rc, now_sha = git("rev-parse", f"origin/{br}")
     if rc or now_sha != sha:
-        return say("⚠️ 그사이 브랜치가 바뀌었거나 사라졌습니다. 새 알림의 버튼을 눌러 주세요.")
-    _, files = git("diff", "--name-only", f"HEAD...{sha}")
+        return defer("⚠️ staging 변경으로 다음 검사까지 보류합니다.")
+    rc, files = git("diff", "--name-only", f"HEAD...{sha}")
+    if rc:
+        return defer("⚠️ 변경 파일 확인 실패로 적용을 보류합니다.")
     files = [f for f in files.splitlines() if f.strip()]
     units, bad = classify(files)
     if bad:
@@ -1004,7 +985,12 @@ def apply(st, key):
     units = {u: fs for u, fs in units.items() if fs}   # 문서(.md)만 바뀐 봇은 재시작·버전 기록 안 함
     if "meritz_dca.service" in units:
         return say("⛔ 구 메리츠 적립 대상입니다. SGOV 전환 후 다시 확인하세요.")
-    _, added = git("diff", f"HEAD...{sha}")
+    reverts = revert_check(sha, files)
+    if reverts:
+        return say("⛔ 덮어쓰기 의심으로 자동 적용을 보류합니다.\n" + "\n".join(reverts[:6]))
+    rc, added = git("diff", f"HEAD...{sha}")
+    if rc:
+        return defer("⚠️ 변경 내용 확인 실패로 적용을 보류합니다.")
     if SECRET_RE.search("\n".join(l for l in added.splitlines() if l.startswith("+"))):
         return say("⛔ 바뀐 내용에 비밀키로 보이는 값이 있어 적용하지 않았습니다. GitHub에서 그 내용을 지우고 키는 새로 발급해 주세요.")
     pause_verified = set()
@@ -1027,29 +1013,27 @@ def apply(st, key):
                 return say('⛔ 일시중지 상태 값이 잘못돼 적용하지 않았습니다.')
             if state.get('phase') in ('waiting','paused'):
                 if not DC.ready(sys.modules[__name__],unit):
-                    return say("⏳ " + NAMES[unit] + " 보유/미체결 또는 실행 차단 확인 대기 중입니다. 적용하지 않았습니다.", DC.resume_rows(unit))
+                    return defer("⏳ " + NAMES[unit] + " 보유/미체결 또는 실행 차단 확인 대기 중입니다. 적용하지 않았습니다.")
                 pause_verified.add(unit)
     busy = [f"{NAMES.get(u, u)}: {r}" for u in units if (r := busy_reason(u, u in pause_verified))]
     if {os.path.basename(f) for f in units.get(OFFICE_UNIT, [])} & set(OFFICE_EXTRA[FANDING_UNIT]) and (r := busy_reason(FANDING_UNIT)):
         busy.append("5번 팬딩: " + r)
     if busy:
-        return say("⏸ <b>지금은 적용하지 않았습니다</b>\n▫️ " + "\n▫️ ".join(esc(b) for b in busy) + "\n▫️ 나중에 같은 알림의 ✅를 다시 눌러 주세요.",
-                   [[{"text": "✅ 다시 시도", "callback_data": f"up:{key}"}]] +
-                   [[{"text": "⏸ " + NAMES[u] + " 비울 때 일시중지", "callback_data": "ps:" + key + ":" + n}] for n,u in DC.UNITS.items() if u in units and gate_installed(u)])
+        return defer("⏸ 다음 검사 때 다시 시도합니다.\n" + "\n".join(esc(b) for b in busy))
     if _dirty_code_files(include_staged=True):
-        return say("⛔ 서버에 저장 안 된 변경이 있어 멈췄습니다.")
+        return defer("⛔ 서버에 저장 안 된 변경이 있어 멈췄습니다.")
     rc_m, main_sha = git("rev-parse", "origin/main")
     if rc_m == 0 and git("merge-base", "--is-ancestor", main_sha, "HEAD")[0] and git("merge-base", "--is-ancestor", main_sha, sha)[0]:
         return say("⛔ GitHub main 에 서버를 거치지 않은 수정이 있고, 이 브랜치는 그 수정을 포함하지 않아 적용하지 않았습니다.\n"
                    "▫️ 그대로 적용하면 main 업로드가 실패하고 서버·main 이 더 어긋납니다.\n"
-                   "→ main 기준 새 브랜치로 먼저 승인하거나, 이 브랜치를 최신 main 기준으로 다시 올려 주세요.")
-    _, old_head = git("rev-parse", "HEAD")
-    say(f"⏳ 업데이트 적용 중… ({esc(', '.join(NAMES.get(u, u) for u in units) or '문서')})")
+                   "→ 최신 main 변경을 staging에 포함해 주세요.")
+    rc, old_head = git("rev-parse", "HEAD")
+    if rc or rc_m:
+        return defer("⚠️ HEAD 또는 main 확인 실패로 적용을 보류합니다.")
     rc, out = git("merge", "--no-edit", "-m", f"update: {br}", sha)
     if rc:
         git("merge", "--abort")
-        return say("⛔ 서버 코드와 업데이트 브랜치가 충돌해 적용하지 않았습니다. 이미 처리한 이전 변경만 선택해 정리한 뒤 새 알림으로 승인하세요.",
-                   [[{"text": "🧹 이전 변경·충돌 정리", "callback_data": "cp:" + key}]] if UC else None)
+        return say("⛔ 병합 충돌로 적용하지 않았습니다. staging 충돌을 정리해 주세요.")
     bad_py = [f for fs in units.values() for f in fs if f.endswith(".py") and os.path.exists(os.path.join(REPO, f)) and sh(sys.executable, "-m", "py_compile", os.path.join(REPO, f))[0]]
     if bad_py:
         git("reset", "-q", "--hard", old_head)
@@ -1128,7 +1112,7 @@ def apply(st, key):
     for unit in units:
         root = targets().get(unit)
         if unit in DC.UNITS.values() and DC.state_path(root).exists() and DC.read(DC.state_path(root)).get('phase') == 'paused':
-            say("⏸ " + NAMES[unit] + " 업데이트용 차단은 유지 중입니다. 준비되면 재개하세요.", DC.resume_rows(unit))
+            say("⏸ " + NAMES[unit] + " 업데이트용 차단은 유지 중입니다. 거래 상태 메뉴에서 재개하세요.")
     if self_update:
         st["self_pending"] = {"since": time.time()}
         save(STATE, st)
@@ -1142,22 +1126,21 @@ def show_diff(st, key):
     _, stat = git("diff", "--stat", f"HEAD...{o['sha']}")
     _, d = git("diff", "-U1", f"HEAD...{o['sha']}", "--", "*.py")
     lines = [l for l in d.splitlines() if l.startswith(("+", "-", "@@")) and not l.startswith(("+++", "---"))]
-    say(f"🔍 <b>바뀐 내용</b> (<code>{esc(o['branch'])}</code>)\n<pre>{esc(stat[-800:])}</pre>\n<pre>{esc(chr(10).join(lines)[:2600])}</pre>",
-        [[{"text": "✅ 업데이트", "callback_data": f"up:{key}"}, {"text": "❌ 무시", "callback_data": f"ig:{key}"}]])
+    say(f"🔍 <b>바뀐 내용</b> (<code>{esc(o['branch'])}</code>)\n<pre>{esc(stat[-800:])}</pre>\n<pre>{esc(chr(10).join(lines)[:2600])}</pre>")
  
  
 # ---------------------------------------------------------------- 하단 버튼 메뉴 (/start 로 뜸)
-# 버튼은 기존 글자 명령과 똑같이 처리된다. 승인·코드 보기·무시·일시중지·재개는 업데이트 알림 안의 버튼으로 이미 처리한다.
+
 MENU_ALIAS = {"🔄 업데이트 확인": "업데이트 확인", "⏸ 거래 상태": "거래 상태", "🔎 원작 확인": "원작 확인", "❓ 도움말": "/help", "🧹 충돌 정리": "충돌 정리",
               "☰ 메뉴": "메뉴", "⬅ 처음 화면": "처음 화면"}
 HELP_TEXT = ("🛠 <b>업데이트 비서 사용법</b>\n"
              "▫️ 아래 버튼은 <b>🔄 업데이트 확인</b> · <b>☰ 메뉴</b> 2개 — 나머지 버튼은 ☰ 메뉴 안에 있습니다 (⬅ 처음 화면으로 돌아감)\n"
-             "▫️ <b>🔄 업데이트 확인</b> : GitHub에 올라온 수정 확인 → 새 알림의 버튼(✅ 적용 · 🔍 코드 보기 · 🗑 무시)\n"
-             "▫️ <b>🧹 충돌 정리</b> : 이전 변경 파일 선택 → 확인 → 원래 브랜치를 백업 후 정리 → 별도 업데이트 승인\n"
+             "▫️ 🔄 업데이트 확인 : staging 변경을 안전 검사 후 자동 적용합니다.\n"
+             "▫️ <b>🧹 충돌 정리</b> : 이전 변경 파일 선택 → 확인 → 원래 브랜치를 백업 후 정리 → staging 자동 검사\n"
              "▫️ <b>⏸ 거래 상태</b> : 업데이트용 일시중지·대기 중인 봇 보기 → ▶ 재개 버튼\n"
              "▫️ <b>🔎 원작 확인</b> : 2번 스나이퍼 원작자 새 버전 지금 확인 (평소엔 매일 09:02 자동 · 알림 전용)\n"
              "▫️ <b>상태 기록</b> (글자로) : 저장소 STATUS.md 를 지금 갱신 (평소엔 적용 때·매일 06:10 자동)\n"
-             "▫️ 일시중지·재개·승인은 업데이트 알림 아래 버튼으로 진행합니다.")
+             "▫️ 적용 결과는 이 채팅으로 알려 드립니다.")
 
 
 def menu_keyboard():
@@ -1227,7 +1210,7 @@ def handle(st, upd):
             if key in DC.UNITS:
                 DC.resume(sys.modules[__name__], DC.UNITS[key])
         elif act == "up":
-            apply(st, key)
+            return
         elif act == "df":
             show_diff(st, key)
         elif act == "ig":
@@ -1281,9 +1264,8 @@ def handle(st, upd):
             if not found:
                 say("✅ 업데이트용 일시중지/대기 중인 봇이 없습니다.")
         elif txt in ("업데이트", "업데이트 확인", "/update"):
-            say("🔄 GitHub를 확인합니다…"); before = len(st.get("offers", {}))
-            scan(st, force=True)
-            show_pending_or_none(st, before)
+            if scan(st, force=True) is False:
+                say("✅ staging에 새 수정이 없습니다.")
  
  
 def _run_as_owner(*a, timeout=120):
