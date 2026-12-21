@@ -2512,7 +2512,21 @@ def handle_image(tg, data, sha, meta):
             second = dict(first, close=-1)
     reads = [first, second]
     agree = core(reads[0]) == core(reads[1])
-    parsed = reads[0]
+    if not agree:
+        # 풀이님 지시(2026-12-21): 두 판독이 다르면 다른 AI로 한 번 더 검증해 다수결로 진행
+        try:
+            third = gemini_read(data, PROMPTS[0], avoid=LAST_PROVIDER["name"])
+            third_ai = LAST_PROVIDER["name"]
+            if core(third) == core(first):
+                agree = True
+            elif core(third) == core(second):
+                first, agree = second, True
+            reads.append(third)
+            replay("p_third_read", "agree" if agree else "mismatch", "majority" if agree else "no_majority",
+                   event_type="decision", first_ai=first_ai, third_ai=third_ai)
+        except Exception as e:
+            print("세 번째 판독 실패:", e, flush=True)
+    parsed = first
     IMAGES.mkdir(parents=True, exist_ok=True)
     img_name = f"{parsed['close_date'] or 'unknown'}_{sha[:8]}.jpg"
     (IMAGES / img_name).write_bytes(data)

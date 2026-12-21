@@ -889,10 +889,23 @@ def build_plan(tg, cycle, now=None):
                    event_type="decision", cycle=cycle, first_date="-".join(first_md),
                    second_date="-".join(second_md), expected="-".join(exp_md), first_ai=ai1, second_ai=ai2)
     agree = bool(second) and core(first) == core(second)
+    ai3 = ""
+    if not agree:
+        # 풀이님 지시(2026-12-21): 두 판독이 다르면 막고 끝내지 말고 다른 AI로 한 번 더 검증해 다수결로 진행
+        try:
+            third, ai3 = read_plan(data, avoid=ai2 or ai1)
+            if core(third) == core(first):
+                agree = True
+            elif second and core(third) == core(second):
+                first, agree = second, True
+            replay("vr6_third_read", "agree" if agree else "mismatch", "majority" if agree else "no_majority",
+                   event_type="decision", cycle=cycle, first_ai=ai1, second_ai=ai2, third_ai=ai3)
+        except Exception as e:
+            print("VR6 세 번째 판독 실패:", e, flush=True)
     with locked() as st:
         start, end = table_dates(first, _d(cycle))
         o_start = first_order_day(start, end, now, st) if start else None
-        plan = {"cycle": cycle, "img": n, "parsed": first, "reads_agree": agree, "date_corrected": date_corrected, "ai": [ai1, ai2],
+        plan = {"cycle": cycle, "img": n, "parsed": first, "reads_agree": agree, "date_corrected": date_corrected, "ai": [ai1, ai2, ai3] if ai3 else [ai1, ai2],
                 "mult": int(st["multiplier"]), "start": start.isoformat() if start else "",
                 "end": end.isoformat() if end else "", "order_start": o_start.isoformat() if o_start else "",
                 "status": "pending", "orders": [], "ver": int((old or {}).get("ver", 0)) + 1, "alarm_sent": False,
