@@ -78,6 +78,7 @@ class KisOrderEngine(MarketDataProvider):
     
     def get_account_balance(self):
         """ 🚨 [Case 03 준수] API 잔고 응답 중복 합산 절대 방어 락온 """
+        daily_cash_seen = False
         cash = 0.0
         holdings = {}
         api_success = False 
@@ -99,6 +100,7 @@ class KisOrderEngine(MarketDataProvider):
             dncl_amt = self._safe_float(o2.get('frcr_dncl_amt_2', 0))     
             sll_amt = self._safe_float(o2.get('frcr_sll_amt_smtl', 0))      
             buy_amt = self._safe_float(o2.get('frcr_buy_amt_smtl', 0))      
+            daily_cash_seen = o2.get("frcr_dncl_amt_2") not in (None, "")
             raw_bp = dncl_amt + sll_amt - buy_amt
             cash = max(0.0, math.floor((raw_bp * 0.9945) * 100) / 100.0)
 
@@ -127,6 +129,7 @@ class KisOrderEngine(MarketDataProvider):
                         if isinstance(o2, list): o2 = o2[0] if len(o2) > 0 else {}
            
                         if not isinstance(o2, dict): o2 = {}
+                        daily_cash_seen |= o2.get("ovrs_ord_psbl_amt") not in (None, "")
                         new_cash = self._safe_float(o2.get('ovrs_ord_psbl_amt', 0))
                         if new_cash > cash: cash = new_cash
                    
@@ -162,7 +165,13 @@ class KisOrderEngine(MarketDataProvider):
         
         # audit-fix 1-1: 보유 조회가 하나라도 실패했으면 holdings=None (호출부가 실패로 처리). 빈 {} 는 '실제로 보유 없음'일 때만.
         if holdings_failed: return cash, None
-        if api_success: return cash, holdings
+        if api_success:
+            try:
+                _daily_balance(cash if daily_cash_seen else None, holdings, "/var/lib/laoer-view/trading_pause.json",
+                               "data/manual_ledger.json", getattr(self, "_daily_fills", {}))
+            except Exception:
+                pass
+            return cash, holdings
         else: return cash, None
 
     def get_unfilled_orders_detail(self, ticker):
@@ -464,6 +473,7 @@ class KisOrderEngine(MarketDataProvider):
     def get_execution_history(self, ticker, start_date, end_date, strict=False):
         # audit-fix 1-2: strict=True 이면 조회 실패 시 [] 대신 None 반환 (빈 결과와 실패 구분). 기본(False)은 기존 동작 그대로.
         excg_cd = self._get_exchange_code(ticker, target_api="ORDER")
+        daily_rows = []
         odno_map = {}
         
         # 🚨 MODIFIED: [페이징 팩트 수술] KIS 원장 100건 초과 시 다음 페이지 토큰 변수를 루프 외부로 전진 배치
@@ -485,6 +495,10 @@ class KisOrderEngine(MarketDataProvider):
                 output = resp_json.get('output') or []
   
                 if isinstance(output, dict): output = [output] 
+                if isinstance(output, list):
+                    daily_rows.extend(output)
+                else:
+                    daily_rows.append(None)
                 if not isinstance(output, list): output = []
          
                 for item in output:
@@ -514,6 +528,27 @@ class KisOrderEngine(MarketDataProvider):
                 if strict: return None
                 break
         # 🚨 MODIFIED: [치명적 논리 결함 수술] 딕셔너리 언패킹 오버라이드 맹점 교정 (원본 데이터 우선 배치)
+        try:
+            day = datetime.datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y%m%d")
+            if (start_date <= day == end_date and res and resp_json.get("rt_cd") == "0"
+                    and res.headers.get("tr_cont") not in ("M", "F")):
+                totals = dict(filled_buy=0, filled_sell=0)
+                # 여러 날에 같은 주문번호가 있어도 당일 행만 합산한다.
+                for item in daily_rows:
+                    qty = float(item["ft_ccld_qty"])
+                    if not qty:
+                        continue
+                    stamp = item.get("ord_dt") or item.get("ord_strt_dt") or start_date
+                    if not (start_date == day or item.get("ord_dt") or item.get("ord_strt_dt")):
+                        raise ValueError
+                    if stamp == day:
+                        key = {"02": "filled_buy", "01": "filled_sell"}[item["sll_buy_dvsn_cd"]]
+                        totals[key] += qty
+                cache = {k: v for k, v in getattr(self, "_daily_fills", {}).items() if k[1] == day}
+                cache[ticker, day] = (time.time(), totals)
+                self._daily_fills = cache
+        except Exception:
+            pass
         return [{**d["item"], "ft_ccld_qty": str(d["total_qty"]), "ft_ccld_unpr3": str(d["total_amt"]/d["total_qty"] if d["total_qty"]>0 else 0)} for d in odno_map.values()]
 
     def get_genesis_ledger(self, ticker, limit_date_str=None):
@@ -554,3 +589,59 @@ class KisOrderEngine(MarketDataProvider):
         ledger_records.reverse()
         return ledger_records, int(self._safe_float(t_info.get('qty', 0))), self._safe_float(t_info.get('avg', 0.0))
 
+
+
+def _daily_balance(cash, holdings, pause_path, ledger_path, fills=None):
+    import json
+    import os
+    import tempfile
+    import time
+    from pathlib import Path
+
+    path = Path(pause_path)
+    stat = path.stat()
+    state = json.loads(path.read_text())
+    if type(state.get("paused")) is not bool or path.is_symlink():
+        return
+    now = datetime.datetime.now(ZoneInfo("Asia/Seoul"))
+    day = now.date().isoformat()
+    rows = {}
+    for entry in json.loads(Path(ledger_path).read_text()):
+        sign = {"BUY": 1, "SELL": -1}[entry["side"]]
+        row = rows.setdefault(entry["ticker"], dict(opening=0, filled_buy=0, filled_sell=0))
+        if entry["date"] < day:
+            row["opening"] += sign * entry["qty"]
+        elif entry["date"] == day:
+            row["filled_buy" if sign == 1 else "filled_sell"] += entry["qty"]
+        else:
+            return
+    missing = 0
+    date_key = day.replace("-", "")
+    symbols = set(rows) | set(holdings) | {sym for sym, d in (fills or {}) if d == date_key}
+    for sym in sorted(symbols):
+        row = rows.setdefault(sym, dict(opening=0, filled_buy=0, filled_sell=0))
+        ts, actual = (fills or {}).get((sym, date_key), (0, {}))
+        if not 0 <= time.time() - ts <= 300 or any(
+                row[k] != actual.get(k) for k in ("filled_buy", "filled_sell")):
+            missing += 1
+        row["balance"] = holdings[sym]["qty"] if sym in holdings else 0
+        if row["opening"] + row["filled_buy"] - row["filled_sell"] != row["balance"]:
+            missing += 1
+    ok = rows and not missing and not state["paused"] and cash is not None
+    state["daily_check"] = dict(account="hantu", session=day, checked=now.isoformat(),
+        expires=(now + datetime.timedelta(minutes=5)).isoformat(), positions=rows,
+        paused=state["paused"], available=cash, unconfirmed=missing, decision="pass" if ok else "issue")
+    # 정지 파일이 없거나 읽은 뒤 바뀌었으면 교체하지 않는다.
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(state, f, ensure_ascii=False, allow_nan=False)
+            f.flush()
+            if (os.geteuid(), os.getegid()) != (stat.st_uid, stat.st_gid):
+                os.fchown(f.fileno(), stat.st_uid, stat.st_gid)
+            os.fchmod(f.fileno(), stat.st_mode & 0o777)
+            latest = path.stat()
+            if (stat.st_ino, stat.st_ctime_ns) == (latest.st_ino, latest.st_ctime_ns):
+                os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)

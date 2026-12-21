@@ -220,6 +220,18 @@ def load(p, default):
 
 
 def save(p, data, mode=0o600):
+    if p == STATE and isinstance(data, dict):
+        data = data.copy()
+        data.pop("daily_check", None)
+        try:
+            from fanding_daily import attach
+            return _write_state(p, attach(data, vr6=False), mode)
+        except Exception:
+            pass
+    return _write_state(p, data, mode)
+
+
+def _write_state(p, data, mode):
     """원자적 저장. 이미 있는 파일이면 소유자·그룹·권한을 그대로 유지 (웹서버가 계속 읽을 수 있게)"""
     p = Path(p)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -228,15 +240,22 @@ def save(p, data, mode=0o600):
     except FileNotFoundError:
         st = p.parent.stat(); uid, gid = st.st_uid, st.st_gid
     fd, tmp = tempfile.mkstemp(dir=p.parent)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-        f.flush(); os.fsync(f.fileno())
     try:
-        os.chown(tmp, uid, gid)
-    except PermissionError:
-        pass
-    os.chmod(tmp, mode)
-    os.replace(tmp, p)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+            f.flush(); os.fsync(f.fileno())
+        try:
+            os.chown(tmp, uid, gid)
+        except PermissionError:
+            pass
+        os.chmod(tmp, mode)
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def cfg():

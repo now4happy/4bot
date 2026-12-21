@@ -345,7 +345,12 @@ class MeritzApi:
         usd = [r for r in rows if isinstance(r, dict) and str(r.get("crcd", "")).strip().upper() == "USD"]
         if len(usd) != 1 or usd[0].get("estm_frcr_amt") in (None, ""):
             raise MeritzError("USD 예수금 행 없음 또는 중복")
-        return _num(usd[0]["estm_frcr_amt"])
+        cash = _num(usd[0]["estm_frcr_amt"])
+        try:
+            self._daily_cash = (time.time(), cash)
+        except Exception:
+            pass
+        return cash
 
     def _fx_applied_raw(self, mnec_clcd, rate_key, err_msg, need_tm=False):
         """적용환율 원문 문자열 조회 공통 → (원문 문자열, 기준시각 exrt_stnd_time). 읽기 전용. 못 읽으면 MeritzError"""

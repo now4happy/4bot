@@ -548,6 +548,11 @@ class MeritzDcaClient:
         """증권사 잔고 (수량·매도가능·거래소번호). 평단은 봇 장부가 기준이라 avg_price 는 일부러 0"""
         sym = str(symbol).strip().upper()
         row = await self._t(self.api.holding_row, sym)
+        if sym == "SGOV":
+            try:
+                self._sgov_balance = (time.time(), row["qty"])
+            except Exception:
+                pass
         if row.get("exch_id"):                       # 잔고 행의 거래소 번호가 가장 정확함 → 캐시
             self._mk[sym] = ((self._mk.get(sym) or (None, None))[0], row["exch_id"])
         return {"qty": row["qty"], "sellable": row["sellable"], "exch_id": row["exch_id"],
@@ -565,6 +570,10 @@ class MeritzDcaClient:
                 continue
             out.setdefault(sym, {"symbol": sym, "name": str(r.get("isnm") or sym).strip(), "qty": 0.0})
             out[sym]["qty"] = round(out[sym]["qty"] + _num(r.get("rmnd_dqty")), 6)
+        try:
+            self._sgov_balance = (time.time(), out.get("SGOV", {}).get("qty", 0))
+        except Exception:
+            pass
         return list(out.values())
 
     async def get_buying_power(self, currency="USD"):

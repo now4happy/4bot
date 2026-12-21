@@ -108,7 +108,12 @@ def write_result(base, rid, rtype, status, text, data=None):
 
 
 def write_snapshot(base, snap: dict):
-    write_json_atomic(snapshot_path(base), snap)
+    try:
+        write_json_atomic(snapshot_path(base), snap)
+    except Exception:
+        if "daily_check" not in snap:
+            raise
+        write_json_atomic(snapshot_path(base), {k: v for k, v in snap.items() if k != "daily_check"})
 
 
 def cleanup_results(base, now=None):

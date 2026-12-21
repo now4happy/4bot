@@ -3361,6 +3361,34 @@ def apply_seed_choice(s, token, choice, note=None):
     return "F 재편을 적용했어요"
 
 
+def _daily_soxl(cfg, mark, items, hold, lost, api):
+    import datetime as dt
+    import time
+    from global_throttle import GlobalThrottle
+
+    now = dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
+    day = now.date().isoformat()
+    ts, cash = getattr(api, "_daily_cash", (0, None))
+    if not 0 <= time.time() - ts <= 300:
+        cash = None
+    row = dict(opening=mark["qty"], filled_buy=0, filled_sell=0, balance=hold)
+    for item in items:
+        row[{"BUY": "filled_buy", "SELL": "filled_sell"}[item["side"]]] += item["q"]
+    path = cfg.FILES["POSITION"]
+    with GlobalThrottle.get_file_lock(path):
+        pos = cfg.get_position()
+        if not pos:
+            return
+        paused = bool(cfg.get_halt())
+        ok = (mark["date"] == day and not paused and not lost and cash is not None
+              and row["opening"] + row["filled_buy"] - row["filled_sell"] == hold == pos["qty"])
+        report = dict(account="meritz_soxl", session=day, checked=now.isoformat(),
+                      expires=(now + dt.timedelta(minutes=15)).isoformat(), trade_date=mark["date"],
+                      positions={"SOXL": row}, available=cash, unconfirmed=lost,
+                      paused=paused, decision="pass" if ok else "issue")
+        cfg._save_json(path, dict(pos, daily_check=report))
+
+
 def run_sync(s, api, note, mark_path):
     cfg = ConfigManager(s)
     m = cfg._load_json(mark_path, {})
@@ -3404,6 +3432,10 @@ def run_sync(s, api, note, mark_path):
     cfg._save_json(mark_path, m)
     # v2.18.0 판 45: 평소 체결 반영 메시지는 안 보냄 — 마감 일일결산이 같은 날 매매를 요약해서 보내. 비정상 때만 짧게 알림.
     alert = []
+    try:
+        _daily_soxl(cfg, m, items, hold, lost, api)
+    except Exception:
+        pass
     if lost:
         alert.append(f"주문 응답을 못 받은 주문 {lost}건은 체결 내역에서 못 찾았어요 (체결 안 된 것으로 봄 — 잔고 확인이 맞는지 검사)")
     if done:

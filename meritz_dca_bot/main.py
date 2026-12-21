@@ -384,6 +384,49 @@ def _hm(s, default):
     s = str(s or default)
     return s if re.fullmatch(r"\d{2}:\d{2}", s) else default
 
+def _sgov_day(client, opening):
+    day = datetime.now(KST_TZ).date().isoformat()
+    data = getattr(client, "_sgov_daily", {})
+    if data.get("day") != day:
+        data = dict(day=day, opening=opening, filled_buy=0, filled_sell=0)
+        client._sgov_daily = data
+    return data
+
+
+def _daily_sgov(client, cfg, snap):
+    import time
+    from datetime import timedelta
+
+    def shares(value):
+        return int(value) if value is not None and int(value) == value else None
+
+    now = datetime.now(KST_TZ)
+    sg = cfg.get("sgov") or {}
+    ledger = shares((sg.get("ledger") or {}).get("qty"))
+    data = _sgov_day(client, ledger)
+    ts, qty = getattr(client, "_sgov_balance", (0, None))
+    balance = shares(qty) if 0 <= time.time() - ts <= 300 else None
+    row = {k: shares(data[k]) for k in ("opening", "filled_buy", "filled_sell")}
+    row["balance"] = balance
+    pending = sum(p.get("kind") == "sgov" for p in cfg.get("pending_orders") or [])
+    mode = snap["mode"]
+    paused = not (sg.get("enabled") and mode["enabled"] and mode["master_on"]) or bool(sg.get("review_hold"))
+    last = sg.get("last_decision") or {}
+    decision = "issue"
+    if (not paused and not mode["dry_run"] and not snap["sgov_problems"] and not pending
+            and last.get("date") == data["day"] and snap["usd"] is not None
+            and None not in row.values()
+            and row["opening"] + row["filled_buy"] - row["filled_sell"] == balance == ledger):
+        if last.get("action") in ("skip_a", "skip_b") and not (row["filled_buy"] or row["filled_sell"]):
+            decision = "skip"
+        elif last.get("action") == "buy" and row["filled_buy"]:
+            decision = "pass"
+    return dict(account="sgov", session=data["day"], checked=now.isoformat(),
+                expires=(now + timedelta(minutes=5)).isoformat(),
+                positions={"SGOV": row}, available=snap["usd"], unconfirmed=pending,
+                paused=paused, decision=decision)
+
+
 async def sync_fills(client):
     """체결 대기 주문을 체결 내역으로 확인 → 장부(수량·원금) 반영. 늘어난 체결분만 더함(같은 체결 두 번 안 셈).
     sync_time_et 가 지나도(또는 다음 날이 돼도) 안 끝난 주문은 있는 만큼만 반영하고 목록에서 뺌 + 알림."""
@@ -399,6 +442,7 @@ async def sync_fills(client):
         except Exception as e:
             RL.err("fill_sync", e, event_type="external_call"); return 0
     lines, sgov_lines, keep, changed, steps_done = [], [], [], False, []
+    daily_fills = []
     for p in pend:
         # 판 76: 실전 SGOV 체결은 6번 방이 아니라 bridge 알림(→ 5번 방). 모의·DRY-는 6번 그대로.
         to_bridge = (p.get("kind") == "sgov" and not RUN.get("dry", True)
@@ -411,6 +455,11 @@ async def sync_fills(client):
         dq, damt = round(float(fq) - float(p.get("applied_q", 0)), 6), float(famt) - float(p.get("applied_amt", 0))
         s = cfg.get("sgov") if p.get("kind") == "sgov" else cfg.get("stocks", {}).get(p["sym"])   # SGOV 체결은 SGOV 장부에만
         if dq > 1e-9 and s is not None:
+            if to_bridge:
+                try:
+                    daily_fills.append((ledger_of(s)[0], p["side"], dq))
+                except Exception:
+                    pass
             ledger_apply_fill(s, p["side"], dq, damt)
             if p["side"] == "BUY" and ledger_of(s)[0] > 0 and p.get("kind") != "sgov": s["has_held"] = True
             p["applied_q"], p["applied_amt"] = round(float(fq), 6), round(float(famt), 4); changed = True
@@ -454,6 +503,13 @@ async def sync_fills(client):
             if fs["s_day"] >= int(st["target"]):
                 fs["s_mode"] = "decision"; completed.append((p["sym"], f"{'분할매수' if p['side'] == 'BUY' else '분할매도'}({int(st['target'])}일) 완료"))
         await DcaConfigManager.save(fresh)
+        try:
+            for opening, side, delta in daily_fills:
+                client._sgov_balance = (0, None)
+                data = _sgov_day(client, opening)
+                data[{"BUY": "filled_buy", "SELL": "filled_sell"}[side]] += delta
+        except Exception:
+            pass
         for c_sym, c_title in completed:
             try:
                 t, kb = await build_stock_detail_view(client, c_sym)
@@ -1647,6 +1703,10 @@ async def build_bridge_snapshot(client):
         # 화면 표시용 (각 쪽 분만 본 값) + 실제 실행 기준(합산 부족분)
         snap["fx_amount_stock_side"], snap["fx_amount_sgov_side"] = amt(snap["need_stock"]), amt(snap["need_sgov"])
         snap["fx_amount_total"] = amt(snap["need_total"])
+    try:
+        snap["daily_check"] = _daily_sgov(client, cfg, snap)
+    except Exception:
+        pass
     return snap
 
 
