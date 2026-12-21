@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# vNEXT (2026-12-21) 테슬라 페이퍼 동안 VR6 자동환전에서 테슬라 몫 제외 (환전도 테스트)
 # ==========================================================
 # FILE: /opt/bot-office/fanding_vr6.py   (FANDING_VR6_vNEXT)
 #  v2.2.4 (2026-12-13, 방 테슬라 v29 백테스트·메리츠 페이퍼 방): 메리츠 2번 계좌를 같이 쓰는 TSLA v29(meritz_tsla) 필요 달러를
@@ -723,9 +724,11 @@ def info_lines(plan):
     L.append("· 보유 달러(예수금): " + (f"${cash:,.2f}" if cash is not None else "조회 불가"))
     if est is not None:
         L.append(f"· 외화 추정 예수금(미결제 포함): ${est:,.2f}")
-    if cash is not None:
-        gap = round(need - cash, 2)
-        L.append(f"· ⚠️ 부족: ${gap:,.2f} → 환전 필요" if gap > 0 else f"· 부족 없음 (여유 ${-gap:,.2f})")
+    gap = usd_gap(plan, acc)
+    if gap is None:
+        L.append("· TSLA 포함 부족액 확인 불가")
+    else:
+        L.append(f"· ⚠️ TSLA 포함 부족: ${gap:,.2f} → 환전 필요" if gap > 0 else f"· 부족 없음 (여유 ${-gap:,.2f})")
     L.append("· 부족하면 아래 [환전 금액 확인] 버튼이나 /vr6환전 으로 환전할 수 있어요 (확인 후 실행).")
     base = p.get("buy_base_qty") or p.get("sell_base_qty")
     if base:
@@ -804,7 +807,7 @@ def radar_text(plan, st):
     cash = acc.get("usd_cash")
     cash_s = f"${float(cash):,.2f}" if cash is not None else "-"
     gap = usd_gap(plan, acc)
-    gap_s = f"부족 ${gap:,.2f}" if gap is not None and gap > 0 else "부족 없음"
+    gap_s = "합산 확인 불가" if gap is None else (f"합산 부족 ${gap:,.2f}" if gap > 0 else "부족 없음")
     if plan.get("status") == "pending" and plan.get("order_start"):
         _, _, cut = deadlines(plan, st)
         next_s = f"예약마감 {cut:%m/%d %H:%M} KST"
@@ -822,9 +825,10 @@ def radar_text(plan, st):
 
 
 def usd_gap(plan, acc=None):
-    """매수 필요 달러 - 보유 달러(예수금). 조회 못 하면 None"""
+    """VR6 매수 필요 달러 + TSLA 현금 - 보유 달러(예수금). 조회 못 하면 None"""
     cash = (acc if acc is not None else plan.get("account") or {}).get("usd_cash")
-    return None if cash is None else round(need_usd(plan) - cash, 2)
+    tsla = tsla_need_usd()
+    return None if cash is None or tsla is None else round(need_usd(plan) + float(tsla) - cash, 2)
 
 
 def fx_row(plan, acc=None):
@@ -1129,7 +1133,7 @@ def tick(tg, now=None):
             gap = usd_gap(pl, acc)
             if gap is not None and gap > 0:
                 tg.send(f"⚠️ [VR6 달러 부족] · {cycle} 회차\n매수 줄이 모두 체결되려면 ${need_usd(pl):,.2f} 필요 · "
-                        f"보유 달러 ${acc['usd_cash']:,.2f} → ${gap:,.2f} 부족\n"
+                        f"보유 달러 ${acc['usd_cash']:,.2f} → TSLA 포함 ${gap:,.2f} 부족\n"
                         "예약은 걸려 있지만 달러가 없으면 매수가 거절될 수 있어요.", fx_row(pl, acc))
             replay("vr6_night_fx_check", "ok" if gap is not None else "failed",
                    "short" if (gap or 0) > 0 else ("enough" if gap is not None else "account_error"),
@@ -1201,7 +1205,8 @@ def fx_pick_info(plan=None, fresh=True):
         return dict(_FX_PICK)
     st = _fill(load(STATE, {}))
     plan = plan or _fx_plan(st)
-    need = _fx_need(plan)
+    own, tsla = _fx_need(plan), tsla_need_usd()
+    need = own + tsla if own is not None and tsla is not None else None
     est = cash = None
     if KEYS_VR6.exists():
         try:
@@ -1218,7 +1223,7 @@ def fx_pick_info(plan=None, fresh=True):
             pass
     gap = max(Decimal(0), need - est).quantize(Decimal("0.01"), rounding=ROUND_UP) if (need is not None and est is not None) else None
     info = {"need": need, "est": est, "cash": cash, "gap": gap,
-            "sheet_date": f"{plan['cycle']} 회차" if need is not None else None, "t": time.time()}
+            "sheet_date": f"{plan['cycle']} 회차 + TSLA" if need is not None else None, "t": time.time()}
     _FX_PICK.clear(); _FX_PICK.update(info)
     return dict(info)
 
@@ -1327,7 +1332,10 @@ def fx_exec(tg, cb, amount_str):
     pl = _latest_plan(_fill(load(STATE, {})))
     if pl and acc.get("usd_cash") is not None:
         gap = usd_gap(pl, acc)
-        L.append(f"· {pl['cycle']} 회차 매수 필요 ${need_usd(pl):,.2f} → " + (f"예수금 기준 아직 ${gap:,.2f} 부족" if gap > 0 else "예수금 기준 충분해요"))
+        if gap is None:
+            L.append("· TSLA 포함 부족액 확인 불가")
+        else:
+            L.append(f"· {pl['cycle']} 회차 매수 필요 ${need_usd(pl):,.2f} → TSLA 포함 " + (f"예수금 기준 아직 ${gap:,.2f} 부족" if gap > 0 else "예수금 기준 충분해요"))
     tg.send("\n".join(L))
 
 
@@ -1408,7 +1416,7 @@ def _tsla_num(v):
 def tsla_need_usd():
     """TSLA 전략 현금(Decimal) — 이 계좌 달러 중 VR6 것이 아닌 몫. 못 읽으면 None (호출하는 쪽이 안전쪽으로 멈춤).
     읽기만 함. office_briefing._tsla_need 와 같은 규칙:
-      · mode 가 live 아니면 0 · 장부(<state_dir>/ledger.json) 없으면 시드 전액(예약 시드 있으면 그것)
+      · paper면 0 (테스트 환전, 실제 돈 안 움직임) · 장부(<state_dir>/ledger.json) 없으면 시드 전액(예약 시드 있으면 그것)
       · 장부 있으면 engine.cash (예약 시드 있으면 현금 += 새 시드 − 장부 시드, 음수가 되면 그대로) · 음수는 0"""
     from decimal import Decimal
     missing = object()
@@ -1417,8 +1425,11 @@ def tsla_need_usd():
         print("[VR6 TSLA] 설정 읽기 실패: %s" % (R / TSLA_CFG), flush=True)
         return None
     try:
-        if str(cfg.get("mode", "paper")).strip().lower() != "live":
+        mode = str(cfg.get("mode", "")).strip().lower()
+        if mode == "paper":
             return Decimal(0)
+        if mode != "live":
+            raise ValueError("mode 확인 불가")
         seed = _tsla_num(cfg.get("initial_seed_usd"))
         raw_pending = cfg.get("pending_seed_usd")
         pending = _tsla_num(raw_pending)
@@ -1429,7 +1440,7 @@ def tsla_need_usd():
             raise ValueError("state_dir 없음")
         ledger = R / state_dir.lstrip("/") / "ledger.json"
         try:
-            ledger.stat()                   # 권한 오류를 '없음'으로 보지 않게 직접 구분
+            ledger.stat()
         except FileNotFoundError:
             return Decimal(str(round(pending if pending is not None else seed, 2)))
         d = load(ledger, missing)
@@ -1439,7 +1450,7 @@ def tsla_need_usd():
         cash, led_seed = _tsla_num(e["cash"]), _tsla_num(e["initial_seed"])
         if cash is None or led_seed is None:
             raise ValueError("장부 값 이상")
-        if pending is not None and cash + (pending - led_seed) >= 0:
+        if mode == "live" and pending is not None and cash + (pending - led_seed) >= 0:
             cash += pending - led_seed
         return Decimal(str(round(max(0.0, cash), 2)))
     except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
@@ -1456,7 +1467,7 @@ def auto_fx_core(cycle, pl, now=None):
         out["result"] = "outside_hours"
         est0, need0 = ft._dec((pl.get("account") or {}).get("usd_est")), _fx_need(pl)
         tsla0 = tsla_need_usd()
-        if est0 is not None and need0 is not None and need0 + (tsla0 or 0) > est0:
+        if est0 is not None and need0 is not None and tsla0 is not None and need0 + tsla0 > est0:
             out["lines"] = ["우대 시간(평일 09:00~15:30) 밖이라 자동환전 안 했어요 · 필요하면 아래 버튼으로 직접 환전"]
         return out
     if not KEYS_VR6.exists():
