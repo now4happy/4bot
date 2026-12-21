@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.3.8 · 2026-12-21 11:44 (KST)
+- 파일: fanding_daily.py, fanding_trade.py, fanding_vr6.py
+- 내용: 앱 정상 판정용 daily_check 기록 추가 (vNEXT)
+- 브랜치: staging
+
 ## v2.3.7 · 2026-12-21 10:32 (KST)
 - 파일: fanding_trade.py, fanding_vr6.py
 - 내용: VR6/P 판독 불일치 시 세번째 AI 검증 다수결 (vNEXT)

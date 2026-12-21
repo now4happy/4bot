@@ -1,5 +1,10 @@
 # 5번 SGOV 변경 기록
 
+## v1.5.4 · 2026-12-21 11:44 (KST)
+- 파일: bridge.py, main.py, meritz_api.py
+- 내용: 앱 정상 판정용 daily_check 기록 추가 (vNEXT)
+- 브랜치: staging
+
 ## v1.5.3 · 2026-12-21 09:36 (KST)
 - 파일: main.py
 - 내용: SGOV 자동환전 8433 환율 재조회 거절 재시도 (vNEXT)
