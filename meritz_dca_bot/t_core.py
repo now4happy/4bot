@@ -44,7 +44,7 @@ from zoneinfo import ZoneInfo
 from dca_engine import DcaConfigManager
 
 # (수정: 2026-12-04, dca-bugs): int_buy_qty 가 금액이 1주 값의 정확한 배수일 때 1주 적게 뜨던 부동소수점 오차 수정
-BOT_VERSION = "v1.5.2"
+BOT_VERSION = "v1.5.3"
 BOT_TITLE = "5번 SGOV"
 HUB_NAME = "6번 메리츠 적립"   # 구 meritz_dca 전용 (서버 HUB_BOT_NAMES 미확인이라 그대로). SGOV 는 main.hub_name()
 KST_TZ, EST_TZ = ZoneInfo("Asia/Seoul"), ZoneInfo("America/New_York")

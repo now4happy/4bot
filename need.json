@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "as_of_kst": "2026-12-18 16:30:00",
+  "as_of_kst": "2026-12-21 09:10:00",
   "accounts": [
     {
       "name": "토스",
@@ -27,47 +27,38 @@
         {
           "label": "P",
           "currency": "USD",
-          "holding": 5545.3,
-          "need": 1030.56,
+          "holding": 5549.03,
+          "need": 1032.72,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 3444.46
+          "krw_usd": 3447.95
         },
         {
           "label": "VR6",
           "currency": "USD",
-          "holding": 5700.389999999999,
+          "holding": 5705.38,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 4696.37
+          "krw_usd": 4701.13
         },
         {
           "label": "테슬라",
           "currency": "USD",
-          "holding": 5700.389999999999,
+          "holding": 5705.38,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 4696.37
+          "krw_usd": 4701.13
         },
         {
           "label": "3번",
           "currency": "USD",
-          "holding": 76573.75,
+          "holding": 76651.04999999999,
           "need": 0.0,
           "sufficient": true,
           "auto_fx": "on",
-          "krw_usd": 76478.64
-        },
-        {
-          "label": "SGOV 12/18",
-          "currency": "USD",
-          "holding": 76573.75,
-          "need": 702.534,
-          "sufficient": true,
-          "auto_fx": "on",
-          "krw_usd": 76478.64
+          "krw_usd": 76555.93
         }
       ]
     },
@@ -76,14 +67,14 @@
       "lines": [
         {
           "currency": "USD",
-          "holding": 1601.92,
+          "holding": 240.66,
           "need": 1515.24,
-          "sufficient": true,
+          "sufficient": false,
           "auto_fx": "unavailable"
         },
         {
           "currency": "KRW",
-          "holding": 37752.0,
+          "holding": 37761.0,
           "need": null,
           "sufficient": null,
           "auto_fx": "unavailable"
@@ -103,6 +94,6 @@
       ]
     }
   ],
-  "total_need_usd": 3248.334,
+  "total_need_usd": 2547.96,
   "total_need_krw": 60000.0
 }
