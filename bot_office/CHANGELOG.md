@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.3.6 · 2026-12-21 10:13 (KST)
+- 파일: fanding_vr6.py, office_briefing.py
+- 내용: VR6 자동환전 테슬라 페이퍼 몫 제외 (vNEXT)
+- 브랜치: staging
+
 ## v2.3.5 · 2026-12-16 15:24 (KST)
 - 파일: office_briefing.py
 - 내용: briefing: 한투 부족 추적 — 구성은 비공개 스냅샷에만, 실행별 스냅샷, USD 센트 표시 (vNEXT)
