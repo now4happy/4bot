@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # =====================================================================
-# FILE: meritz_dca_bot/main.py   (MERITZ_DCA v1.5.2)
+# FILE: meritz_dca_bot/main.py   (MERITZ_DCA vNEXT)
+# vNEXT (2026-12-21): 자동환전 8433(환율 재조회 거절, 환전 미실행 확정)도 3099처럼 6분 뒤 재시도(하루 최대 3회). 불확실 알림에 오류 문구 추가
 # v1.5.2 (2026-12-19): 자동환전 실패·불확실 시 bridge 알림(→ 5번 방) 즉시 발송. 환전 판단·재시도 규칙 변경 없음
 # v1.4.9 (2026-12-14): SGOV 전용 실행 경로와 두 진입점 공용 잠금
 # (수정: 2026-12-04, dca-bugs): 휴장일 미진행 알람 오동작 수정 · 분배금 입력 숫자로 기록하던 것 거부
@@ -1175,6 +1176,9 @@ async def polling_loop(client):
 # 정방향 3099: 매도 후 5분 경과 시 매수 가능. 미처리 거절 후 6분을 기다린다.
 # 근거: 2026-12-14 09:00 KST 실제 거절 응답 "API 3099 지금은 환전을 하실 수 없습니다" (환전 미실행 확인).
 FX_COOLDOWN_CODE = "3099"
+# 8433: "환율 재조회 후 처리하세요" — 환율이 움직여 거절된 것으로 환전 미실행이 확정이라 재시도 가능.
+# 근거: 2026-12-18·12-21 09:00 KST 실제 거절 + 달러 잔고 불변 확인. 7번 판 78과 같은 처리.
+FX_RETRYABLE_CODES = {FX_COOLDOWN_CODE, "8433"}
 FX_MAX_ATTEMPTS = 3  # KST 하루 최초 시도 포함
 FX_KST = ZoneInfo("Asia/Seoul")
 
@@ -1238,7 +1242,7 @@ def _fx_block_reason(day, now):
         # 구버전은 문자열로 판정해 코드·횟수가 없으므로 재시도하지 않는다.
         attempts = record.get("attempts")
         if (record.get("date_kst") != day or record.get("result") != "rejected_retryable"
-                or record.get("code") != FX_COOLDOWN_CODE
+                or record.get("code") not in FX_RETRYABLE_CODES
                 or type(attempts) is not int or not 1 <= attempts < FX_MAX_ATTEMPTS):
             return "already_done"
         at = datetime.fromisoformat(record["at"])
@@ -1364,7 +1368,7 @@ async def maybe_auto_fx(client, now=None):
         try:
             await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), str(r2.get("exrt_stnd_time") or ""))
         except MeritzError as e:
-            if e.code == FX_COOLDOWN_CODE:
+            if e.code in FX_RETRYABLE_CODES:
                 at = now if supplied_now is not None else datetime.now(FX_KST)
                 record = {"date_kst": day, "code": e.code, "attempts": attempts,
                           "result": "rejected_retryable" if attempts < FX_MAX_ATTEMPTS else "rejected_limit",
@@ -1373,10 +1377,10 @@ async def maybe_auto_fx(client, now=None):
                 if attempts >= FX_MAX_ATTEMPTS:
                     _fx_fail_alert(day, "rejected_limit", need, amount)
                 return "rejected" if attempts < FX_MAX_ATTEMPTS else "rejected_limit"
-            _fx_fail_alert(day, "uncertain", need, amount)
+            _fx_fail_alert(day, "uncertain", need, amount, f"오류: {str(e)[:120]}")
             return "uncertain"
-        except Exception:
-            _fx_fail_alert(day, "uncertain", need, amount)
+        except Exception as e:
+            _fx_fail_alert(day, "uncertain", need, amount, f"오류 종류: {type(e).__name__}")
             return "uncertain"
         _fx_record_path(day).write_text(json.dumps({"date_kst":day,"result":"ok"}),encoding="utf-8")
         return "ok"
