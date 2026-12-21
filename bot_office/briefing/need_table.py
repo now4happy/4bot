@@ -178,12 +178,7 @@ def build_rows(data, ncfg, seed_reader=read_soxl3_seed):
             rows.append({"label": aname, "kind": "barbell_only", "currency": bref["currency"],
                          "need": None, "holding": None, "shortage": None, "status": "na",
                          "barbell_ref": bref, "notes": []})
-    # 메리츠 SOXL 3번: need.json 에 line 이 없다(Q16) → 속쓸 봇 설정(Q17)에서 만든다. 부족액 합계에는 넣지 않는다.
-    seed = seed_reader(ncfg.get("soxl3_seed"))
-    soxl = {"label": ncfg.get("soxl3_label", "메리츠 SOXL 3번"), "kind": "soxl3", "currency": "KRW",
-            "need": None, "holding": None, "shortage": None, "soxl": seed, "auto_fx": None,
-            "sufficient": None, "notes": [], "status": "ok" if seed else "unavailable"}
-    rows.insert(last_meritz + 1 if last_meritz >= 0 else len(rows), soxl)
+    # 메리츠 SOXL 3번은 need.json 에 실제 줄이 있다 (2026-12-21 추가) — 시드 참고 줄은 더 이상 만들지 않는다.
     return rows, totals
 
 

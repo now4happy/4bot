@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 사무실 vNEXT (2026-12-21): SGOV 예정일이 지나도 줄을 계속 보여주고, 오늘 자동환전이 실패로 끝났으면 원화를 보유로 세지 않음 (fx_failed 표시). 12-18·12-21 환전 실패를 브리핑이 못 잡은 문제 수정
+# 사무실 vNEXT (2026-12-21): 메리츠 3번 SOXL V29+TOP 계좌를 부족 계산에 추가 (필요 = F 완성 기준 × 하루 매수 F 수, 자동환전 실패 시 원화 제외). SGOV 예정일이 지나도 줄을 계속 보여주고, 오늘 자동환전이 실패로 끝났으면 원화를 보유로 세지 않음 (fx_failed 표시). 12-18·12-21 환전 실패를 브리핑이 못 잡은 문제 수정
 # 사무실 v2.3.5 (2026-12-16): 한투 부족 추적 — 보유 구성(예수금·미결제 매도·미결제 매수 = holding_parts)과
 #   필요 구성(종목별 1회분·reverse 여부·합계 = need_parts)을 계산 (기록 전용: 보유·필요·부족 계산은 그대로).
 #   공개 need.json 에는 넣지 않는다 (Muse 결정 2026-12-16). briefing 재발행(--print + 환경변수 BRIEFING_TRACE=1)
@@ -457,6 +457,8 @@ def _meritz_accounts():
          R / "var/lib/bot-office/fanding/meritz_token.json"),
         ("VR6", R / "etc/bot-office/meritz_vr6.json",
          R / "var/lib/bot-office/fanding/meritz_vr6_token.json"),
+        ("SOXL", R / "etc/meritz-laoer/meritz_keys.json",
+         R / "var/lib/meritz-laoer/data/meritz_token.json"),
         ("3번", R / "etc/meritz-accum/meritz_keys.json",
          R / "var/lib/meritz-dca/meritz_token.json"),
     )
@@ -1779,6 +1781,38 @@ def barbell_seed_line(toss, usd_cash):
     return _need_line("USD", usd_cash, need, "unavailable", label="바벨 씨드")
 
 
+def _soxl3_settings():
+    return load(R / "etc/meritz-laoer/settings.json", {})
+
+
+def _soxl3_need():
+    """메리츠 3번 SOXL 하루 필요 달러 = F 완성 기준 금액 × 하루 매수 F 수
+    (meritz_laoer hybrid_fx_plan 과 같은 기준. 설정 없으면 기본 15000 × 1).
+    꺼져 있거나 모의면 0, 설정을 못 읽으면 None(확인 불가)."""
+    s = _soxl3_settings()
+    if not isinstance(s, dict) or not s:
+        return None
+    if not s.get("enabled", False) or s.get("dry_run", True):
+        return 0.0
+    floor = _need_number(s.get("tower_floor_usd")) or 15000.0
+    if floor <= 0:
+        floor = 15000.0
+    layers = s.get("tower_max_buy_layers_per_day")
+    layers = int(layers) if isinstance(layers, int) and not isinstance(layers, bool) and 1 <= layers <= 3 else 1
+    return round(floor * layers, 2)
+
+
+def _soxl3_fx_failed_today(now):
+    """오늘(KST) SOXL 3번 자동환전이 실패로 끝났으면 True. 재시도 예정 거절은 False."""
+    s = _soxl3_settings()
+    state_dir = R / str(s.get("state_dir", "/var/lib/meritz-laoer")).lstrip("/")
+    rec = load(state_dir / "data" / ("fx_" + now.strftime("%Y-%m-%d") + ".json"), None)
+    if not isinstance(rec, dict):
+        return False
+    result = str(rec.get("result") or "")
+    return result.startswith("실패 또는 불확실") or (result.startswith("거절됨(확정") and "오늘 중단" in result)
+
+
 def _sgov_fx_failed_today(now):
     """오늘(KST) SGOV 자동환전이 실패로 끝났으면 True. 재시도 예정(rejected_retryable)은
     아직 성공할 수 있어 False. 기록이 없거나 못 읽으면 False (기존 계산 유지)."""
@@ -1870,7 +1904,12 @@ def need_data(now=None, trace=None):
     rate_cache = {}
     for label, by_currency, reason in meritz_fetch():
         est = _meritz_amount(by_currency, "USD", "estm_frcr_amt") if by_currency is not None else None
-        auto_fx = ("on" if load(R / "etc/meritz-accum/settings.json", {}).get("auto_fx",{}).get("on",False) else "off") if label == "3번" else _auto_fx(label)
+        if label == "3번":
+            auto_fx = "on" if load(R / "etc/meritz-accum/settings.json", {}).get("auto_fx",{}).get("on",False) else "off"
+        elif label == "SOXL":
+            auto_fx = "on" if _soxl3_settings().get("auto_fx_enabled", False) else "off"
+        else:
+            auto_fx = _auto_fx(label)
         # 원화는 자동환전이 켜진 계좌만 보유에 넣는다 (꺼짐·unknown 이면 원화는 사람이 바꿔야 하므로 넣지 않음).
         # VR6 는 테슬라 자동환전이 켜져 있어도 원화를 읽는다 (테슬라 줄에만 더함).
         want_krw = est is not None and (auto_fx == "on" or (label == "VR6" and _tsla_auto_fx() == "on"))
@@ -1892,6 +1931,14 @@ def need_data(now=None, trace=None):
             if dca_skipped:
                 line_3["skipped"] = dca_skipped
             meritz.append(line_3)
+        elif label == "SOXL":
+            if est is not None and _soxl3_fx_failed_today(now):
+                own_krw = 0.0
+                est_fx = est
+            line_soxl = _with_krw(_need_line("USD", est_fx, _soxl3_need(), auto_fx, label="SOXL 3번"), own_krw)
+            if _soxl3_fx_failed_today(now):
+                line_soxl["fx_failed"] = True
+            meritz.append(line_soxl)
         elif label == "VR6":
             vr6_need = _fanding_need(label, now)
             meritz.append(_with_krw(_need_line("USD", est_fx, vr6_need, auto_fx, label=label), own_krw))
