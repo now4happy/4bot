@@ -158,6 +158,8 @@ def need_message(res, date_kst, run_id, late=False, *, time_label=NEED_TIME_LABE
             continue
         if r.get("kind") == "meritz4" and r.get("skipped"):
             short_lines.append("└ %s 오늘 매수 없음" % _esc(", ".join(r["skipped"])))
+        if r.get("fx_failed"):
+            short_lines.append("└ 자동환전 실패 — 원화는 보유로 안 셈")
     if not n_short and not n_unknown:
         lines.append("확인된 부족 계좌 없음 (위 경고 확인)")
     else:

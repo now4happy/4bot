@@ -132,7 +132,7 @@ def _line_row(label, kind, ln):
     hold = _num(ln.get("holding"))
     row = {"label": label, "kind": kind, "currency": cur, "need": need, "holding": hold,
            "shortage": None, "status": "ok", "auto_fx": ln.get("auto_fx"),
-           "sufficient": ln.get("sufficient"), "notes": []}
+           "sufficient": ln.get("sufficient"), "notes": [], "fx_failed": bool(ln.get("fx_failed"))}
     if hold is None:
         row["status"] = "unavailable"          # 부족액·보유 둘 다 '확인 불가'
     elif need is None:

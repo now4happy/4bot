@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# 사무실 vNEXT (2026-12-21): SGOV 예정일이 지나도 줄을 계속 보여주고, 오늘 자동환전이 실패로 끝났으면 원화를 보유로 세지 않음 (fx_failed 표시). 12-18·12-21 환전 실패를 브리핑이 못 잡은 문제 수정
 # 사무실 v2.3.5 (2026-12-16): 한투 부족 추적 — 보유 구성(예수금·미결제 매도·미결제 매수 = holding_parts)과
 #   필요 구성(종목별 1회분·reverse 여부·합계 = need_parts)을 계산 (기록 전용: 보유·필요·부족 계산은 그대로).
 #   공개 need.json 에는 넣지 않는다 (Muse 결정 2026-12-16). briefing 재발행(--print + 환경변수 BRIEFING_TRACE=1)
@@ -1778,6 +1779,17 @@ def barbell_seed_line(toss, usd_cash):
     return _need_line("USD", usd_cash, need, "unavailable", label="바벨 씨드")
 
 
+def _sgov_fx_failed_today(now):
+    """오늘(KST) SGOV 자동환전이 실패로 끝났으면 True. 재시도 예정(rejected_retryable)은
+    아직 성공할 수 있어 False. 기록이 없거나 못 읽으면 False (기존 계산 유지)."""
+    s = load(R / "etc/meritz-accum/settings.json", {})
+    state_dir = R / str(s.get("state_dir", "/var/lib/meritz-dca")).lstrip("/")
+    rec = load(state_dir / ("auto_fx_" + now.strftime("%Y-%m-%d") + ".json"), None)
+    if not isinstance(rec, dict) or rec.get("date_kst") != now.strftime("%Y-%m-%d"):
+        return False
+    return rec.get("result") in ("uncertain", "stop", "no_price", "rejected_limit")
+
+
 def _sgov_need_line(now, holding, auto_fx):
     """SGOV 매수 3거래일 전부터: 다음 회차 금액 줄 (읽기 전용).
     SGOV OFF·회차 없음·예정일 없음·3거래일 밖이면 None (줄 없음).
@@ -1814,8 +1826,10 @@ def _sgov_need_line(now, holding, auto_fx):
             count += 1
     # 브리핑은 KST 기준이라 KST 날짜로 비교한다 (미국 동부 날짜로 비교하면 KST 아침 브리핑이 반나절 늦게 뜬다).
     today = now.date()
-    if today < show_from or today > due:
+    if today < show_from:
         return None
+    # 예정일이 지나도(달러 부족으로 미뤄진 회차) 줄을 계속 보여준다 — 지나면 사라져서
+    # 2026-12-21 브리핑이 미뤄진 15회차를 아예 못 보여줬다.
     amount = _num(sg.get("first_tranche_usd") if done == 0 else sg.get("tranche_usd"))      # audit-fix 8-2: None 방어
     if amount <= 0:
         return None
@@ -1865,6 +1879,10 @@ def need_data(now=None, trace=None):
         est_fx = est + own_krw if est is not None else None
         if label == "3번":
             auto_fx_4 = auto_fx
+            if est is not None and _sgov_fx_failed_today(now):
+                # 오늘 자동환전이 실패로 끝났으면 원화는 달러가 되지 않는다 — 보유로 세지 않음.
+                own_krw = 0.0
+                est_fx = est
             dca_total, dca_skipped = _meritz_dca_need_detail(now)
             # 같은 달러 잔액에서 적립 몫을 먼저 확보한다.
             if est_fx is not None and dca_total is not None:
@@ -1883,6 +1901,8 @@ def need_data(now=None, trace=None):
                                                auto_fx, label=label), own_krw))
     sgov_line = _sgov_need_line(now, sgov_holding, auto_fx_4)
     if sgov_line is not None:
+        if _sgov_fx_failed_today(now):
+            sgov_line["fx_failed"] = True
         meritz.append(_with_krw(sgov_line, sgov_krw))
     accounts.append({"name": "메리츠", "lines": meritz})
 
