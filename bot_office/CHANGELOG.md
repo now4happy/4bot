@@ -1,5 +1,10 @@
 # 5번 사무실 비서 변경 기록
 
+## v2.3.9 · 2026-12-21 11:55 (KST)
+- 파일: bot_updater.py
+- 내용: 텔레그램 승인 없이 staging 자동 적용 (vNEXT)
+- 브랜치: staging
+
 ## v2.3.8 · 2026-12-21 11:44 (KST)
 - 파일: fanding_daily.py, fanding_trade.py, fanding_vr6.py
 - 내용: 앱 정상 판정용 daily_check 기록 추가 (vNEXT)
