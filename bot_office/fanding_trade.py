@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
 # FILE: /opt/bot-office/fanding_trade.py   (FANDING_TRADE_vNEXT)
+# vNEXT (2026-12-22): 환전 8433(환율 재조회 거절, 미실행 확정)은 환율 재조회 후 즉시 재시도(최대 3회, P·VR6 자동 정·역방향 + P 수동). 다른 거절·불확실은 기존대로 재시도 없음
 # v2.2.4 (2026-12-13, 방 테슬라 v29 백테스트·메리츠 페이퍼 방): rfx_amount 에 extra_keep(기본 0) 추가 — VR6 가 같은 계좌 TSLA 필요 달러를 더 남길 때만 씀. P 계산 불변.
 # v1.6.2 (2026-11-26, 판51 P 레이더): 표 알림 전에 📡 [P매매 레이더] 현황판을 먼저 보냄 (토스 스나이퍼 레이더 기준). 표에 있는 값만 씀. [수익금 분리] SGOV 분리분은 값이 없어서 뺌.
 # v1.6.1 (2026-11-24, 방 fanding-label-privacy): 가격표 표기를 종가 날짜에서 팬딩 게시글 제목으로 — 텔레그램 메시지에서 "{종가 날짜} 가격표"를 "프라이버시 {M/D} 가격표"로 바꿈 (글 제목 날짜 = us_date, 종가일 다음 거래일; post URL이 비어 있어도 us_date에서 유도) · price_label() 헬퍼 추가 · 시트 내부 키·로그·주문·환전·판독 로직 불변
@@ -1833,15 +1834,30 @@ def fx_handle_callback(tg_s, cb):
         if old_rate and abs(new_rate - old_rate) / old_rate > Decimal("0.01"):
             tg_s.send(f"환율이 바뀌었어요. 확인 화면 환율 {old_rate:,.4f} → 지금 {new_rate:,.4f} (1% 초과). 실행하지 않았어요. 새 환율로 다시 확인해 주세요.")
             return fx_show_calc(tg_s, amount=amount, sheet=None)
-        # 실행 (이 지점만 실제 돈이 움직인다)
-        _fx_mark_locked()                  # 마지막 환전 시각 (역자동환전 5분 간격용)
-        try:
-            result = m.fx_exchange(f"{amount:.2f}", str(new_rate), new_time)
-        except Exception as e:
-            tg_s.send(f"환전 실행 결과를 확인하지 못했어요 ({html.escape(type(e).__name__)}). "
-                     "서버에서 환전이 됐을 수도 있으니, 자동으로 다시 실행하지 않았어요. "
-                     "메리츠 앱의 환전 내역에서 먼저 확인해 주세요.")
-            return True
+        # 실행 (이 지점만 실제 돈이 움직인다). 8433(환율 재조회 거절, 미실행 확정)만 환율 재조회 후 즉시 재시도(최대 3회)
+        result = None
+        for attempt in range(1, 4):
+            _fx_mark_locked()              # 마지막 환전 시각 (역자동환전 5분 간격용)
+            try:
+                result = m.fx_exchange(f"{amount:.2f}", str(new_rate), new_time)
+                break
+            except Exception as e:
+                if _fx_reject_code(e) == "8433" and attempt < 3:
+                    try:
+                        rate_info = m.fx_applied_rate()
+                        new_rate = Decimal(str(rate_info["rate"]))
+                        new_time = str(rate_info.get("exrt_stnd_time") or "")
+                    except Exception:
+                        tg_s.send("환전이 환율 재조회 거절(8433) 뒤 환율을 다시 못 가져와 멈췄어요. 돈은 움직이지 않았어요. 다시 확인해 주세요.")
+                        return True
+                    if old_rate and abs(new_rate - old_rate) / old_rate > Decimal("0.01"):
+                        tg_s.send(f"환율이 바뀌었어요. 확인 화면 환율 {old_rate:,.4f} → 지금 {new_rate:,.4f} (1% 초과). 실행하지 않았어요. 새 환율로 다시 확인해 주세요.")
+                        return fx_show_calc(tg_s, amount=amount, sheet=None)
+                    continue
+                tg_s.send(f"환전 실행 결과를 확인하지 못했어요 ({html.escape(type(e).__name__)}). "
+                         "서버에서 환전이 됐을 수도 있으니, 자동으로 다시 실행하지 않았어요. "
+                         "메리츠 앱의 환전 내역에서 먼저 확인해 주세요.")
+                return True
         snap = account_snapshot(m)
         tg_s.send("\n".join(fx_result_lines("✅ [P 환전 완료]", amount, result, new_rate, snap)))
         return True
@@ -1960,21 +1976,33 @@ def auto_fx_execute(m, amount, direction="1", before_exchange=None):
         return "stop", {"why": f"실행 직전 적용환율 재조회 실패 ({type(e).__name__})"}
     if abs(rate2 - rate1) / rate1 >= Decimal("0.01"):
         return "stop", {"why": f"실행 직전 환율이 {rate1:,.4f} → {rate2:,.4f} 로 1% 이상 바뀌었어요"}
-    if before_exchange:
-        before_exchange()
-    try:
-        if direction == "1":
-            res = m.fx_exchange(f"{amount:.2f}", str(rate2), time2)
-        else:   # 메리츠 스펙: mnec_clcd "2" = 외화 매도(외화→원화), frcr_amt = 환전할 외화 금액, iqry_exrt = tltr_aply_slrt
-            res = m.fx_exchange(f"{amount:.2f}", str(rate2), time2, crcd="USD", mnec_clcd="2")
-    except Exception as e:
-        if _is_meritz_error(e):                      # 증권사가 응답한 거절 (str(e) = "rsp_cd rsp_msg")
-            broker = str(e).strip() or type(e).__name__
-            if direction == "1" and _fx_krw_short_reject(broker):
-                return "stop", {"why": f"원화 부족 (증권사 응답: {broker})", "broker": broker}
-            return "uncertain", {"why": broker, "broker": broker}
-        return "uncertain", {"why": type(e).__name__}   # 네트워크·타임아웃 등: 실행 결과 모름
-    return "ok", {"res": res or {}, "rate": rate2}
+    # 8433(환율 재조회 거절, 미실행 확정)은 환율 재조회 후 즉시 재시도(최대 3회). 다른 거절·불확실은 기존대로 종료
+    for attempt in range(1, 4):
+        if before_exchange:
+            before_exchange()
+        try:
+            if direction == "1":
+                res = m.fx_exchange(f"{amount:.2f}", str(rate2), time2)
+            else:   # 메리츠 스펙: mnec_clcd "2" = 외화 매도(외화→원화), frcr_amt = 환전할 외화 금액, iqry_exrt = tltr_aply_slrt
+                res = m.fx_exchange(f"{amount:.2f}", str(rate2), time2, crcd="USD", mnec_clcd="2")
+            return "ok", {"res": res or {}, "rate": rate2}
+        except Exception as e:
+            if _is_meritz_error(e):                  # 증권사가 응답한 거절 (str(e) = "rsp_cd rsp_msg")
+                broker = str(e).strip() or type(e).__name__
+                if direction == "1" and _fx_krw_short_reject(broker):
+                    return "stop", {"why": f"원화 부족 (증권사 응답: {broker})", "broker": broker}
+                if _fx_reject_code(e) == "8433" and attempt < 3:
+                    try:
+                        r2 = m.fx_applied_rate(*rate_args)
+                        rate2 = Decimal(str(r2["rate"]))
+                        time2 = str(r2.get("exrt_stnd_time") or "")
+                    except Exception:
+                        return "stop", {"why": f"8433 거절 뒤 적용환율 재조회 실패 (증권사 응답: {broker})", "broker": broker}
+                    if not rate2.is_finite() or rate2 <= 0 or abs(rate2 - rate1) / rate1 >= Decimal("0.01"):
+                        return "stop", {"why": f"8433 거절 뒤 환율이 1% 이상 바뀌어 멈췄어요 ({rate1:,.4f} → {rate2:,.4f})", "broker": broker}
+                    continue
+                return "uncertain", {"why": broker, "broker": broker}
+            return "uncertain", {"why": type(e).__name__}   # 네트워크·타임아웃 등: 실행 결과 모름
 
 
 # v1.5.5: 정방향 환전 거절 중 '원화가 모자람' 계열로 보는 증권사 응답 글자 (rsp_msg 기준)
@@ -1988,6 +2016,14 @@ def _is_meritz_error(e):
         return isinstance(e, MeritzError)
     except Exception:
         return any(c.__name__ == "MeritzError" for c in type(e).__mro__)
+
+
+def _fx_reject_code(e):
+    """증권사 거절 오류 코드 (str(e) = "rsp_cd rsp_msg"). 8433만 즉시 재시도 대상."""
+    if not _is_meritz_error(e):
+        return ""
+    parts = str(e).strip().split(None, 1)
+    return parts[0] if parts else ""
 
 
 def _fx_krw_short_reject(msg):

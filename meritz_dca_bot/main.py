@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # =====================================================================
-# FILE: meritz_dca_bot/main.py   (MERITZ_DCA v1.5.3)
+# FILE: meritz_dca_bot/main.py   (MERITZ_DCA vNEXT)
+# vNEXT (2026-12-22): 자동환전 8433(환율 재조회 거절)은 6분 기다리지 않고 환율 재조회 후 즉시 재시도(하루 최대 3회, 정·역방향 모두). 3099는 기존대로 6분 뒤 재시도
 # v1.5.3 (2026-12-21): 자동환전 8433(환율 재조회 거절, 환전 미실행 확정)도 3099처럼 6분 뒤 재시도(하루 최대 3회). 불확실 알림에 오류 문구 추가
 # v1.5.2 (2026-12-19): 자동환전 실패·불확실 시 bridge 알림(→ 5번 방) 즉시 발송. 환전 판단·재시도 규칙 변경 없음
 # v1.4.9 (2026-12-14): SGOV 전용 실행 경로와 두 진입점 공용 잠금
@@ -1309,8 +1310,10 @@ def _fx_block_reason(day, now):
         return "already_done"  # 기록을 확인할 수 없으면 재시도 금지
 
 
-def _fx_mark(day, result, detail="", *, now):
-    """최초 기록은 배타 생성하고, 재시도는 잠금 안에서 거절 시각을 다시 확인한다."""
+def _fx_mark(day, result, detail="", *, now, immediate_8433=False):
+    """최초 기록은 배타 생성하고, 재시도는 잠금 안에서 거절 시각을 다시 확인한다.
+    immediate_8433: 같은 실행 안에서 8433 거절 직후 즉시 재시도할 때만 6분 대기를 건너뛴다
+    (기록이 8433 재시도 가능 상태이고 횟수가 남아 있을 때만 허용)."""
     p = _fx_record_path(day)
     p.parent.mkdir(parents=True, exist_ok=True)
     record = {"date_kst": day, "result": result, "detail": detail, "attempts": 1}
@@ -1320,9 +1323,15 @@ def _fx_mark(day, result, detail="", *, now):
     except FileExistsError:
         with p.open("r+", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
-            if _fx_block_reason(day, now):
+            prev = json.load(f)
+            if immediate_8433:
+                if not (prev.get("date_kst") == day and prev.get("result") == "rejected_retryable"
+                        and prev.get("code") == "8433"
+                        and type(prev.get("attempts")) is int and 1 <= prev["attempts"] < FX_MAX_ATTEMPTS):
+                    raise
+            elif _fx_block_reason(day, now):
                 raise
-            record["attempts"] = json.load(f)["attempts"] + 1
+            record["attempts"] = prev["attempts"] + 1
             f.seek(0)
             json.dump(record, f, ensure_ascii=False)
             f.truncate()
@@ -1419,27 +1428,45 @@ async def maybe_auto_fx(client, now=None):
             _fx_mark(day,"dry_run",str(amount),now=now)
             return "dry_run"
         # Persist before POST. Uncertain network results MUST NOT be retried.
-        attempts = _fx_mark(day,"uncertain","before_exchange",now=now)
-        _fx_mark_last()                                  # v1.4.4: 마지막 환전 시각 (역자동환전 5분 간격 판단용, 실패해도 정방향은 그대로)
-        try:
-            await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), str(r2.get("exrt_stnd_time") or ""))
-        except MeritzError as e:
-            if e.code in FX_RETRYABLE_CODES:
-                at = now if supplied_now is not None else datetime.now(FX_KST)
-                record = {"date_kst": day, "code": e.code, "attempts": attempts,
-                          "result": "rejected_retryable" if attempts < FX_MAX_ATTEMPTS else "rejected_limit",
-                          "at": at.isoformat()}
-                _fx_record_path(day).write_text(json.dumps(record), encoding="utf-8")
-                if attempts >= FX_MAX_ATTEMPTS:
-                    _fx_fail_alert(day, "rejected_limit", need, amount)
-                return "rejected" if attempts < FX_MAX_ATTEMPTS else "rejected_limit"
-            _fx_fail_alert(day, "uncertain", need, amount, f"오류: {str(e)[:120]}")
-            return "uncertain"
-        except Exception as e:
-            _fx_fail_alert(day, "uncertain", need, amount, f"오류 종류: {type(e).__name__}")
-            return "uncertain"
-        _fx_record_path(day).write_text(json.dumps({"date_kst":day,"result":"ok"}),encoding="utf-8")
-        return "ok"
+        # 8433(환율 재조회 거절, 미실행 확정)은 환율을 다시 조회해 그 자리에서 즉시 재시도한다(하루 최대 3회).
+        # 3099(쿨다운)는 기존대로 기록만 남기고 6분 뒤 다음 주기에 재시도한다.
+        immediate = False
+        while True:
+            attempts = _fx_mark(day,"uncertain","before_exchange",now=now, immediate_8433=immediate)
+            _fx_mark_last()                              # v1.4.4: 마지막 환전 시각 (역자동환전 5분 간격 판단용, 실패해도 정방향은 그대로)
+            try:
+                await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), str(r2.get("exrt_stnd_time") or ""))
+            except MeritzError as e:
+                if e.code in FX_RETRYABLE_CODES:
+                    at = now if supplied_now is not None else datetime.now(FX_KST)
+                    record = {"date_kst": day, "code": e.code, "attempts": attempts,
+                              "result": "rejected_retryable" if attempts < FX_MAX_ATTEMPTS else "rejected_limit",
+                              "at": at.isoformat()}
+                    _fx_record_path(day).write_text(json.dumps(record), encoding="utf-8")
+                    if attempts >= FX_MAX_ATTEMPTS:
+                        _fx_fail_alert(day, "rejected_limit", need, amount)
+                        return "rejected_limit"
+                    if e.code != "8433":
+                        return "rejected"
+                    # 즉시 재시도: 환율 재조회, 처음 조회 환율과 1% 이상 벌어지면 중단(기존 안전장치 유지)
+                    try:
+                        r2 = await asyncio.to_thread(client.api.fx_applied_rate)
+                        rate2 = Decimal(str(r2["rate"]))
+                    except Exception:
+                        return "rejected"                # 재조회 실패 시 6분 뒤 재시도 기록이 남아 있음
+                    if not rate2.is_finite() or rate2 <= 0 or abs(rate2-rate1)/rate1 >= Decimal("0.01"):
+                        _fx_mark(day,"stop","rate_changed",now=now, immediate_8433=True)
+                        _fx_fail_alert(day, "rate_changed", need, amount)
+                        return "rate_changed"
+                    immediate = True
+                    continue
+                _fx_fail_alert(day, "uncertain", need, amount, f"오류: {str(e)[:120]}")
+                return "uncertain"
+            except Exception as e:
+                _fx_fail_alert(day, "uncertain", need, amount, f"오류 종류: {type(e).__name__}")
+                return "uncertain"
+            _fx_record_path(day).write_text(json.dumps({"date_kst":day,"result":"ok"}),encoding="utf-8")
+            return "ok"
     except FileExistsError:
         return _fx_block_reason(day, now) or "already_done"
     except Exception as e:
@@ -1614,15 +1641,27 @@ async def _auto_rfx_core(client, now=None):
         return "dry_run"
     if not _fx_mark_last(now):
         return _rfx_finish(day, "stop", "마지막 환전 시각을 기록하지 못해 환전하지 않았어요", base)
-    try:                                                                                 # n: 이 호출 한 줄만 실제 돈이 움직임 (mnec_clcd 2 = 외화 매도)
-        await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), time2, crcd="USD", mnec_clcd="2")
-    except MeritzError as e:
-        msg = str(e)
-        if e.code == FX_COOLDOWN_CODE:               # 매수 후 5분 안에는 매도 불가 — 증권사가 거절, 돈 안 움직임
-            return _rfx_finish(day, "stop", f"매수 직후 5분 안에는 매도할 수 없어요 ({msg})", base)
-        return _rfx_finish(day, "uncertain", msg, base)
-    except Exception as e:
-        return _rfx_finish(day, "uncertain", type(e).__name__, base)
+    # 8433(환율 재조회 거절, 미실행 확정)은 환율 재조회 후 즉시 재시도(최대 3회). 3099·불확실은 기존대로 종료
+    for attempt in range(1, FX_MAX_ATTEMPTS + 1):
+        try:                                                                             # n: 이 호출 한 줄만 실제 돈이 움직임 (mnec_clcd 2 = 외화 매도)
+            await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), time2, crcd="USD", mnec_clcd="2")
+            break
+        except MeritzError as e:
+            msg = str(e)
+            if e.code == FX_COOLDOWN_CODE:           # 매수 후 5분 안에는 매도 불가 — 증권사가 거절, 돈 안 움직임
+                return _rfx_finish(day, "stop", f"매수 직후 5분 안에는 매도할 수 없어요 ({msg})", base)
+            if e.code != "8433" or attempt >= FX_MAX_ATTEMPTS:
+                return _rfx_finish(day, "uncertain", msg, base)
+            try:
+                r2 = await asyncio.to_thread(client.api.fx_applied_rate, mnec_clcd="2")
+                rate2 = Decimal(str(r2["rate"]))
+                time2 = str(r2.get("exrt_stnd_time") or "")
+            except Exception:
+                return _rfx_finish(day, "stop", "8433 거절 뒤 매도 적용환율 재조회 실패", base)
+            if not rate2.is_finite() or rate2 <= 0 or abs(rate2 - rate1) / rate1 >= Decimal("0.01"):
+                return _rfx_finish(day, "stop", f"8433 거절 뒤 환율이 1% 이상 바뀌어 멈췄어요 ({rate1:,.4f} → {rate2:,.4f})", base)
+        except Exception as e:
+            return _rfx_finish(day, "uncertain", type(e).__name__, base)
     return _rfx_finish(day, "ok", str(amount), base, f"적용환율 {rate2:,.2f} · 입금 원화 약 {amount * rate2:,.0f}원(환율×달러, 추정)")
 
 

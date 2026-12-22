@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# vNEXT (2026-12-22) 수동 환전 8433(환율 재조회 거절, 미실행 확정)은 환율 재조회 후 즉시 재시도(최대 3회). 자동환전은 fanding_trade.auto_fx_execute 공용 수정
 # v2.3.6 (2026-12-21) 테슬라 페이퍼 동안 VR6 자동환전에서 테슬라 몫 제외 (환전도 테스트)
 # ==========================================================
 # FILE: /opt/bot-office/fanding_vr6.py   (FANDING_VR6_vNEXT)
@@ -1351,13 +1352,27 @@ def fx_exec(tg, cb, amount_str):
     if old_rate and abs(new_rate - old_rate) / old_rate > Decimal("0.01"):
         tg.send(f"환율이 {old_rate:,.4f} → {new_rate:,.4f} 로 1% 넘게 바뀌어 실행하지 않았어요. 새 환율로 다시 보여 드릴게요.")
         return fx_show(tg, amount=amount)
-    _mark_locked()                         # 마지막 환전 시각 (역자동환전 5분 간격용)
-    try:
-        res = m.fx_exchange(f"{amount:.2f}", str(new_rate), new_time)      # 이 줄만 실제 돈이 움직인다
-    except Exception as e:
-        replay("vr6_fx_exchange", "failed", type(e).__name__, event_type="external_call")
-        tg.send(f"환전 결과를 확인하지 못했어요 ({html.escape(type(e).__name__)}: {html.escape(str(e))[:150]}).\n"
-                "환전이 됐을 수도 있어 다시 실행하지 않았어요. 메리츠 앱의 환전 내역을 먼저 확인해 주세요."); return
+    # 8433(환율 재조회 거절, 미실행 확정)만 환율 재조회 후 즉시 재시도(최대 3회)
+    res = None
+    for attempt in range(1, 4):
+        _mark_locked()                     # 마지막 환전 시각 (역자동환전 5분 간격용)
+        try:
+            res = m.fx_exchange(f"{amount:.2f}", str(new_rate), new_time)  # 이 줄만 실제 돈이 움직인다
+            break
+        except Exception as e:
+            if _ft()._fx_reject_code(e) == "8433" and attempt < 3:
+                try:
+                    info = m.fx_applied_rate()
+                    new_rate, new_time = Decimal(str(info["rate"])), str(info.get("exrt_stnd_time") or "")
+                except Exception:
+                    tg.send("환전이 환율 재조회 거절(8433) 뒤 환율을 다시 못 가져와 멈췄어요. 돈은 움직이지 않았어요. 다시 /vr6환전 으로 열어 주세요."); return
+                if old_rate and abs(new_rate - old_rate) / old_rate > Decimal("0.01"):
+                    tg.send(f"환율이 {old_rate:,.4f} → {new_rate:,.4f} 로 1% 넘게 바뀌어 실행하지 않았어요. 새 환율로 다시 보여 드릴게요.")
+                    return fx_show(tg, amount=amount)
+                continue
+            replay("vr6_fx_exchange", "failed", type(e).__name__, event_type="external_call")
+            tg.send(f"환전 결과를 확인하지 못했어요 ({html.escape(type(e).__name__)}: {html.escape(str(e))[:150]}).\n"
+                    "환전이 됐을 수도 있어 다시 실행하지 않았어요. 메리츠 앱의 환전 내역을 먼저 확인해 주세요."); return
     replay("vr6_fx_exchange", "ok", event_type="external_call", broker_no=res.get("tr_srno"))
     acc = account(_fill(load(STATE, {})), m)
     L = _ft().fx_result_lines("✅ [VR6 환전 완료]", amount, res, new_rate, acc)

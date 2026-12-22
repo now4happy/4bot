@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
-# FILE: meritz_laoer/main.py   (MERITZ_LAOER v2.7.0 · v2.30.1)
+# FILE: meritz_laoer/main.py   (MERITZ_LAOER v2.7.0 · vNEXT)
+# vNEXT (2026-12-22): 자동환전 8433(환율 재조회 거절)은 5분 기다리지 않고 환율 재조회 후 즉시 재시도(하루 최대 3회, 정·역방향 모두). 3099 등 다른 확정 거절은 기존대로 5분 뒤 재시도
 # v2.30.1 (2026-12-18): #38 매도 전 보조 상태 저장 실패 격리, 매도 시도 기록 실패 시 주문 차단 유지
 # v2.30.0 (2026-12-07): 판 78 — 7번 아침·장중 자동환전(auto_fx) 및 역환전(run_fx_reverse_morning) 8433 고침.
 #   ① fx_applied_raw·fx_applied_sell_raw 로 적용환율 원문 문자열·시각 유지, 금액 f"{amt:.2f}" 전송 ② 원화 확인·창 확인 뒤 신청 직전 환율 재조회 및 1% 이상 변동 시 마커 없이 중단(5분 뒤 재시도)
@@ -486,6 +487,13 @@ def _fx_definite_reject(e):
     return not code.startswith("EGW")
 
 
+def _fx_reject_code(e):
+    """확정 거절 오류 코드 (아니면 ''). 8433만 즉시 재시도 대상."""
+    if not _fx_definite_reject(e):
+        return ""
+    return str(e).split(None, 1)[0] if str(e).split() else ""
+
+
 def _marker_state(marker, legacy_code):
     """판 72·78: 오늘 환전 기록 파일 상태 → (kind, retries).
     kind: "done"(신청 완료·신청 전 기록·불확실 실패 — 다시 신청 안 함) | "retryable"(확정 거절 — 5분 뒤 재시도 대상).
@@ -575,25 +583,47 @@ def auto_fx(s, api, cfg, plan, live, d, fx_now=None):
     r["rate"], r["krw_est"] = rate2, int(round(want * rate2))
     rec = {"date": d, "usd": want, "rate": rate2, "rate_raw": rate2_str, "krw_est": r["krw_est"]}
     cfg._save_json(marker, dict(rec, result="신청 전 기록 (이 파일이 있으면 오늘 다시 신청하지 않음)"))
-    try:
-        api.fx_exchange(f"{want:.2f}", rate2_str, tm2)
-    except Exception as e:
-        if _fx_definite_reject(e):
-            retries = prior_retries + 1
-            if retries >= FX_MAX_RETRIES:
+    # 8433(환율 재조회 거절)은 환율 재조회 후 즉시 재시도. 다른 확정 거절은 기존대로 5분 뒤 재시도
+    attempts = prior_retries
+    while True:
+        try:
+            api.fx_exchange(f"{want:.2f}", rate2_str, tm2)
+            break
+        except Exception as e:
+            if _fx_definite_reject(e):
+                retries = attempts + 1
+                if retries >= FX_MAX_RETRIES:
+                    cfg._save_json(marker, dict(rec, retries=retries,
+                                                result=f"거절됨(확정·재시도 {retries}/{FX_MAX_RETRIES}회 — 오늘 중단): {type(e).__name__} {str(e)[:120]}"))
+                    r.update(status=f"확정 거절이 {FX_MAX_RETRIES}회 반복돼 오늘 다시 신청 안 해요",
+                             error=f"{type(e).__name__}: {str(e)[:140]}", retry_exhausted=True, retries=retries)
+                    return r
                 cfg._save_json(marker, dict(rec, retries=retries,
-                                            result=f"거절됨(확정·재시도 {retries}/{FX_MAX_RETRIES}회 — 오늘 중단): {type(e).__name__} {str(e)[:120]}"))
-                r.update(status=f"확정 거절이 {FX_MAX_RETRIES}회 반복돼 오늘 다시 신청 안 해요",
-                         error=f"{type(e).__name__}: {str(e)[:140]}", retry_exhausted=True, retries=retries)
-                return r
-            cfg._save_json(marker, dict(rec, retries=retries,
-                                        result=f"거절됨(확정·재시도 {retries}/{FX_MAX_RETRIES}회): {type(e).__name__} {str(e)[:120]}"))
-            r.update(status=f"환전 거절됨(확정) — 5분 뒤 다시 시도해요 (재시도 {retries}/{FX_MAX_RETRIES}회)",
-                     error=f"{type(e).__name__}: {str(e)[:140]}", retry=True, retries=retries)
+                                            result=f"거절됨(확정·재시도 {retries}/{FX_MAX_RETRIES}회): {type(e).__name__} {str(e)[:120]}"))
+                if _fx_reject_code(e) != "8433":
+                    r.update(status=f"환전 거절됨(확정) — 5분 뒤 다시 시도해요 (재시도 {retries}/{FX_MAX_RETRIES}회)",
+                             error=f"{type(e).__name__}: {str(e)[:140]}", retry=True, retries=retries)
+                    return r
+                try:
+                    rate2_str, tm2, rate2 = _read_fx_raw(api, sell=False)
+                except MeritzError as e2:
+                    r.update(status="환전 거절됨(8433) — 환율 재조회 실패로 5분 뒤 다시 시도해요",
+                             error=f"{type(e2).__name__}: {str(e2)[:140]}", retry=True, retries=retries)
+                    return r
+                if abs(rate2 - rate1) / rate1 >= 0.01:
+                    r.update(status=f"환전 거절됨(8433) — 환율이 1% 이상 바뀌어 멈췄어요 ({rate1:,.4f} → {rate2:,.4f})",
+                             error=f"{type(e).__name__}: {str(e)[:140]}", retry=True, retries=retries)
+                    return r
+                attempts = retries
+                rec = {"date": d, "usd": want, "rate": rate2, "rate_raw": rate2_str,
+                       "krw_est": int(round(want * rate2))}
+                r["rate"], r["krw_est"] = rate2, rec["krw_est"]
+                cfg._save_json(marker, dict(rec, retries=attempts,
+                                            result="신청 전 기록 (이 파일이 있으면 오늘 다시 신청하지 않음)"))
+                continue
+            cfg._save_json(marker, dict(rec, result=f"실패 또는 불확실: {type(e).__name__} {str(e)[:120]}"))
+            r.update(status="환전 신청 실패 또는 불확실 — 오늘 다시 신청 안 함", error=f"{type(e).__name__}: {str(e)[:140]}")
             return r
-        cfg._save_json(marker, dict(rec, result=f"실패 또는 불확실: {type(e).__name__} {str(e)[:120]}"))
-        r.update(status="환전 신청 실패 또는 불확실 — 오늘 다시 신청 안 함", error=f"{type(e).__name__}: {str(e)[:140]}")
-        return r
     cfg._save_json(marker, dict(rec, result="신청 완료"))
     r.update(status="환전 신청 완료", done=True)
     return r
@@ -2614,29 +2644,53 @@ def run_fx_reverse_morning(s, api, note, live):
     rec = {"date": d, "usd": amount, "rate": rate2, "rate_raw": rate2_str, "krw_est": krw_est, "need_usd": need, "usd_cash_before": round(float(cash), 2)}
     cfg._save_json(marker, dict(rec, result="신청 전 기록 (이 파일이 있으면 오늘 다시 신청하지 않음)"))
     _RFXM["done"] = True
-    try:
-        res = api.fx_exchange(f"{amount:.2f}", rate2_str, tm2, crcd="USD", mnec_clcd="2")
-    except Exception as e:
-        if _rfx_definite_reject(e):                               # 판 72: 서버가 오류 코드로 분명히 거절 — 환전이 안 나간 게 확실해서 5분 뒤 재시도 (하루 최대 3회)
-            retries = prior_retries + 1
-            if retries >= RFX_MAX_RETRIES:
+    # 8433(환율 재조회 거절)은 환율 재조회 후 즉시 재시도. 다른 확정 거절은 기존대로 5분 뒤 재시도
+    attempts = prior_retries
+    while True:
+        try:
+            res = api.fx_exchange(f"{amount:.2f}", rate2_str, tm2, crcd="USD", mnec_clcd="2")
+            break
+        except Exception as e:
+            if _rfx_definite_reject(e):                           # 판 72: 서버가 오류 코드로 분명히 거절 — 환전이 안 나간 게 확실해서 재시도 (하루 최대 3회)
+                retries = attempts + 1
+                if retries >= RFX_MAX_RETRIES:
+                    cfg._save_json(marker, dict(rec, retries=retries,
+                                                result=f"거절됨(확정·재시도 {retries}/{RFX_MAX_RETRIES}회 — 오늘 중단): {type(e).__name__} {str(e)[:120]}"))
+                    _RFXM["done"] = True
+                    note.send(f"⚠️ 역환전 안 함: 확정 거절이 {RFX_MAX_RETRIES}회 반복돼 오늘 다시 신청 안 해요. 메리츠에서 환전 내역을 확인해 주세요 "
+                              f"(신청 ${amount:,}{capped} · {type(e).__name__}: {str(e)[:100]})")
+                    return "거절됨-중단"
                 cfg._save_json(marker, dict(rec, retries=retries,
-                                            result=f"거절됨(확정·재시도 {retries}/{RFX_MAX_RETRIES}회 — 오늘 중단): {type(e).__name__} {str(e)[:120]}"))
-                _RFXM["done"] = True
-                note.send(f"⚠️ 역환전 안 함: 확정 거절이 {RFX_MAX_RETRIES}회 반복돼 오늘 다시 신청 안 해요. 메리츠에서 환전 내역을 확인해 주세요 "
-                          f"(신청 ${amount:,}{capped} · {type(e).__name__}: {str(e)[:100]})")
-                return "거절됨-중단"
-            cfg._save_json(marker, dict(rec, retries=retries,
-                                        result=f"거절됨(확정·재시도 {retries}/{RFX_MAX_RETRIES}회): {type(e).__name__} {str(e)[:120]}"))
-            _RFXM["done"] = False
-            _RFXM["next"] = time.time() + 300
-            note.send(f"⚠️ 역환전 거절됨(확정): {type(e).__name__}: {str(e)[:100]} — 5분 뒤 다시 시도해요 (재시도 {retries}/{RFX_MAX_RETRIES}회, 신청 ${amount:,}{capped})")
-            return "거절됨"
-        # 네트워크 오류·시간 초과·EGW 포함 — 나갔는지 불확실하면 다시 신청 안 함 (판 63 그대로)
-        cfg._save_json(marker, dict(rec, result=f"실패 또는 불확실: {type(e).__name__} {str(e)[:120]}"))
-        note.send(f"⚠️ 역환전 안 함: 신청 실패 또는 불확실 — 오늘 다시 신청 안 해요. 메리츠에서 환전 내역을 확인해 주세요 "
-                  f"(신청 ${amount:,}{capped} · {type(e).__name__}: {str(e)[:100]})")
-        return "신청 실패"
+                                            result=f"거절됨(확정·재시도 {retries}/{RFX_MAX_RETRIES}회): {type(e).__name__} {str(e)[:120]}"))
+                if _fx_reject_code(e) != "8433":
+                    _RFXM["done"] = False
+                    _RFXM["next"] = time.time() + 300
+                    note.send(f"⚠️ 역환전 거절됨(확정): {type(e).__name__}: {str(e)[:100]} — 5분 뒤 다시 시도해요 (재시도 {retries}/{RFX_MAX_RETRIES}회, 신청 ${amount:,}{capped})")
+                    return "거절됨"
+                try:
+                    rate2_str, tm2, rate2 = _read_fx_raw(api, sell=True)
+                except MeritzError as e2:
+                    _RFXM["done"] = False
+                    _RFXM["next"] = time.time() + 300
+                    note.send(f"⚠️ 역환전 거절됨(8433): 환율 재조회 실패 ({type(e2).__name__}: {str(e2)[:100]}) — 5분 뒤 다시 시도해요 (재시도 {retries}/{RFX_MAX_RETRIES}회, 신청 ${amount:,}{capped})")
+                    return "거절됨"
+                if abs(rate2 - rate1) / rate1 >= 0.01:
+                    _RFXM["done"] = False
+                    _RFXM["next"] = time.time() + 300
+                    note.send(f"⚠️ 역환전 거절됨(8433): 환율이 1% 이상 바뀌어 멈췄어요 ({rate1:,.4f} → {rate2:,.4f}) — 5분 뒤 다시 확인해요 (재시도 {retries}/{RFX_MAX_RETRIES}회)")
+                    return "거절됨"
+                attempts = retries
+                krw_est = int(amount * rate2)
+                rec = {"date": d, "usd": amount, "rate": rate2, "rate_raw": rate2_str, "krw_est": krw_est,
+                       "need_usd": need, "usd_cash_before": round(float(cash), 2)}
+                cfg._save_json(marker, dict(rec, retries=attempts,
+                                            result="신청 전 기록 (이 파일이 있으면 오늘 다시 신청하지 않음)"))
+                continue
+            # 네트워크 오류·시간 초과·EGW 포함 — 나갔는지 불확실하면 다시 신청 안 함 (판 63 그대로)
+            cfg._save_json(marker, dict(rec, result=f"실패 또는 불확실: {type(e).__name__} {str(e)[:120]}"))
+            note.send(f"⚠️ 역환전 안 함: 신청 실패 또는 불확실 — 오늘 다시 신청 안 해요. 메리츠에서 환전 내역을 확인해 주세요 "
+                      f"(신청 ${amount:,}{capped} · {type(e).__name__}: {str(e)[:100]})")
+            return "신청 실패"
     cfg._save_json(marker, dict(rec, result="신청 완료"))
     got = _rfx_response_krw(res)
     krw_text = f"₩{got:,}" if got else f"약 ₩{krw_est:,}"

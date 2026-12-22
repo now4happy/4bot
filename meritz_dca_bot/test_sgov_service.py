@@ -279,20 +279,19 @@ class FxFailAlertTests(unittest.IsolatedAsyncioTestCase):
 
 
 class Fx8433RetryTests(FxFailAlertTests):
-    async def test_8433_rejected_then_retry_ok(self):
-        self.client.api.fx_exchange.side_effect = app.MeritzError(
-            "API 8433 환율 재조회 후 처리하세요. — 환율변동", code="8433")
-        self.assertEqual(await app.maybe_auto_fx(self.client, now=self.now), "rejected")
+    async def test_8433_immediate_retry_ok(self):
+        # 8433 거절 → 같은 실행 안에서 환율 재조회 후 즉시 재시도해 성공
+        self.client.api.fx_exchange.side_effect = [
+            app.MeritzError("API 8433 환율 재조회 후 처리하세요. — 환율변동", code="8433"), None]
+        self.assertEqual(await app.maybe_auto_fx(self.client, now=self.now), "ok")
+        self.assertEqual(self.client.api.fx_exchange.call_count, 2)
         self.alert.assert_not_called()
         record = app.json.loads((app.Path(self.tmp.name) / "auto_fx_2026-12-18.json").read_text())
-        self.assertEqual((record["result"], record["code"], record["attempts"]),
-                         ("rejected_retryable", "8433", 1))
-        # 6분 안에는 다시 시도하지 않음
-        soon = self.now + app.timedelta(minutes=3)
-        self.assertEqual(await app.maybe_auto_fx(self.client, now=soon), "rejected")
-        self.client.api.fx_exchange.assert_called_once()
-        # 6분 뒤 재시도 성공
-        self.client.api.fx_exchange.side_effect = None
-        later = self.now + app.timedelta(minutes=7)
-        self.assertEqual(await app.maybe_auto_fx(self.client, now=later), "ok")
-        self.alert.assert_not_called()
+        self.assertEqual(record["result"], "ok")
+
+    async def test_8433_three_times_rejected_limit(self):
+        self.client.api.fx_exchange.side_effect = app.MeritzError(
+            "API 8433 환율 재조회 후 처리하세요. — 환율변동", code="8433")
+        self.assertEqual(await app.maybe_auto_fx(self.client, now=self.now), "rejected_limit")
+        self.assertEqual(self.client.api.fx_exchange.call_count, 3)
+        self.alert.assert_called_once()
