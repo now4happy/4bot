@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # =====================================================================
 # FILE: meritz_dca_bot/main.py   (MERITZ_DCA vNEXT)
-# vNEXT (2026-12-22): 자동환전 8433(환율 재조회 거절)은 6분 기다리지 않고 환율 재조회 후 즉시 재시도(하루 최대 3회, 정·역방향 모두). 3099는 기존대로 6분 뒤 재시도
+# vNEXT (2026-12-26, app-fix247): bridge snapshot 에 판단 시각 설정(order_window_et, 뉴욕)을 추가. 기록만, 매매 불변.
+# vNEXT (2026-12-26, app-fix238): SGOV 예정일 전날까지는 잔고·장부 일치, 체결·대기 0건일 때만 daily_check 판단을 skip(not_due)으로 남김. 매매 불변.
+# vNEXT (2026-12-26, app-fix236):SGOV 당일 기초·체결을 파일(sgov_day.json)에 남겨 재시작 뒤에도 유지, 마지막 판단·다음 예정일을 daily_check 에 추가. 매매 불변.
 # v1.5.3 (2026-12-21): 자동환전 8433(환율 재조회 거절, 환전 미실행 확정)도 3099처럼 6분 뒤 재시도(하루 최대 3회). 불확실 알림에 오류 문구 추가
 # v1.5.2 (2026-12-19): 자동환전 실패·불확실 시 bridge 알림(→ 5번 방) 즉시 발송. 환전 판단·재시도 규칙 변경 없음
 # v1.4.9 (2026-12-14): SGOV 전용 실행 경로와 두 진입점 공용 잠금
@@ -385,13 +387,34 @@ def _hm(s, default):
     s = str(s or default)
     return s if re.fullmatch(r"\d{2}:\d{2}", s) else default
 
-def _sgov_day(client, opening):
-    day = datetime.now(KST_TZ).date().isoformat()
+def _order_window():
+    """scheduler_loop 이 쓰는 것과 같은 판단 시작·마감 시각 (뉴욕). 기록용."""
+    return [_hm(SETTINGS.get("order_time_et"), "10:05"), _hm(SETTINGS.get("order_deadline_et"), "15:40")]
+
+def _sgov_day(client, opening, now=None):
+    day = (now or datetime.now(KST_TZ)).astimezone(EST_TZ).date().isoformat()
     data = getattr(client, "_sgov_daily", {})
     if data.get("day") != day:
         data = dict(day=day, opening=opening, filled_buy=0, filled_sell=0)
+        folder = (globals().get("SETTINGS") or {}).get("state_dir")
+        if folder:
+            # 재시작하면 메모리의 당일 체결이 사라지므로 파일에서 이어받는다.
+            try: saved = json.loads((Path(folder) / "sgov_day.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError): saved = None
+            if isinstance(saved, dict) and saved.get("day") == day:
+                data = saved
+            else:
+                local = (now or datetime.now(KST_TZ)).astimezone(EST_TZ)
+                if (local.hour, local.minute) >= (9, 30):   # 개장 뒤 첫 기록은 기초·체결 증빙이 아님
+                    data.update(opening=None, filled_buy=None, filled_sell=None)
+                _save_sgov_day(data)
         client._sgov_daily = data
     return data
+
+
+def _save_sgov_day(data):
+    try: BR.write_json_atomic(str(Path(SETTINGS["state_dir"]) / "sgov_day.json"), data)
+    except Exception: pass                 # 기록 실패가 매매를 막지 않게
 
 
 def _daily_sgov(client, cfg, snap):
@@ -399,33 +422,54 @@ def _daily_sgov(client, cfg, snap):
     from datetime import timedelta
 
     def shares(value):
-        return int(value) if value is not None and int(value) == value else None
+        if type(value) not in (int, float) or value < 0 or not float(value).is_integer():
+            return None
+        return int(value)
 
     now = datetime.now(KST_TZ)
     sg = cfg.get("sgov") or {}
     ledger = shares((sg.get("ledger") or {}).get("qty"))
-    data = _sgov_day(client, ledger)
+    data = _sgov_day(client, ledger, now)
     ts, qty = getattr(client, "_sgov_balance", (0, None))
-    balance = shares(qty) if 0 <= time.time() - ts <= 300 else None
+    fresh = (0 <= time.time() - ts <= 300
+             and datetime.fromtimestamp(ts, EST_TZ).date().isoformat() == data["day"])
+    balance = shares(qty) if fresh else None
     row = {k: shares(data[k]) for k in ("opening", "filled_buy", "filled_sell")}
     row["balance"] = balance
     pending = sum(p.get("kind") == "sgov" for p in cfg.get("pending_orders") or [])
     mode = snap["mode"]
-    paused = not (sg.get("enabled") and mode["enabled"] and mode["master_on"]) or bool(sg.get("review_hold"))
+    switches = (sg.get("enabled"), mode.get("enabled"), mode.get("master_on"))
+    hold = sg.get("review_hold", False)
+    paused = None
+    if hold is True or any(v is False for v in switches):
+        paused = True
+    elif hold is False and all(v is True for v in switches):
+        paused = False
     last = sg.get("last_decision") or {}
-    decision = "issue"
-    if (not paused and not mode["dry_run"] and not snap["sgov_problems"] and not pending
-            and last.get("date") == data["day"] and snap["usd"] is not None
+    try:
+        decided, due = (datetime.fromisoformat(str(v)).date().isoformat()
+                        for v in (last.get("date"), sg.get("next_due_date")))
+    except ValueError:
+        decided = due = None
+    decision, skip_reason = "issue", None
+    if (not mode["dry_run"] and not snap["sgov_problems"] and not pending
             and None not in row.values()
             and row["opening"] + row["filled_buy"] - row["filled_sell"] == balance == ledger):
-        if last.get("action") in ("skip_a", "skip_b") and not (row["filled_buy"] or row["filled_sell"]):
+        decision = None
+        if (last.get("date") == data["day"] and last.get("action") in ("skip_a", "skip_b")
+                and not (row["filled_buy"] or row["filled_sell"])):
             decision = "skip"
-        elif last.get("action") == "buy" and row["filled_buy"]:
+        elif (last.get("date") == data["day"] and last.get("action") == "buy"
+              and row["filled_buy"] > 0):
             decision = "pass"
+        elif due and decided < data["day"] < due and not (row["filled_buy"] or row["filled_sell"]):
+            decision, skip_reason = "skip", "not_due"      # 예정일 전이고 잔고·장부 일치, 체결 0건
     return dict(account="sgov", session=data["day"], checked=now.isoformat(),
-                expires=(now + timedelta(minutes=5)).isoformat(),
+                expires=(now + timedelta(days=1)).isoformat(),
                 positions={"SGOV": row}, available=snap["usd"], unconfirmed=pending,
-                paused=paused, decision=decision)
+                paused=paused, decision=decision, skip_reason=skip_reason,
+                last_decision=dict(date=last.get("date"), action=last.get("action")),
+                next_due=sg.get("next_due_date"))
 
 
 async def sync_fills(client):
@@ -458,7 +502,7 @@ async def sync_fills(client):
         if dq > 1e-9 and s is not None:
             if to_bridge:
                 try:
-                    daily_fills.append((ledger_of(s)[0], p["side"], dq))
+                    daily_fills.append((p["date"], ledger_of(s)[0], p["side"], dq))
                 except Exception:
                     pass
             ledger_apply_fill(s, p["side"], dq, damt)
@@ -505,10 +549,15 @@ async def sync_fills(client):
                 fs["s_mode"] = "decision"; completed.append((p["sym"], f"{'분할매수' if p['side'] == 'BUY' else '분할매도'}({int(st['target'])}일) 완료"))
         await DcaConfigManager.save(fresh)
         try:
-            for opening, side, delta in daily_fills:
+            for trade_day, opening, side, delta in daily_fills:
                 client._sgov_balance = (0, None)
                 data = _sgov_day(client, opening)
-                data[{"BUY": "filled_buy", "SELL": "filled_sell"}[side]] += delta
+                field = {"BUY": "filled_buy", "SELL": "filled_sell"}[side]
+                if trade_day != data["day"]:
+                    data["opening"] = None
+                elif data[field] is not None:
+                    data[field] += delta
+                _save_sgov_day(data)
         except Exception:
             pass
         for c_sym, c_title in completed:
@@ -1310,10 +1359,8 @@ def _fx_block_reason(day, now):
         return "already_done"  # 기록을 확인할 수 없으면 재시도 금지
 
 
-def _fx_mark(day, result, detail="", *, now, immediate_8433=False):
-    """최초 기록은 배타 생성하고, 재시도는 잠금 안에서 거절 시각을 다시 확인한다.
-    immediate_8433: 같은 실행 안에서 8433 거절 직후 즉시 재시도할 때만 6분 대기를 건너뛴다
-    (기록이 8433 재시도 가능 상태이고 횟수가 남아 있을 때만 허용)."""
+def _fx_mark(day, result, detail="", *, now):
+    """최초 기록은 배타 생성하고, 재시도는 잠금 안에서 거절 시각을 다시 확인한다."""
     p = _fx_record_path(day)
     p.parent.mkdir(parents=True, exist_ok=True)
     record = {"date_kst": day, "result": result, "detail": detail, "attempts": 1}
@@ -1323,15 +1370,9 @@ def _fx_mark(day, result, detail="", *, now, immediate_8433=False):
     except FileExistsError:
         with p.open("r+", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
-            prev = json.load(f)
-            if immediate_8433:
-                if not (prev.get("date_kst") == day and prev.get("result") == "rejected_retryable"
-                        and prev.get("code") == "8433"
-                        and type(prev.get("attempts")) is int and 1 <= prev["attempts"] < FX_MAX_ATTEMPTS):
-                    raise
-            elif _fx_block_reason(day, now):
+            if _fx_block_reason(day, now):
                 raise
-            record["attempts"] = prev["attempts"] + 1
+            record["attempts"] = json.load(f)["attempts"] + 1
             f.seek(0)
             json.dump(record, f, ensure_ascii=False)
             f.truncate()
@@ -1428,45 +1469,27 @@ async def maybe_auto_fx(client, now=None):
             _fx_mark(day,"dry_run",str(amount),now=now)
             return "dry_run"
         # Persist before POST. Uncertain network results MUST NOT be retried.
-        # 8433(환율 재조회 거절, 미실행 확정)은 환율을 다시 조회해 그 자리에서 즉시 재시도한다(하루 최대 3회).
-        # 3099(쿨다운)는 기존대로 기록만 남기고 6분 뒤 다음 주기에 재시도한다.
-        immediate = False
-        while True:
-            attempts = _fx_mark(day,"uncertain","before_exchange",now=now, immediate_8433=immediate)
-            _fx_mark_last()                              # v1.4.4: 마지막 환전 시각 (역자동환전 5분 간격 판단용, 실패해도 정방향은 그대로)
-            try:
-                await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), str(r2.get("exrt_stnd_time") or ""))
-            except MeritzError as e:
-                if e.code in FX_RETRYABLE_CODES:
-                    at = now if supplied_now is not None else datetime.now(FX_KST)
-                    record = {"date_kst": day, "code": e.code, "attempts": attempts,
-                              "result": "rejected_retryable" if attempts < FX_MAX_ATTEMPTS else "rejected_limit",
-                              "at": at.isoformat()}
-                    _fx_record_path(day).write_text(json.dumps(record), encoding="utf-8")
-                    if attempts >= FX_MAX_ATTEMPTS:
-                        _fx_fail_alert(day, "rejected_limit", need, amount)
-                        return "rejected_limit"
-                    if e.code != "8433":
-                        return "rejected"
-                    # 즉시 재시도: 환율 재조회, 처음 조회 환율과 1% 이상 벌어지면 중단(기존 안전장치 유지)
-                    try:
-                        r2 = await asyncio.to_thread(client.api.fx_applied_rate)
-                        rate2 = Decimal(str(r2["rate"]))
-                    except Exception:
-                        return "rejected"                # 재조회 실패 시 6분 뒤 재시도 기록이 남아 있음
-                    if not rate2.is_finite() or rate2 <= 0 or abs(rate2-rate1)/rate1 >= Decimal("0.01"):
-                        _fx_mark(day,"stop","rate_changed",now=now, immediate_8433=True)
-                        _fx_fail_alert(day, "rate_changed", need, amount)
-                        return "rate_changed"
-                    immediate = True
-                    continue
-                _fx_fail_alert(day, "uncertain", need, amount, f"오류: {str(e)[:120]}")
-                return "uncertain"
-            except Exception as e:
-                _fx_fail_alert(day, "uncertain", need, amount, f"오류 종류: {type(e).__name__}")
-                return "uncertain"
-            _fx_record_path(day).write_text(json.dumps({"date_kst":day,"result":"ok"}),encoding="utf-8")
-            return "ok"
+        attempts = _fx_mark(day,"uncertain","before_exchange",now=now)
+        _fx_mark_last()                                  # v1.4.4: 마지막 환전 시각 (역자동환전 5분 간격 판단용, 실패해도 정방향은 그대로)
+        try:
+            await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), str(r2.get("exrt_stnd_time") or ""))
+        except MeritzError as e:
+            if e.code in FX_RETRYABLE_CODES:
+                at = now if supplied_now is not None else datetime.now(FX_KST)
+                record = {"date_kst": day, "code": e.code, "attempts": attempts,
+                          "result": "rejected_retryable" if attempts < FX_MAX_ATTEMPTS else "rejected_limit",
+                          "at": at.isoformat()}
+                _fx_record_path(day).write_text(json.dumps(record), encoding="utf-8")
+                if attempts >= FX_MAX_ATTEMPTS:
+                    _fx_fail_alert(day, "rejected_limit", need, amount)
+                return "rejected" if attempts < FX_MAX_ATTEMPTS else "rejected_limit"
+            _fx_fail_alert(day, "uncertain", need, amount, f"오류: {str(e)[:120]}")
+            return "uncertain"
+        except Exception as e:
+            _fx_fail_alert(day, "uncertain", need, amount, f"오류 종류: {type(e).__name__}")
+            return "uncertain"
+        _fx_record_path(day).write_text(json.dumps({"date_kst":day,"result":"ok"}),encoding="utf-8")
+        return "ok"
     except FileExistsError:
         return _fx_block_reason(day, now) or "already_done"
     except Exception as e:
@@ -1641,27 +1664,15 @@ async def _auto_rfx_core(client, now=None):
         return "dry_run"
     if not _fx_mark_last(now):
         return _rfx_finish(day, "stop", "마지막 환전 시각을 기록하지 못해 환전하지 않았어요", base)
-    # 8433(환율 재조회 거절, 미실행 확정)은 환율 재조회 후 즉시 재시도(최대 3회). 3099·불확실은 기존대로 종료
-    for attempt in range(1, FX_MAX_ATTEMPTS + 1):
-        try:                                                                             # n: 이 호출 한 줄만 실제 돈이 움직임 (mnec_clcd 2 = 외화 매도)
-            await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), time2, crcd="USD", mnec_clcd="2")
-            break
-        except MeritzError as e:
-            msg = str(e)
-            if e.code == FX_COOLDOWN_CODE:           # 매수 후 5분 안에는 매도 불가 — 증권사가 거절, 돈 안 움직임
-                return _rfx_finish(day, "stop", f"매수 직후 5분 안에는 매도할 수 없어요 ({msg})", base)
-            if e.code != "8433" or attempt >= FX_MAX_ATTEMPTS:
-                return _rfx_finish(day, "uncertain", msg, base)
-            try:
-                r2 = await asyncio.to_thread(client.api.fx_applied_rate, mnec_clcd="2")
-                rate2 = Decimal(str(r2["rate"]))
-                time2 = str(r2.get("exrt_stnd_time") or "")
-            except Exception:
-                return _rfx_finish(day, "stop", "8433 거절 뒤 매도 적용환율 재조회 실패", base)
-            if not rate2.is_finite() or rate2 <= 0 or abs(rate2 - rate1) / rate1 >= Decimal("0.01"):
-                return _rfx_finish(day, "stop", f"8433 거절 뒤 환율이 1% 이상 바뀌어 멈췄어요 ({rate1:,.4f} → {rate2:,.4f})", base)
-        except Exception as e:
-            return _rfx_finish(day, "uncertain", type(e).__name__, base)
+    try:                                                                                 # n: 이 호출 한 줄만 실제 돈이 움직임 (mnec_clcd 2 = 외화 매도)
+        await asyncio.to_thread(client.api.fx_exchange, f"{amount:.2f}", str(rate2), time2, crcd="USD", mnec_clcd="2")
+    except MeritzError as e:
+        msg = str(e)
+        if e.code == FX_COOLDOWN_CODE:               # 매수 후 5분 안에는 매도 불가 — 증권사가 거절, 돈 안 움직임
+            return _rfx_finish(day, "stop", f"매수 직후 5분 안에는 매도할 수 없어요 ({msg})", base)
+        return _rfx_finish(day, "uncertain", msg, base)
+    except Exception as e:
+        return _rfx_finish(day, "uncertain", type(e).__name__, base)
     return _rfx_finish(day, "ok", str(amount), base, f"적용환율 {rate2:,.2f} · 입금 원화 약 {amount * rate2:,.0f}원(환율×달러, 추정)")
 
 
@@ -1719,7 +1730,7 @@ async def build_bridge_snapshot(client):
     snap = {"v": 1, "ts": now, "ts_kst": datetime.now(KST_TZ).strftime("%Y-%m-%d %H:%M:%S"), "bot_version": BOT_VERSION,
             "mode": {"enabled": bool(SETTINGS.get("enabled")), "dry_run": bool(RUN.get("dry", True)),
                      "auto_fx_on": bool((SETTINGS.get("auto_fx") or {}).get("on")), "auto_rfx_on": auto_rfx_on(), "master_on": bool(cfg.get("is_master_active", False))},
-            "ledger_file": os.path.basename(DcaConfigManager.CONFIG_FILE or ""),
+            "ledger_file": os.path.basename(DcaConfigManager.CONFIG_FILE or ""), "order_window_et": _order_window(),
             "usd": None, "usd_error": None, "need_total": None, "need_sgov": None, "need_stock": None, "need_error": None,
             "sgov": {k: copy.deepcopy(sg.get(k)) for k in SNAP_SGOV_KEYS}, "sgov_tranche_now": SG.tranche_amount(sg),
             "sgov_problems": SG.sgov_problems(sg), "sgov_view_text": SG.build_sgov_view(cfg)[0],
@@ -1743,9 +1754,20 @@ async def build_bridge_snapshot(client):
         snap["fx_amount_stock_side"], snap["fx_amount_sgov_side"] = amt(snap["need_stock"]), amt(snap["need_sgov"])
         snap["fx_amount_total"] = amt(snap["need_total"])
     try:
-        snap["daily_check"] = _daily_sgov(client, cfg, snap)
+        daily = _daily_sgov(client, cfg, snap)
+        if daily["positions"]["SGOV"]["balance"] is None:
+            try:
+                holding = await client.get_symbol_holdings("SGOV")
+                client._sgov_balance = (time.time(), holding["qty"])
+            except Exception:
+                client._sgov_balance = (0, None)
+            daily = _daily_sgov(client, cfg, snap)
+        snap["daily_check"] = daily
     except Exception:
-        pass
+        checked = datetime.now(KST_TZ)
+        snap["daily_check"] = dict(account="sgov", session=checked.astimezone(EST_TZ).date().isoformat(),
+                                   checked=checked.isoformat(), expires=(checked + timedelta(days=1)).isoformat(),
+                                   positions={"SGOV": {"balance": None}}, decision="issue")
     return snap
 
 

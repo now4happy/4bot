@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================
-# FILE: meritz_laoer/main.py   (MERITZ_LAOER v2.7.0 · vNEXT)
-# vNEXT (2026-12-22): 자동환전 8433(환율 재조회 거절)은 5분 기다리지 않고 환율 재조회 후 즉시 재시도(하루 최대 3회, 정·역방향 모두). 3099 등 다른 확정 거절은 기존대로 5분 뒤 재시도
+# FILE: meritz_laoer/main.py   (MERITZ_LAOER v2.7.0 · v2.30.1)
+# vNEXT (2026-12-26, app-fix236): 주문 없는 날의 체결 0건·정규장 밖 가용금을 조회로 확인해 daily_check 에 남김. 매매 판단·주문 불변.
 # v2.30.1 (2026-12-18): #38 매도 전 보조 상태 저장 실패 격리, 매도 시도 기록 실패 시 주문 차단 유지
 # v2.30.0 (2026-12-07): 판 78 — 7번 아침·장중 자동환전(auto_fx) 및 역환전(run_fx_reverse_morning) 8433 고침.
 #   ① fx_applied_raw·fx_applied_sell_raw 로 적용환율 원문 문자열·시각 유지, 금액 f"{amt:.2f}" 전송 ② 원화 확인·창 확인 뒤 신청 직전 환율 재조회 및 1% 이상 변동 시 마커 없이 중단(5분 뒤 재시도)
@@ -487,13 +487,6 @@ def _fx_definite_reject(e):
     return not code.startswith("EGW")
 
 
-def _fx_reject_code(e):
-    """확정 거절 오류 코드 (아니면 ''). 8433만 즉시 재시도 대상."""
-    if not _fx_definite_reject(e):
-        return ""
-    return str(e).split(None, 1)[0] if str(e).split() else ""
-
-
 def _marker_state(marker, legacy_code):
     """판 72·78: 오늘 환전 기록 파일 상태 → (kind, retries).
     kind: "done"(신청 완료·신청 전 기록·불확실 실패 — 다시 신청 안 함) | "retryable"(확정 거절 — 5분 뒤 재시도 대상).
@@ -583,47 +576,25 @@ def auto_fx(s, api, cfg, plan, live, d, fx_now=None):
     r["rate"], r["krw_est"] = rate2, int(round(want * rate2))
     rec = {"date": d, "usd": want, "rate": rate2, "rate_raw": rate2_str, "krw_est": r["krw_est"]}
     cfg._save_json(marker, dict(rec, result="신청 전 기록 (이 파일이 있으면 오늘 다시 신청하지 않음)"))
-    # 8433(환율 재조회 거절)은 환율 재조회 후 즉시 재시도. 다른 확정 거절은 기존대로 5분 뒤 재시도
-    attempts = prior_retries
-    while True:
-        try:
-            api.fx_exchange(f"{want:.2f}", rate2_str, tm2)
-            break
-        except Exception as e:
-            if _fx_definite_reject(e):
-                retries = attempts + 1
-                if retries >= FX_MAX_RETRIES:
-                    cfg._save_json(marker, dict(rec, retries=retries,
-                                                result=f"거절됨(확정·재시도 {retries}/{FX_MAX_RETRIES}회 — 오늘 중단): {type(e).__name__} {str(e)[:120]}"))
-                    r.update(status=f"확정 거절이 {FX_MAX_RETRIES}회 반복돼 오늘 다시 신청 안 해요",
-                             error=f"{type(e).__name__}: {str(e)[:140]}", retry_exhausted=True, retries=retries)
-                    return r
+    try:
+        api.fx_exchange(f"{want:.2f}", rate2_str, tm2)
+    except Exception as e:
+        if _fx_definite_reject(e):
+            retries = prior_retries + 1
+            if retries >= FX_MAX_RETRIES:
                 cfg._save_json(marker, dict(rec, retries=retries,
-                                            result=f"거절됨(확정·재시도 {retries}/{FX_MAX_RETRIES}회): {type(e).__name__} {str(e)[:120]}"))
-                if _fx_reject_code(e) != "8433":
-                    r.update(status=f"환전 거절됨(확정) — 5분 뒤 다시 시도해요 (재시도 {retries}/{FX_MAX_RETRIES}회)",
-                             error=f"{type(e).__name__}: {str(e)[:140]}", retry=True, retries=retries)
-                    return r
-                try:
-                    rate2_str, tm2, rate2 = _read_fx_raw(api, sell=False)
-                except MeritzError as e2:
-                    r.update(status="환전 거절됨(8433) — 환율 재조회 실패로 5분 뒤 다시 시도해요",
-                             error=f"{type(e2).__name__}: {str(e2)[:140]}", retry=True, retries=retries)
-                    return r
-                if abs(rate2 - rate1) / rate1 >= 0.01:
-                    r.update(status=f"환전 거절됨(8433) — 환율이 1% 이상 바뀌어 멈췄어요 ({rate1:,.4f} → {rate2:,.4f})",
-                             error=f"{type(e).__name__}: {str(e)[:140]}", retry=True, retries=retries)
-                    return r
-                attempts = retries
-                rec = {"date": d, "usd": want, "rate": rate2, "rate_raw": rate2_str,
-                       "krw_est": int(round(want * rate2))}
-                r["rate"], r["krw_est"] = rate2, rec["krw_est"]
-                cfg._save_json(marker, dict(rec, retries=attempts,
-                                            result="신청 전 기록 (이 파일이 있으면 오늘 다시 신청하지 않음)"))
-                continue
-            cfg._save_json(marker, dict(rec, result=f"실패 또는 불확실: {type(e).__name__} {str(e)[:120]}"))
-            r.update(status="환전 신청 실패 또는 불확실 — 오늘 다시 신청 안 함", error=f"{type(e).__name__}: {str(e)[:140]}")
+                                            result=f"거절됨(확정·재시도 {retries}/{FX_MAX_RETRIES}회 — 오늘 중단): {type(e).__name__} {str(e)[:120]}"))
+                r.update(status=f"확정 거절이 {FX_MAX_RETRIES}회 반복돼 오늘 다시 신청 안 해요",
+                         error=f"{type(e).__name__}: {str(e)[:140]}", retry_exhausted=True, retries=retries)
+                return r
+            cfg._save_json(marker, dict(rec, retries=retries,
+                                        result=f"거절됨(확정·재시도 {retries}/{FX_MAX_RETRIES}회): {type(e).__name__} {str(e)[:120]}"))
+            r.update(status=f"환전 거절됨(확정) — 5분 뒤 다시 시도해요 (재시도 {retries}/{FX_MAX_RETRIES}회)",
+                     error=f"{type(e).__name__}: {str(e)[:140]}", retry=True, retries=retries)
             return r
+        cfg._save_json(marker, dict(rec, result=f"실패 또는 불확실: {type(e).__name__} {str(e)[:120]}"))
+        r.update(status="환전 신청 실패 또는 불확실 — 오늘 다시 신청 안 함", error=f"{type(e).__name__}: {str(e)[:140]}")
+        return r
     cfg._save_json(marker, dict(rec, result="신청 완료"))
     r.update(status="환전 신청 완료", done=True)
     return r
@@ -1121,6 +1092,7 @@ def run_intraday_sell(s, api, note, allow_new_sells=True):
     if px < ceil2(min(cands) * (1 + pct / 100.0)):
         return "목표 아래"
     hold, sellable, exch_vid = api.holding(s["symbol"])
+    _record_soxl_sync(cfg, m, items, hold, api)
     if hold != q:
         _warn_once(cfg, mark, m, "hold", note, f"오늘 체결 반영 뒤 예상 {q}주 ≠ 메리츠 잔고 {hold}주 — 당일 매도 확인을 보류하고 계속 확인해요 (체결 조회가 늦은 것일 수 있음)")
         return "잔고 불일치"
@@ -2245,6 +2217,7 @@ def run_sniper_tick(s, api, note):
     _save_tick_state(cfg, ss, note, d, "series/peak")
     _SNIPER["tick_fail_step"] = "잔고 조회"   # 판 70
     hold, sellable, exch_vid = api.holding(s["symbol"])
+    _record_soxl_sync(cfg, m, items, hold, api, rows)
     if hold != q:
         _warn_once(cfg, mark, m, "hold", note, f"오늘 체결 반영 뒤 예상 {q}주 ≠ 메리츠 잔고 {hold}주 — 스나이퍼 매매를 보류하고 계속 확인해요 (체결 조회가 늦은 것일 수 있음)")
         return "잔고 불일치"
@@ -2644,53 +2617,29 @@ def run_fx_reverse_morning(s, api, note, live):
     rec = {"date": d, "usd": amount, "rate": rate2, "rate_raw": rate2_str, "krw_est": krw_est, "need_usd": need, "usd_cash_before": round(float(cash), 2)}
     cfg._save_json(marker, dict(rec, result="신청 전 기록 (이 파일이 있으면 오늘 다시 신청하지 않음)"))
     _RFXM["done"] = True
-    # 8433(환율 재조회 거절)은 환율 재조회 후 즉시 재시도. 다른 확정 거절은 기존대로 5분 뒤 재시도
-    attempts = prior_retries
-    while True:
-        try:
-            res = api.fx_exchange(f"{amount:.2f}", rate2_str, tm2, crcd="USD", mnec_clcd="2")
-            break
-        except Exception as e:
-            if _rfx_definite_reject(e):                           # 판 72: 서버가 오류 코드로 분명히 거절 — 환전이 안 나간 게 확실해서 재시도 (하루 최대 3회)
-                retries = attempts + 1
-                if retries >= RFX_MAX_RETRIES:
-                    cfg._save_json(marker, dict(rec, retries=retries,
-                                                result=f"거절됨(확정·재시도 {retries}/{RFX_MAX_RETRIES}회 — 오늘 중단): {type(e).__name__} {str(e)[:120]}"))
-                    _RFXM["done"] = True
-                    note.send(f"⚠️ 역환전 안 함: 확정 거절이 {RFX_MAX_RETRIES}회 반복돼 오늘 다시 신청 안 해요. 메리츠에서 환전 내역을 확인해 주세요 "
-                              f"(신청 ${amount:,}{capped} · {type(e).__name__}: {str(e)[:100]})")
-                    return "거절됨-중단"
+    try:
+        res = api.fx_exchange(f"{amount:.2f}", rate2_str, tm2, crcd="USD", mnec_clcd="2")
+    except Exception as e:
+        if _rfx_definite_reject(e):                               # 판 72: 서버가 오류 코드로 분명히 거절 — 환전이 안 나간 게 확실해서 5분 뒤 재시도 (하루 최대 3회)
+            retries = prior_retries + 1
+            if retries >= RFX_MAX_RETRIES:
                 cfg._save_json(marker, dict(rec, retries=retries,
-                                            result=f"거절됨(확정·재시도 {retries}/{RFX_MAX_RETRIES}회): {type(e).__name__} {str(e)[:120]}"))
-                if _fx_reject_code(e) != "8433":
-                    _RFXM["done"] = False
-                    _RFXM["next"] = time.time() + 300
-                    note.send(f"⚠️ 역환전 거절됨(확정): {type(e).__name__}: {str(e)[:100]} — 5분 뒤 다시 시도해요 (재시도 {retries}/{RFX_MAX_RETRIES}회, 신청 ${amount:,}{capped})")
-                    return "거절됨"
-                try:
-                    rate2_str, tm2, rate2 = _read_fx_raw(api, sell=True)
-                except MeritzError as e2:
-                    _RFXM["done"] = False
-                    _RFXM["next"] = time.time() + 300
-                    note.send(f"⚠️ 역환전 거절됨(8433): 환율 재조회 실패 ({type(e2).__name__}: {str(e2)[:100]}) — 5분 뒤 다시 시도해요 (재시도 {retries}/{RFX_MAX_RETRIES}회, 신청 ${amount:,}{capped})")
-                    return "거절됨"
-                if abs(rate2 - rate1) / rate1 >= 0.01:
-                    _RFXM["done"] = False
-                    _RFXM["next"] = time.time() + 300
-                    note.send(f"⚠️ 역환전 거절됨(8433): 환율이 1% 이상 바뀌어 멈췄어요 ({rate1:,.4f} → {rate2:,.4f}) — 5분 뒤 다시 확인해요 (재시도 {retries}/{RFX_MAX_RETRIES}회)")
-                    return "거절됨"
-                attempts = retries
-                krw_est = int(amount * rate2)
-                rec = {"date": d, "usd": amount, "rate": rate2, "rate_raw": rate2_str, "krw_est": krw_est,
-                       "need_usd": need, "usd_cash_before": round(float(cash), 2)}
-                cfg._save_json(marker, dict(rec, retries=attempts,
-                                            result="신청 전 기록 (이 파일이 있으면 오늘 다시 신청하지 않음)"))
-                continue
-            # 네트워크 오류·시간 초과·EGW 포함 — 나갔는지 불확실하면 다시 신청 안 함 (판 63 그대로)
-            cfg._save_json(marker, dict(rec, result=f"실패 또는 불확실: {type(e).__name__} {str(e)[:120]}"))
-            note.send(f"⚠️ 역환전 안 함: 신청 실패 또는 불확실 — 오늘 다시 신청 안 해요. 메리츠에서 환전 내역을 확인해 주세요 "
-                      f"(신청 ${amount:,}{capped} · {type(e).__name__}: {str(e)[:100]})")
-            return "신청 실패"
+                                            result=f"거절됨(확정·재시도 {retries}/{RFX_MAX_RETRIES}회 — 오늘 중단): {type(e).__name__} {str(e)[:120]}"))
+                _RFXM["done"] = True
+                note.send(f"⚠️ 역환전 안 함: 확정 거절이 {RFX_MAX_RETRIES}회 반복돼 오늘 다시 신청 안 해요. 메리츠에서 환전 내역을 확인해 주세요 "
+                          f"(신청 ${amount:,}{capped} · {type(e).__name__}: {str(e)[:100]})")
+                return "거절됨-중단"
+            cfg._save_json(marker, dict(rec, retries=retries,
+                                        result=f"거절됨(확정·재시도 {retries}/{RFX_MAX_RETRIES}회): {type(e).__name__} {str(e)[:120]}"))
+            _RFXM["done"] = False
+            _RFXM["next"] = time.time() + 300
+            note.send(f"⚠️ 역환전 거절됨(확정): {type(e).__name__}: {str(e)[:100]} — 5분 뒤 다시 시도해요 (재시도 {retries}/{RFX_MAX_RETRIES}회, 신청 ${amount:,}{capped})")
+            return "거절됨"
+        # 네트워크 오류·시간 초과·EGW 포함 — 나갔는지 불확실하면 다시 신청 안 함 (판 63 그대로)
+        cfg._save_json(marker, dict(rec, result=f"실패 또는 불확실: {type(e).__name__} {str(e)[:120]}"))
+        note.send(f"⚠️ 역환전 안 함: 신청 실패 또는 불확실 — 오늘 다시 신청 안 해요. 메리츠에서 환전 내역을 확인해 주세요 "
+                  f"(신청 ${amount:,}{capped} · {type(e).__name__}: {str(e)[:100]})")
+        return "신청 실패"
     cfg._save_json(marker, dict(rec, result="신청 완료"))
     got = _rfx_response_krw(res)
     krw_text = f"₩{got:,}" if got else f"약 ₩{krw_est:,}"
@@ -3415,31 +3364,112 @@ def apply_seed_choice(s, token, choice, note=None):
     return "F 재편을 적용했어요"
 
 
+def _soxl_no_fills(cfg, mark, rows):
+    """봇 주문이 없는 날, 체결 조회 결과에 설명 안 되는 SOXL 체결이 없으면 True. rows=None 은 조회 안 함.
+    조회 기간이 앞뒤 며칠을 포함하므로 다른 날 봇 주문번호는 뺀다"""
+    import json
+    from pathlib import Path
+    if rows is None:
+        return False
+    known = set()
+    files = sorted(Path(cfg.FILES["POSITION"]).parent.glob("orders_????-??-??.json"))[-7:]
+    for path in files:
+        other = json.loads(path.read_text(encoding="utf-8"))
+        if other.get("date") != mark.get("date"):
+            known.update(str(o.get("no")) for o in other.get("orders") or [])
+    return not any(str(r.get("sym") or "SOXL").upper() == "SOXL" and str(no) not in known
+                   for no, r in rows.items())
+
+
+def _refresh_daily_cash(api):
+    """정규장 밖에서만 예수금을 다시 읽음 (5분에 한 번 시도). 장중에는 매매를 늦추지 않으려고 기존 조회값만 씀"""
+    import datetime as dt
+    import time
+    from zoneinfo import ZoneInfo
+    now = time.time()
+    last = max(getattr(api, "_daily_cash", (0, None))[0], getattr(api, "_daily_cash_try", 0))
+    clock = dt.datetime.now(ZoneInfo("America/New_York")).time()
+    if now - last < 240 or dt.time(9, 30) <= clock < dt.time(16, 0):
+        return
+    api._daily_cash_try = now
+    api.usd_cash()
+
+
+def _record_soxl_sync(cfg, mark, items, hold, api, rows=None):
+    try:
+        try:
+            _refresh_daily_cash(api)
+        except Exception as exc:
+            logging.warning("SOXL 가용금 조회 실패: %s", type(exc).__name__)
+        if not mark.get("orders"):
+            mark = dict(mark, orders=[])
+            if _soxl_no_fills(cfg, mark, rows):
+                mark.pop("orders")
+        _daily_soxl(cfg, mark, items, hold, len(mark.get("attempts") or []), api)
+    except Exception as exc:
+        logging.warning("SOXL daily_check 저장 실패: %s", type(exc).__name__)
+
+
 def _daily_soxl(cfg, mark, items, hold, lost, api):
     import datetime as dt
     import time
     from global_throttle import GlobalThrottle
 
     now = dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
-    day = now.date().isoformat()
+    from zoneinfo import ZoneInfo
+    day = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
     ts, cash = getattr(api, "_daily_cash", (0, None))
     if not 0 <= time.time() - ts <= 300:
         cash = None
-    row = dict(opening=mark["qty"], filled_buy=0, filled_sell=0, balance=hold)
+    trade_day = mark.get("date")
+    current = trade_day == day
+    opening = mark.get("qty")
+    if not current or type(opening) is not int or opening < 0:
+        opening = None
+    if type(hold) is not int or hold < 0:
+        hold = None
+    row = dict(opening=opening, filled_buy=0, filled_sell=0, balance=hold)
     for item in items:
         row[{"BUY": "filled_buy", "SELL": "filled_sell"}[item["side"]]] += item["q"]
+    if lost or not current or ("orders" in mark and
+            (not mark["orders"] or any(not o.get("no") or o.get("sim") for o in mark["orders"]))):
+        row.update(filled_buy=None, filled_sell=None)
     path = cfg.FILES["POSITION"]
     with GlobalThrottle.get_file_lock(path):
         pos = cfg.get_position()
         if not pos:
             return
-        paused = bool(cfg.get_halt())
-        ok = (mark["date"] == day and not paused and not lost and cash is not None
+        # get_halt()는 파일 부재와 읽기 실패를 모두 None으로 반환한다.
+        import json
+        from pathlib import Path
+        paused = None
+        if cfg.FILES.get("HALT"):
+            halt = Path(cfg.FILES["HALT"])
+            try:
+                flag = json.loads(halt.read_text(encoding="utf-8"))
+                if isinstance(flag, dict) and flag:
+                    paused = True
+            except FileNotFoundError:
+                if not halt.is_symlink():
+                    paused = False
+            except (OSError, ValueError):
+                pass
+        ok = (trade_day == day and opening is not None and row["filled_buy"] is not None and lost == 0
               and row["opening"] + row["filled_buy"] - row["filled_sell"] == hold == pos["qty"])
         report = dict(account="meritz_soxl", session=day, checked=now.isoformat(),
-                      expires=(now + dt.timedelta(minutes=15)).isoformat(), trade_date=mark["date"],
+                      expires=(now + dt.timedelta(days=1)).isoformat(), trade_date=trade_day,
                       positions={"SOXL": row}, available=cash, unconfirmed=lost,
                       paused=paused, decision="pass" if ok else "issue")
+        # 장중 같은 증빙은 매 틱마다 장부를 다시 쓰지 않는다.
+        previous = pos.get("daily_check")
+        if isinstance(previous, dict) and all(previous.get(k) == v for k, v in report.items()
+                                              if k not in ("checked", "expires")):
+            try:
+                age = (now - dt.datetime.fromisoformat(previous["checked"])).total_seconds()
+                if 0 <= age < 60 and now < dt.datetime.fromisoformat(previous["expires"]):
+                    return
+            except (KeyError, TypeError, ValueError):
+                pass
         cfg._save_json(path, dict(pos, daily_check=report))
 
 
@@ -3486,10 +3516,7 @@ def run_sync(s, api, note, mark_path):
     cfg._save_json(mark_path, m)
     # v2.18.0 판 45: 평소 체결 반영 메시지는 안 보냄 — 마감 일일결산이 같은 날 매매를 요약해서 보내. 비정상 때만 짧게 알림.
     alert = []
-    try:
-        _daily_soxl(cfg, m, items, hold, lost, api)
-    except Exception:
-        pass
+    _record_soxl_sync(cfg, m, items, hold, api)
     if lost:
         alert.append(f"주문 응답을 못 받은 주문 {lost}건은 체결 내역에서 못 찾았어요 (체결 안 된 것으로 봄 — 잔고 확인이 맞는지 검사)")
     if done:
